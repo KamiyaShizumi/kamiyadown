@@ -96,14 +96,14 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'source/LICENSE') -Destination (Join-Path $outputPath 'LICENSE') -Force
     Copy-Item -LiteralPath (Join-Path $projectRoot 'MODIFICATIONS.md') -Destination (Join-Path $outputPath 'MODIFICATIONS.md') -Force
-    if (Test-Path -LiteralPath (Join-Path $projectRoot 'AUDIT_REPORT.md')) {
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'AUDIT_REPORT.md') -Destination (Join-Path $outputPath 'AUDIT_REPORT.md') -Force
+    if (Test-Path -LiteralPath (Join-Path $projectRoot 'doc/AUDIT_REPORT.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'doc/AUDIT_REPORT.md') -Destination (Join-Path $outputPath 'AUDIT_REPORT.md') -Force
     }
-    if (Test-Path -LiteralPath (Join-Path $projectRoot 'FRONTEND_DESIGN.md')) {
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'FRONTEND_DESIGN.md') -Destination (Join-Path $outputPath 'FRONTEND_DESIGN.md') -Force
+    if (Test-Path -LiteralPath (Join-Path $projectRoot 'doc/FRONTEND_DESIGN.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'doc/FRONTEND_DESIGN.md') -Destination (Join-Path $outputPath 'FRONTEND_DESIGN.md') -Force
     }
-    if (Test-Path -LiteralPath (Join-Path $projectRoot 'MOTION_DESIGN.md')) {
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'MOTION_DESIGN.md') -Destination (Join-Path $outputPath 'MOTION_DESIGN.md') -Force
+    if (Test-Path -LiteralPath (Join-Path $projectRoot 'doc/MOTION_DESIGN.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'doc/MOTION_DESIGN.md') -Destination (Join-Path $outputPath 'MOTION_DESIGN.md') -Force
     }
     Write-Host "构建完成：$outputExe"
     Write-Host '现有 data.db 和 download 文件夹已保留。'

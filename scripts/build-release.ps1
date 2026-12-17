@@ -74,7 +74,7 @@ $distArt = Join-Path $distStatic 'art'
 if (Test-Path $distArt) { Remove-Item $distArt -Recurse -Force }
 Copy-Item "$builtStatic\*" $distStatic -Recurse -Force
 Get-ChildItem (Join-Path $distStatic 'assets') -File | Where-Object { -not (Test-Path (Join-Path $builtStatic ("assets/" + $_.Name))) } | Remove-Item -Force
-foreach ($doc in @('source/LICENSE', 'MODIFICATIONS.md', 'README.md', 'AUDIT_REPORT.md', 'FRONTEND_DESIGN.md', 'MOTION_DESIGN.md')) {
+foreach ($doc in @('source/LICENSE', 'MODIFICATIONS.md', 'README.md', 'doc/AUDIT_REPORT.md', 'doc/FRONTEND_DESIGN.md', 'doc/MOTION_DESIGN.md')) {
     $src = Join-Path $root $doc
     if (Test-Path $src) { Copy-Item $src (Join-Path $distDir (Split-Path $src -Leaf)) -Force }
 }

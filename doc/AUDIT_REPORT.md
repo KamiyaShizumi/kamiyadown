@@ -64,7 +64,7 @@ Go 单元测试语句覆盖率为 41.4%，task 包为 60.4%。覆盖率来自 Go
 
 ## 数据、兼容性与人工检查
 
-工作区既有 `bilidown/data.db` 的 SHA-256 与审计前一致，自动测试使用隔离目录。审计前源码快照位于 `.backups/audit-20261022-before/source.zip`，历次程序和静态资源备份位于 `.backups/bilidown-*`。源码差异见 [.validation/source-diff.patch](.validation/source-diff.patch)，交付文件校验与各项结果汇总见 [.validation/release-verification.json](.validation/release-verification.json)。
+工作区既有 `bilidown/data.db` 的 SHA-256 与审计前一致，自动测试使用隔离目录。审计前源码快照位于 `.backups/audit-20261022-before/source.zip`，历次程序和静态资源备份位于 `.backups/bilidown-*`。源码差异见 [.validation/source-diff.patch](../.validation/source-diff.patch)，交付文件校验与各项结果汇总见 [.validation/release-verification.json](../.validation/release-verification.json)。
 
 文件访问接口现在使用 `/api/downloadVideo?id=记录编号` 和 `/api/showFile?id=记录编号`。自行编写的旧版路径参数调用需要相应更新。构建要求更新为 Go 1.25 及以上。默认只允许本机访问，需要局域网访问时显式设置 `--host 0.0.0.0`。
 
