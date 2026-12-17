@@ -1,0 +1,395 @@
+package task
+
+import (
+	"kamiyadown/bilibili"
+	"kamiyadown/common"
+	"database/sql"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// TaskInitOption 创建任务时需要从 POST 请求获取的参数
+type TaskInitOption struct {
+	Bvid            string             `json:"bvid"`
+	Cid             int                `json:"cid"`
+	Format          common.MediaFormat `json:"format"`
+	Title           string             `json:"title"`
+	Owner           string             `json:"owner"`
+	Cover           string             `json:"cover"`
+	Status          TaskStatus         `json:"status"`
+	Folder          string             `json:"folder"`
+	Audio           string             `json:"audio"`
+	Video           string             `json:"video"`
+	AudioBackupURLs []string           `json:"audioBackupUrls,omitempty"`
+	VideoBackupURLs []string           `json:"videoBackupUrls,omitempty"`
+	AudioCodec      string             `json:"audioCodec,omitempty"`
+	AudioLabel      string             `json:"audioLabel,omitempty"`
+	AudioBitrate    int                `json:"audioBitrate,omitempty"`
+	VideoCodec      string             `json:"videoCodec,omitempty"`
+	VideoLabel      string             `json:"videoLabel,omitempty"`
+	VideoBitrate    int                `json:"videoBitrate,omitempty"`
+	OutputExt       string             `json:"outputExt,omitempty"`
+	StreamInfo      string             `json:"streamInfo,omitempty"`
+	ErrorMessage    string             `json:"errorMessage,omitempty"`
+	IncludeDanmaku  bool               `json:"includeDanmaku,omitempty"`
+	DanmakuStatus   string             `json:"danmakuStatus,omitempty"`
+	DanmakuCount    int                `json:"danmakuCount,omitempty"`
+	VideoWidth      int                `json:"videoWidth,omitempty"`
+	VideoHeight     int                `json:"videoHeight,omitempty"`
+	Epid            int                `json:"epid,omitempty"`
+	RetryOf         int64              `json:"retryOf,omitempty"`
+	Duration        int                `json:"duration"`
+	DownloadType    string             `json:"downloadType"`
+}
+
+// TaskInDB 任务数据库中的数据
+type TaskInDB struct {
+	TaskInitOption
+	ID       int64     `json:"id"`
+	CreateAt time.Time `json:"createAt"`
+}
+
+func (task *TaskInDB) EffectiveOutputExt() string {
+	switch strings.ToLower(task.OutputExt) {
+	case ".mp4", ".mkv", ".m4a", ".flac":
+		return strings.ToLower(task.OutputExt)
+	}
+	if task.DownloadType == "audio" {
+		return ".m4a"
+	}
+	return ".mp4"
+}
+
+func (task *TaskInDB) FilePath() string {
+	return filepath.Join(task.Folder,
+		fmt.Sprintf("%s %s%s", task.Title,
+			strings.Replace(base64.StdEncoding.EncodeToString([]byte(strconv.FormatInt(task.ID, 10))), "=", "", -1),
+			task.EffectiveOutputExt(),
+		),
+	)
+}
+
+func (task *TaskInDB) SidecarDanmakuPath() string {
+	fp := task.FilePath()
+	return strings.TrimSuffix(fp, filepath.Ext(fp)) + ".ass"
+}
+
+func (task *TaskInDB) RetryKey() string {
+	dt := task.DownloadType
+	if dt == "" {
+		dt = "merge"
+	}
+	inc := dt != "audio" && task.IncludeDanmaku
+	return fmt.Sprintf("%s|%d|%s|%d|%s|%t", strings.TrimSpace(task.Bvid), task.Cid, dt, task.Format, task.EffectiveOutputExt(), inc)
+}
+
+// done | waiting | running | error | canceled
+type TaskStatus string
+
+const insertTaskV3SQL = `INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type,output_ext,stream_info,error_message,include_danmaku,danmaku_status,danmaku_count,video_width,video_height,epid,video_codec,audio_codec,retry_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+const insertTaskSQL = `INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type,output_ext,stream_info,error_message,include_danmaku,danmaku_status,danmaku_count,video_width,video_height) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+const insertTaskLegacySQL = `INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type) VALUES(?,?,?,?,?,?,?,?,?,?)`
+
+type sqlExecutor interface {
+	Exec(string, ...any) (sql.Result, error)
+}
+
+func (t *Task) insert(db sqlExecutor) error {
+	inc := 0
+	if t.IncludeDanmaku {
+		inc = 1
+	}
+	result, err := db.Exec(insertTaskV3SQL, t.Bvid, t.Cid, t.Format, t.Title, t.Owner, t.Cover, t.Status, t.Folder, t.Duration, t.DownloadType, t.OutputExt, t.StreamInfo, t.ErrorMessage, inc, t.DanmakuStatus, t.DanmakuCount, t.VideoWidth, t.VideoHeight, t.Epid, t.VideoCodec, t.AudioCodec, t.RetryOf)
+	if err != nil && strings.Contains(err.Error(), "no column") {
+		result, err = db.Exec(insertTaskSQL, t.Bvid, t.Cid, t.Format, t.Title, t.Owner, t.Cover, t.Status, t.Folder, t.Duration, t.DownloadType, t.OutputExt, t.StreamInfo, t.ErrorMessage, inc, t.DanmakuStatus, t.DanmakuCount, t.VideoWidth, t.VideoHeight)
+	}
+	if err != nil && strings.Contains(err.Error(), "no column") {
+		result, err = db.Exec(insertTaskLegacySQL, t.Bvid, t.Cid, t.Format, t.Title, t.Owner, t.Cover, t.Status, t.Folder, t.Duration, t.DownloadType)
+	}
+	if err != nil {
+		return err
+	}
+	t.ID, err = result.LastInsertId()
+	t.CreateAt = time.Now()
+	return err
+}
+func (t *Task) Create(db *sql.DB) error { return t.insert(db) }
+func CreateBatch(db *sql.DB, tasks []*Task) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, t := range tasks {
+		if err := t.insert(tx); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func GetVideoURL(medias []bilibili.Media, format common.MediaFormat) (string, error) {
+	for _, code := range []int{12, 7, 13} {
+		for _, item := range medias {
+			if item.ID == format && item.Codecid == code && item.BaseURL != "" {
+				return item.BaseURL, nil
+			}
+		}
+	}
+	for _, item := range medias {
+		if item.ID == format && item.BaseURL != "" {
+			return item.BaseURL, nil
+		}
+	}
+	return "", errors.New("未找到对应视频分辨率格式")
+}
+
+func GetAudioURL(dash *bilibili.Dash) string {
+	if dash == nil {
+		return ""
+	}
+	if dash.Flac != nil && dash.Flac.Audio != nil && dash.Flac.Audio.BaseURL != "" {
+		return dash.Flac.Audio.BaseURL
+	}
+	if dash.Dolby != nil {
+		for _, item := range dash.Dolby.Audio {
+			if item.BaseURL != "" {
+				return item.BaseURL
+			}
+		}
+	}
+	var maxAudioID common.MediaFormat
+	var audioURL string
+	for _, item := range dash.Audio {
+		if item.BaseURL != "" && item.ID > maxAudioID {
+			maxAudioID = item.ID
+			audioURL = item.BaseURL
+		}
+	}
+	return audioURL
+}
+
+func scanTaskRow(rows *sql.Rows, schemaVersion int) (TaskInDB, error) {
+	task := TaskInDB{}
+	createAt := ""
+	var inc int
+	var err error
+	switch schemaVersion {
+	case 3:
+		err = rows.Scan(
+			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
+			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
+			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
+			&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
+			&task.Epid, &task.VideoCodec, &task.AudioCodec, &task.RetryOf,
+			&createAt,
+		)
+		task.IncludeDanmaku = inc != 0
+	case 2:
+		err = rows.Scan(
+			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
+			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
+			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
+			&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
+			&createAt,
+		)
+		task.IncludeDanmaku = inc != 0
+	default:
+		err = rows.Scan(
+			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
+			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType, &createAt,
+		)
+	}
+	if err != nil {
+		return task, err
+	}
+	task.CreateAt, err = time.Parse("2006-01-02 15:04:05", createAt)
+	return task, err
+}
+
+func GetTaskList(db *sql.DB, page int, pageSize int) ([]TaskInDB, error) {
+	tasks := []TaskInDB{}
+	schemaVersion := 3
+	rows, err := db.Query(`SELECT
+		id, bvid, cid, format, title,
+		owner, cover, status, folder, duration, download_type,
+		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+		COALESCE(video_width,0), COALESCE(video_height,0),
+		COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
+		create_at
+	FROM task ORDER BY id DESC LIMIT ?, ?`,
+		page*pageSize, pageSize,
+	)
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		schemaVersion = 2
+		rows, err = db.Query(`SELECT
+			id, bvid, cid, format, title,
+			owner, cover, status, folder, duration, download_type,
+			COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+			COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+			COALESCE(video_width,0), COALESCE(video_height,0), create_at
+		FROM task ORDER BY id DESC LIMIT ?, ?`,
+			page*pageSize, pageSize,
+		)
+	}
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		schemaVersion = 1
+		rows, err = db.Query(`SELECT
+			"id", "bvid", "cid", "format", "title",
+			"owner", "cover", "status", "folder", "duration", "download_type", "create_at"
+		FROM "task" ORDER BY "id" DESC LIMIT ?, ?`,
+			page*pageSize, pageSize,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		task, scanErr := scanTaskRow(rows, schemaVersion)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		tasks = append(tasks, task)
+	}
+	return tasks, rows.Err()
+}
+
+func DeleteTask(db *sql.DB, taskID int) error {
+	_, err := db.Exec(`DELETE FROM "task" WHERE "id" = ?`, taskID)
+	return err
+}
+
+func GetTask(db *sql.DB, taskID int) (*TaskInDB, error) {
+	task := TaskInDB{}
+	createAt := ""
+	var inc int
+	err := db.QueryRow(`SELECT
+		id, bvid, cid, format, title,
+		owner, cover, status, folder, duration, download_type,
+		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+		COALESCE(video_width,0), COALESCE(video_height,0),
+		COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
+		create_at
+	FROM task WHERE id = ?`,
+		taskID,
+	).Scan(
+		&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
+		&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
+		&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
+		&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
+		&task.Epid, &task.VideoCodec, &task.AudioCodec, &task.RetryOf,
+		&createAt,
+	)
+	task.IncludeDanmaku = inc != 0
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		err = db.QueryRow(`SELECT
+			id, bvid, cid, format, title,
+			owner, cover, status, folder, duration, download_type,
+			COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+			COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+			COALESCE(video_width,0), COALESCE(video_height,0), create_at
+		FROM task WHERE id = ?`,
+			taskID,
+		).Scan(
+			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
+			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
+			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
+			&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
+			&createAt,
+		)
+		task.IncludeDanmaku = inc != 0
+	}
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		err = db.QueryRow(`SELECT
+			"id", "bvid", "cid", "format", "title",
+			"owner", "cover", "status", "folder", "duration", "download_type", "create_at"
+		FROM "task" WHERE "id" = ?`,
+			taskID,
+		).Scan(
+			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
+			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType, &createAt,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	task.CreateAt, err = time.Parse("2006-01-02 15:04:05", createAt)
+	if err != nil {
+		return nil, err
+	}
+	return &task, nil
+}
+
+type RetryCheckResult int
+
+const (
+	RetryAllowed RetryCheckResult = iota
+	RetrySkipDuplicate
+	RetrySkipNonError
+)
+
+// CheckRetryAllowed ensures only failed ("error") tasks are retried and prevents duplicate retries.
+func CheckRetryAllowed(db *sql.DB, item TaskInDB) (RetryCheckResult, error) {
+	if item.RetryOf <= 0 {
+		return RetryAllowed, nil
+	}
+	src, err := GetTask(db, int(item.RetryOf))
+	if err == sql.ErrNoRows {
+		return RetrySkipNonError, nil
+	}
+	if err != nil {
+		return RetrySkipNonError, err
+	}
+	if src.Status != "error" {
+		return RetrySkipNonError, nil
+	}
+	var count int
+	err = db.QueryRow(`SELECT COUNT(*) FROM task WHERE retry_of = ?`, item.RetryOf).Scan(&count)
+	if err != nil && !strings.Contains(err.Error(), "no such column") {
+		return RetrySkipDuplicate, err
+	}
+	if err == nil && count > 0 {
+		return RetrySkipDuplicate, nil
+	}
+
+	key := item.RetryKey()
+	if HasActiveRetryKey(key) {
+		return RetrySkipDuplicate, nil
+	}
+	rows, err := db.Query(`SELECT bvid, cid, format, download_type, COALESCE(output_ext,''), COALESCE(include_danmaku,0) FROM task WHERE bvid = ? AND cid = ? AND format = ? AND status IN ('waiting', 'running', 'done')`,
+		item.Bvid, item.Cid, item.Format,
+	)
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		rows, err = db.Query(`SELECT bvid, cid, format, download_type, '', 0 FROM task WHERE bvid = ? AND cid = ? AND format = ? AND status IN ('waiting', 'running', 'done')`,
+			item.Bvid, item.Cid, item.Format,
+		)
+	}
+	if err != nil {
+		return RetrySkipDuplicate, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cand TaskInDB
+		var inc int
+		if scanErr := rows.Scan(&cand.Bvid, &cand.Cid, &cand.Format, &cand.DownloadType, &cand.OutputExt, &inc); scanErr != nil {
+			return RetrySkipDuplicate, scanErr
+		}
+		cand.IncludeDanmaku = inc != 0
+		if cand.RetryKey() == key {
+			return RetrySkipDuplicate, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return RetrySkipDuplicate, err
+	}
+	return RetryAllowed, nil
+}

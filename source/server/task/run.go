@@ -1,0 +1,247 @@
+package task
+
+import (
+	"kamiyadown/bilibili"
+	"kamiyadown/danmaku"
+	"kamiyadown/util"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"sync"
+)
+
+func (t *Task) Start() {
+	GlobalTaskMux.Lock()
+	if stopping {
+		GlobalTaskMux.Unlock()
+		return
+	}
+	if t.DownloadType == "" {
+		t.DownloadType = "merge"
+	}
+	t.mu.Lock()
+	t.ctx, t.cancel = context.WithCancel(context.Background())
+	t.phase = "waiting"
+	t.initTracksLocked()
+	t.mu.Unlock()
+	GlobalTaskList = append(GlobalTaskList, t)
+	taskWorkers.Add(1)
+	GlobalTaskMux.Unlock()
+	defer taskWorkers.Done()
+	defer t.cancel()
+	defer pruneHistory()
+	db := util.MustGetDB()
+	sessdata, err := bilibili.GetSessdata(db)
+	if err == nil {
+		err = t.execute(db, &bilibili.BiliClient{SESSDATA: sessdata})
+	}
+	if err != nil {
+		if t.wasCanceledByUser() {
+			if updateErr := t.UpdateStatus(db, "canceled", errors.New("任务已取消")); updateErr != nil {
+				log.Printf("cannot persist canceled task %d: %v", t.ID, updateErr)
+			}
+			return
+		}
+		if updateErr := t.UpdateStatus(db, "error", err); updateErr != nil {
+			log.Printf("cannot persist failed task %d: %v", t.ID, updateErr)
+		}
+	}
+}
+
+func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
+	type mediaItem struct {
+		kind string
+		urls []string
+	}
+	media := []mediaItem{}
+	if t.DownloadType != "video" {
+		urls := append([]string{t.Audio}, t.AudioBackupURLs...)
+		media = append(media, mediaItem{kind: "audio", urls: urls})
+	}
+	if t.DownloadType != "audio" {
+		urls := append([]string{t.Video}, t.VideoBackupURLs...)
+		media = append(media, mediaItem{kind: "video", urls: urls})
+	}
+
+	fragments := make([]string, len(media))
+	var tempDanmakuASS string
+	cleanup := func() {
+		for _, path := range fragments {
+			if path == "" {
+				continue
+			}
+			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+				log.Printf("temporary media cleanup: %v", err)
+			}
+		}
+		fragments = nil
+		if tempDanmakuASS != "" {
+			if err := os.Remove(tempDanmakuASS); err != nil && !os.IsNotExist(err) {
+				log.Printf("temporary danmaku cleanup: %v", err)
+			}
+			tempDanmakuASS = ""
+		}
+	}
+	defer cleanup()
+
+	// Always release the download slot before waiting for the merge slot.
+	var danmakuASSPath string
+	err := func() error {
+		if err := GlobalDownloadSem.AcquireContext(t.context()); err != nil {
+			return err
+		}
+		defer GlobalDownloadSem.Release()
+		if err := t.UpdateStatus(db, "running"); err != nil {
+			return err
+		}
+
+		// Download audio, video, and optional danmaku concurrently.
+		var wg sync.WaitGroup
+		var errOnce sync.Once
+		var firstErr error
+		threads := GetDownloadThreads()
+
+		for i, item := range media {
+			idx := i
+			it := item
+			fragPath := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+it.kind)
+			fragments[idx] = fragPath
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if dlErr := DownloadMediaWithMirrors(client, it.urls, t, it.kind, threads); dlErr != nil {
+					errOnce.Do(func() {
+						firstErr = fmt.Errorf("下载%s失败：%w", it.kind, dlErr)
+						if t.cancel != nil {
+							t.cancel()
+						}
+					})
+				}
+			}()
+		}
+		if t.IncludeDanmaku && t.DownloadType != "audio" {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				assPath, dmErr := t.prepareDanmaku(client)
+				if dmErr != nil {
+					errOnce.Do(func() {
+						firstErr = dmErr
+						if t.cancel != nil {
+							t.cancel()
+						}
+					})
+					return
+				}
+				danmakuASSPath = assPath
+				tempDanmakuASS = assPath
+			}()
+		}
+		wg.Wait()
+		return firstErr
+	}()
+	if err != nil {
+		return err
+	}
+
+	t.setPhase("waiting_merge")
+	if err := GlobalMergeSem.AcquireContext(t.context()); err != nil {
+		return err
+	}
+	defer GlobalMergeSem.Release()
+	t.setPhase("merging")
+	// Order inputs with video first, audio second when merging.
+	ordered := make([]string, 0, len(media))
+	for _, m := range media {
+		if m.kind == "video" {
+			ordered = append(ordered, filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+".video"))
+		}
+	}
+	for _, m := range media {
+		if m.kind == "audio" {
+			ordered = append(ordered, filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+".audio"))
+		}
+	}
+	if err := t.MergeMediaWithDanmaku(t.FilePath(), danmakuASSPath, ordered...); err != nil {
+		return err
+	}
+	// Publish completion after releasing the temporary input files.
+	cleanup()
+	if t.wasCanceledByUser() {
+		return context.Canceled
+	}
+	return t.UpdateStatus(db, "done")
+}
+
+func (t *Task) prepareDanmaku(client *bilibili.BiliClient) (string, error) {
+	mode := "sidecar"
+	if t.EffectiveOutputExt() == ".mkv" {
+		mode = "embedded"
+	}
+	t.reportDanmaku("fetching", 0.05, 0, 0, 0, 0, mode, "正在拉取弹幕分段…")
+	elems, fstats, err := danmaku.FetchAll(t.context(), client, t.Bvid, t.Cid, t.Duration, func(doneSegs, totalSegs, count int) {
+		pct := 0.1
+		if totalSegs > 0 {
+			pct = 0.1 + 0.7*float64(doneSegs)/float64(totalSegs)
+		}
+		t.reportDanmaku("fetching", pct, doneSegs, totalSegs, count, 0, mode, "")
+	})
+	if err != nil {
+		t.mu.Lock()
+		t.DanmakuStatus = "error:" + err.Error()
+		t.DanmakuCount = 0
+		t.mu.Unlock()
+		t.reportDanmaku("error", 1, fstats.DoneSegs, fstats.TotalSegs, 0, 0, mode, err.Error())
+		return "", fmt.Errorf("弹幕获取失败：%w（如需无字幕导出，请取消勾选「包含弹幕」）", err)
+	}
+	if len(elems) == 0 {
+		msg := fstats.Warning
+		if msg == "" {
+			msg = "该视频暂无弹幕"
+		}
+		t.mu.Lock()
+		t.DanmakuStatus = "empty"
+		t.DanmakuCount = 0
+		t.mu.Unlock()
+		t.reportDanmaku("empty", 1, fstats.DoneSegs, fstats.TotalSegs, 0, 0, mode, msg)
+		return "", fmt.Errorf("%s；已启用「包含弹幕」，请取消勾选后重试", msg)
+	}
+	advCount := fstats.Mode7Count + fstats.Mode9Count
+	t.reportDanmaku("converting", 0.88, fstats.DoneSegs, fstats.TotalSegs, len(elems), advCount, mode, "正在生成 ASS 高级弹幕…")
+	assPath := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+".danmaku.ass")
+	cstats, werr := danmaku.WriteASSFile(assPath, elems, t.VideoWidth, t.VideoHeight, danmaku.GetStyleConfig())
+	if werr != nil {
+		_ = os.Remove(assPath)
+		t.mu.Lock()
+		t.DanmakuStatus = "error:" + werr.Error()
+		t.DanmakuCount = 0
+		t.mu.Unlock()
+		t.reportDanmaku("error", 1, fstats.DoneSegs, fstats.TotalSegs, len(elems), advCount, mode, werr.Error())
+		return "", fmt.Errorf("写入 ASS 弹幕文件失败：%w", werr)
+	}
+	if cstats.RenderedCount == 0 {
+		_ = os.Remove(assPath)
+		t.mu.Lock()
+		t.DanmakuStatus = "empty"
+		t.DanmakuCount = 0
+		t.mu.Unlock()
+		msg := "没有可渲染的有效弹幕事件；如需无字幕导出，请取消勾选「包含弹幕」"
+		t.reportDanmaku("empty", 1, fstats.DoneSegs, fstats.TotalSegs, len(elems), advCount, mode, msg)
+		return "", errors.New(msg)
+	}
+	t.mu.Lock()
+	t.DanmakuStatus = mode
+	t.DanmakuCount = cstats.RenderedCount
+	t.mu.Unlock()
+	msg := fmt.Sprintf("共 %d 条（高级 %d 条）", cstats.RenderedCount, cstats.Mode7Count+cstats.Mode9Count)
+	if fstats.Warning != "" {
+		msg = msg + " · " + fstats.Warning
+	}
+	t.reportDanmaku("done", 1, fstats.DoneSegs, fstats.TotalSegs, cstats.RenderedCount, cstats.Mode7Count+cstats.Mode9Count, mode, msg)
+	return assPath, nil
+}

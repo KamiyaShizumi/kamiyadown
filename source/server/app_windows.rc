@@ -1,0 +1,27 @@
+1 ICON "../client/public/favicon.ico"
+
+1 VERSIONINFO
+FILEVERSION 2,3,0,0
+PRODUCTVERSION 2,3,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "KamiyaShizumi"
+      VALUE "FileDescription", "kamiyadown"
+      VALUE "FileVersion", "2.3.0"
+      VALUE "InternalName", "kamiyadown"
+      VALUE "LegalCopyright", "Copyright (c) KamiyaShizumi"
+      VALUE "OriginalFilename", "kamiyadown.exe"
+      VALUE "ProductName", "kamiyadown"
+      VALUE "ProductVersion", "2.3.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

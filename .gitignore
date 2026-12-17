@@ -1,0 +1,30 @@
+# Local toolchains, build caches, backups & verification outputs
+/.tools/
+/.build/
+/.validation/
+/.backups/
+/releases/
+
+# Local runtime / portable deployment directories & user data
+/kamiyadown/
+/bilidown/
+
+# Generated installer payload & build artifacts
+/source/installer/windows/payload.zip
+/source/client/node_modules/
+/source/client/dist/
+/source/client/test-results/
+/source/server/static/
+
+# Databases, binaries & local secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.exe
+*.exe~
+*.dmg
+*.zip
+.env
+.env.*

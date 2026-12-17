@@ -1,0 +1,633 @@
+package task
+
+import (
+	"kamiyadown/util"
+	"context"
+	"database/sql"
+	"fmt"
+	"log"
+	"math"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+type TrackSnapshot struct {
+	State       string  `json:"state"`
+	Progress    float64 `json:"progress"`
+	Downloaded  int64   `json:"downloaded"`
+	Total       int64   `json:"total"`
+	Speed       float64 `json:"speed"`
+	Known       bool    `json:"known"`
+	Connections int     `json:"connections"`
+	ChunksDone  int     `json:"chunksDone"`
+	ChunksTotal int     `json:"chunksTotal"`
+	Host        string  `json:"host,omitempty"`
+	Codec       string  `json:"codec,omitempty"`
+	Label       string  `json:"label,omitempty"`
+	Bitrate     int     `json:"bitrate,omitempty"`
+	Retries     int     `json:"retries"`
+}
+
+type MergeSnapshot struct {
+	State     string  `json:"state"`
+	Progress  float64 `json:"progress"`
+	Speed     string  `json:"speed,omitempty"`
+	OutTime   string  `json:"outTime,omitempty"`
+	Container string  `json:"container,omitempty"`
+}
+
+type DanmakuSnapshot struct {
+	State         string  `json:"state"` // waiting | fetching | converting | done | empty | error
+	Progress      float64 `json:"progress"`
+	DoneSegs      int     `json:"doneSegs"`
+	TotalSegs     int     `json:"totalSegs"`
+	TotalCount    int     `json:"totalCount"`
+	AdvancedCount int     `json:"advancedCount"`
+	Mode          string  `json:"mode,omitempty"` // embedded | sidecar
+	Message       string  `json:"message,omitempty"`
+}
+
+type Task struct {
+	TaskInDB
+	mu            sync.RWMutex
+	AudioProgress float64
+	VideoProgress float64
+	MergeProgress float64
+	phase         string
+	speed         float64
+	downloaded    int64
+	total         int64
+	sampledAt     time.Time
+	startedAt     time.Time
+	audioTrack    *TrackSnapshot
+	videoTrack    *TrackSnapshot
+	mergeStage    *MergeSnapshot
+	danmakuTrack   *DanmakuSnapshot
+	ctx            context.Context
+	cancel         context.CancelFunc
+	canceledByUser bool
+}
+
+type Snapshot struct {
+	TaskInDB
+	AudioProgress     float64          `json:"audioProgress"`
+	VideoProgress     float64          `json:"videoProgress"`
+	MergeProgress     float64          `json:"mergeProgress"`
+	Phase             string           `json:"phase"`
+	DownloadSpeed     float64          `json:"downloadSpeed"`
+	DownloadedBytes   int64            `json:"downloadedBytes"`
+	TotalBytes        int64            `json:"totalBytes"`
+	ProgressKnown     bool             `json:"progressKnown"`
+	AudioTrack        *TrackSnapshot   `json:"audioTrack,omitempty"`
+	VideoTrack        *TrackSnapshot   `json:"videoTrack,omitempty"`
+	MergeStage        *MergeSnapshot   `json:"mergeStage,omitempty"`
+	DanmakuTrack      *DanmakuSnapshot `json:"danmakuTrack,omitempty"`
+	AvgSpeed          float64          `json:"avgSpeed"`
+	ETASeconds        int              `json:"etaSeconds"`
+	ElapsedSeconds    int              `json:"elapsedSeconds"`
+	ActiveConnections int              `json:"activeConnections"`
+	ErrorMessage      string           `json:"errorMessage,omitempty"`
+}
+
+var GlobalTaskList = []*Task{}
+var GlobalTaskMux sync.Mutex
+var taskWorkers sync.WaitGroup
+var stopping bool
+var GlobalDownloadSem = util.NewSemaphore(3)
+var GlobalMergeSem = util.NewSemaphore(3)
+var downloadThreads atomic.Int32
+
+func init() {
+	downloadThreads.Store(6)
+}
+
+func SetDownloadThreads(n int) {
+	if n < 1 {
+		n = 1
+	} else if n > 16 {
+		n = 16
+	}
+	downloadThreads.Store(int32(n))
+}
+
+func GetDownloadThreads() int {
+	return int(downloadThreads.Load())
+}
+
+func SetMaxConcurrentDownloads(n int) {
+	if n < 1 {
+		n = 1
+	} else if n > 8 {
+		n = 8
+	}
+	GlobalDownloadSem.SetLimit(n)
+}
+
+func (t *Task) context() context.Context {
+	if t.ctx != nil {
+		return t.ctx
+	}
+	return context.Background()
+}
+
+func (t *Task) initTracksLocked() {
+	if t.DownloadType != "video" && t.audioTrack == nil {
+		t.audioTrack = &TrackSnapshot{
+			State:   "waiting",
+			Known:   true,
+			Codec:   t.AudioCodec,
+			Label:   t.AudioLabel,
+			Bitrate: t.AudioBitrate,
+		}
+	}
+	if t.DownloadType != "audio" && t.videoTrack == nil {
+		t.videoTrack = &TrackSnapshot{
+			State:   "waiting",
+			Known:   true,
+			Codec:   t.VideoCodec,
+			Label:   t.VideoLabel,
+			Bitrate: t.VideoBitrate,
+		}
+	}
+	if t.mergeStage == nil {
+		t.mergeStage = &MergeSnapshot{
+			State:     "waiting",
+			Container: strings.TrimPrefix(strings.ToUpper(t.EffectiveOutputExt()), "."),
+		}
+	}
+	if t.IncludeDanmaku && t.DownloadType != "audio" && t.danmakuTrack == nil {
+		mode := "sidecar"
+		if t.EffectiveOutputExt() == ".mkv" {
+			mode = "embedded"
+		}
+		t.danmakuTrack = &DanmakuSnapshot{
+			State: "waiting",
+			Mode:  mode,
+		}
+	}
+}
+
+func (t *Task) trackLocked(media string) *TrackSnapshot {
+	t.initTracksLocked()
+	if media == "audio" {
+		return t.audioTrack
+	}
+	return t.videoTrack
+}
+
+func (t *Task) setPhase(phase string) {
+	t.mu.Lock()
+	t.phase, t.speed = phase, 0
+	t.downloaded, t.total = 0, 0
+	t.initTracksLocked()
+	if phase == "waiting_merge" || phase == "merging" {
+		if t.mergeStage != nil {
+			t.mergeStage.State = phase
+		}
+	}
+	t.mu.Unlock()
+}
+
+func (t *Task) setTrackMeta(media, host string, connections, chunksDone, chunksTotal, retries int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tr := t.trackLocked(media)
+	if tr == nil {
+		return
+	}
+	if host != "" {
+		tr.Host = host
+	}
+	tr.Connections = connections
+	tr.ChunksDone = chunksDone
+	tr.ChunksTotal = chunksTotal
+	tr.Retries = retries
+}
+
+func finitePercent(current, total int64) float64 {
+	if total <= 0 {
+		return 0
+	}
+	return math.Min(1, math.Max(0, float64(current)/float64(total)))
+}
+
+func (t *Task) reportDownload(media string, current, total int64, speed float64, at time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.startedAt.IsZero() {
+		t.startedAt = at
+	}
+	t.sampledAt = at
+	cleanSpeed := math.Max(0, speed)
+	if math.IsNaN(cleanSpeed) || math.IsInf(cleanSpeed, 0) {
+		cleanSpeed = 0
+	}
+	pct := finitePercent(current, total)
+	tr := t.trackLocked(media)
+	if tr != nil {
+		tr.State = "downloading"
+		tr.Downloaded = current
+		tr.Total = total
+		tr.Known = total > 0
+		tr.Progress = pct
+		tr.Speed = cleanSpeed
+	}
+	if media == "audio" {
+		t.AudioProgress = pct
+	} else {
+		t.VideoProgress = pct
+	}
+	t.recomputeAggregateLocked(media, current, total, cleanSpeed)
+}
+
+func (t *Task) recomputeAggregateLocked(lastMedia string, lastCurrent, lastTotal int64, lastSpeed float64) {
+	audioActive := t.audioTrack != nil && t.audioTrack.State == "downloading"
+	videoActive := t.videoTrack != nil && t.videoTrack.State == "downloading"
+
+	if audioActive && videoActive {
+		t.phase = "video"
+		t.speed = t.audioTrack.Speed + t.videoTrack.Speed
+		t.downloaded = t.audioTrack.Downloaded + t.videoTrack.Downloaded
+		if t.audioTrack.Known && t.videoTrack.Known && t.audioTrack.Total > 0 && t.videoTrack.Total > 0 {
+			t.total = t.audioTrack.Total + t.videoTrack.Total
+		} else {
+			t.total = -1
+		}
+		return
+	}
+	if videoActive {
+		t.phase = "video"
+		t.speed = t.videoTrack.Speed
+		t.downloaded = t.videoTrack.Downloaded
+		t.total = t.videoTrack.Total
+		return
+	}
+	if audioActive {
+		t.phase = "audio"
+		t.speed = t.audioTrack.Speed
+		t.downloaded = t.audioTrack.Downloaded
+		t.total = t.audioTrack.Total
+		return
+	}
+	t.phase = lastMedia
+	t.speed = lastSpeed
+	t.downloaded = lastCurrent
+	t.total = lastTotal
+}
+
+func (t *Task) completeDownload(media string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	tr := t.trackLocked(media)
+	if tr != nil {
+		tr.State = "done"
+		tr.Progress = 1
+		tr.Speed = 0
+		tr.Connections = 0
+		if tr.Total > 0 && tr.Downloaded < tr.Total {
+			tr.Downloaded = tr.Total
+		}
+	}
+	if media == "audio" {
+		t.AudioProgress = 1
+	} else {
+		t.VideoProgress = 1
+	}
+	t.speed = 0
+}
+
+func (t *Task) reportDanmaku(state string, progress float64, doneSegs, totalSegs, totalCount, advCount int, mode, msg string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.initTracksLocked()
+	if t.danmakuTrack == nil {
+		t.danmakuTrack = &DanmakuSnapshot{}
+	}
+	t.danmakuTrack.State = state
+	t.danmakuTrack.Progress = progress
+	t.danmakuTrack.DoneSegs = doneSegs
+	t.danmakuTrack.TotalSegs = totalSegs
+	t.danmakuTrack.TotalCount = totalCount
+	t.danmakuTrack.AdvancedCount = advCount
+	if mode != "" {
+		t.danmakuTrack.Mode = mode
+	}
+	if msg != "" {
+		t.danmakuTrack.Message = msg
+	}
+}
+
+func (t *Task) reportMerge(progress float64, speed, outTime string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.MergeProgress = progress
+	t.initTracksLocked()
+	t.mergeStage.State = "merging"
+	t.mergeStage.Progress = progress
+	if speed != "" {
+		t.mergeStage.Speed = speed
+	}
+	if outTime != "" {
+		t.mergeStage.OutTime = outTime
+	}
+}
+
+func (t *Task) Snapshot() Snapshot {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	data := t.TaskInDB
+	// Signed media URLs are unnecessary in progress responses.
+	data.Audio, data.Video = "", ""
+	data.AudioBackupURLs, data.VideoBackupURLs = nil, nil
+
+	speed := t.speed
+	stale := time.Since(t.sampledAt) > 3*time.Second
+	if t.Status != "running" || (t.phase != "audio" && t.phase != "video") || stale {
+		speed = 0
+	}
+
+	var audioCopy *TrackSnapshot
+	if t.audioTrack != nil {
+		c := *t.audioTrack
+		if t.Status != "running" || c.State != "downloading" || stale {
+			c.Speed = 0
+		}
+		if t.Status != "running" {
+			c.Connections = 0
+		}
+		audioCopy = &c
+	}
+	var videoCopy *TrackSnapshot
+	if t.videoTrack != nil {
+		c := *t.videoTrack
+		if t.Status != "running" || c.State != "downloading" || stale {
+			c.Speed = 0
+		}
+		if t.Status != "running" {
+			c.Connections = 0
+		}
+		videoCopy = &c
+	}
+	var mergeCopy *MergeSnapshot
+	if t.mergeStage != nil {
+		c := *t.mergeStage
+		mergeCopy = &c
+	}
+	var danmakuCopy *DanmakuSnapshot
+	if t.danmakuTrack != nil {
+		c := *t.danmakuTrack
+		danmakuCopy = &c
+	}
+
+	activeConns := 0
+	var totalDownloaded, totalExpected int64
+	knownAll := true
+	if audioCopy != nil {
+		activeConns += audioCopy.Connections
+		totalDownloaded += audioCopy.Downloaded
+		if audioCopy.Known && audioCopy.Total > 0 {
+			totalExpected += audioCopy.Total
+		} else if audioCopy.State == "downloading" {
+			knownAll = false
+		}
+	}
+	if videoCopy != nil {
+		activeConns += videoCopy.Connections
+		totalDownloaded += videoCopy.Downloaded
+		if videoCopy.Known && videoCopy.Total > 0 {
+			totalExpected += videoCopy.Total
+		} else if videoCopy.State == "downloading" {
+			knownAll = false
+		}
+	}
+
+	elapsed := 0
+	avgSpeed := 0.0
+	if !t.startedAt.IsZero() {
+		elapsed = int(math.Max(0, time.Since(t.startedAt).Seconds()))
+		if elapsed > 0 && totalDownloaded > 0 && (t.phase == "audio" || t.phase == "video") {
+			avgSpeed = float64(totalDownloaded) / float64(elapsed)
+		}
+	}
+	eta := 0
+	if speed > 0 && knownAll && totalExpected > totalDownloaded {
+		eta = int(math.Ceil(float64(totalExpected-totalDownloaded) / speed))
+	}
+
+	progressKnown := (t.phase == "merging" && t.Duration > 0) || t.total > 0
+	return Snapshot{
+		TaskInDB:          data,
+		AudioProgress:     t.AudioProgress,
+		VideoProgress:     t.VideoProgress,
+		MergeProgress:     t.MergeProgress,
+		Phase:             t.phase,
+		DownloadSpeed:     speed,
+		DownloadedBytes:   t.downloaded,
+		TotalBytes:        t.total,
+		ProgressKnown:     progressKnown,
+		AudioTrack:        audioCopy,
+		VideoTrack:        videoCopy,
+		MergeStage:        mergeCopy,
+		DanmakuTrack:      danmakuCopy,
+		AvgSpeed:          avgSpeed,
+		ETASeconds:        eta,
+		ElapsedSeconds:    elapsed,
+		ActiveConnections: activeConns,
+		ErrorMessage:      t.ErrorMessage,
+	}
+}
+
+func Snapshots() []Snapshot {
+	GlobalTaskMux.Lock()
+	tasks := append([]*Task(nil), GlobalTaskList...)
+	GlobalTaskMux.Unlock()
+	result := make([]Snapshot, 0, len(tasks))
+	for _, t := range tasks {
+		result = append(result, t.Snapshot())
+	}
+	return result
+}
+
+func pruneHistory() {
+	GlobalTaskMux.Lock()
+	defer GlobalTaskMux.Unlock()
+	// Retain recent terminal states long enough for polling clients, while
+	// keeping memory and response size independent of the application's age.
+	keep := make([]*Task, 0, len(GlobalTaskList))
+	completed := 0
+	for i := len(GlobalTaskList) - 1; i >= 0; i-- {
+		t := GlobalTaskList[i]
+		t.mu.RLock()
+		terminal := t.Status == "done" || t.Status == "error" || t.Status == "canceled"
+		t.mu.RUnlock()
+		if terminal {
+			completed++
+			if completed > 256 {
+				continue
+			}
+		}
+		keep = append(keep, t)
+	}
+	for left, right := 0, len(keep)-1; left < right; left, right = left+1, right-1 {
+		keep[left], keep[right] = keep[right], keep[left]
+	}
+	GlobalTaskList = keep
+}
+
+func (t *Task) wasCanceledByUser() bool {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.canceledByUser
+}
+
+func HasActiveRetryKey(key string) bool {
+	if key == "" {
+		return false
+	}
+	GlobalTaskMux.Lock()
+	tasks := append([]*Task(nil), GlobalTaskList...)
+	GlobalTaskMux.Unlock()
+	for _, t := range tasks {
+		t.mu.RLock()
+		active := t.Status == "waiting" || t.Status == "running"
+		rk := ""
+		if active {
+			rk = t.RetryKey()
+		}
+		t.mu.RUnlock()
+		if active && rk == key {
+			return true
+		}
+	}
+	return false
+}
+
+func Cancel(id int64) bool {
+	GlobalTaskMux.Lock()
+	var target *Task
+	for _, t := range GlobalTaskList {
+		if t.ID == id {
+			target = t
+			break
+		}
+	}
+	GlobalTaskMux.Unlock()
+	if target == nil {
+		return false
+	}
+	target.mu.Lock()
+	active := target.Status == "waiting" || target.Status == "running"
+	cancelFn := target.cancel
+	if active && cancelFn != nil {
+		target.canceledByUser = true
+	}
+	target.mu.Unlock()
+	if !active || cancelFn == nil {
+		return false
+	}
+	cancelFn()
+	return true
+}
+
+func Forget(id int64) {
+	GlobalTaskMux.Lock()
+	defer GlobalTaskMux.Unlock()
+	for i, t := range GlobalTaskList {
+		if t.ID == id {
+			GlobalTaskList = append(GlobalTaskList[:i], GlobalTaskList[i+1:]...)
+			return
+		}
+	}
+}
+
+func (t *Task) UpdateStatus(db *sql.DB, status TaskStatus, failures ...error) error {
+	var errMsg string
+	for _, failure := range failures {
+		if failure != nil {
+			errMsg = failure.Error()
+			break
+		}
+	}
+	var dmStatus string
+	var dmCount int
+	t.mu.Lock()
+	t.Status = status
+	dmStatus = t.DanmakuStatus
+	dmCount = t.DanmakuCount
+	if status == "done" || status == "error" || status == "canceled" {
+		t.phase = string(status)
+		t.speed = 0
+		if t.audioTrack != nil {
+			t.audioTrack.Connections = 0
+			if (status == "error" || status == "canceled") && t.audioTrack.State == "downloading" {
+				t.audioTrack.State = string(status)
+			}
+		}
+		if t.videoTrack != nil {
+			t.videoTrack.Connections = 0
+			if (status == "error" || status == "canceled") && t.videoTrack.State == "downloading" {
+				t.videoTrack.State = string(status)
+			}
+		}
+		if t.mergeStage != nil {
+			if status == "done" {
+				t.mergeStage.State = "done"
+				t.mergeStage.Progress = 1
+			} else if t.mergeStage.State == "merging" || t.mergeStage.State == "waiting_merge" {
+				t.mergeStage.State = string(status)
+			}
+		}
+		if t.danmakuTrack != nil && status == "canceled" && (t.danmakuTrack.State == "fetching" || t.danmakuTrack.State == "converting" || t.danmakuTrack.State == "waiting") {
+			t.danmakuTrack.State = "canceled"
+		}
+		if errMsg != "" {
+			t.ErrorMessage = errMsg
+		}
+	}
+	t.mu.Unlock()
+
+	var err error
+	if errMsg != "" {
+		_, err = db.Exec(`UPDATE task SET status = ?, error_message = ?, danmaku_status = ?, danmaku_count = ? WHERE id = ?`, status, errMsg, dmStatus, dmCount, t.ID)
+		if err != nil && strings.Contains(err.Error(), "no such column") {
+			_, err = db.Exec(`UPDATE task SET status = ? WHERE id = ?`, status, t.ID)
+		}
+	} else {
+		_, err = db.Exec(`UPDATE task SET status = ?, danmaku_status = ?, danmaku_count = ? WHERE id = ?`, status, dmStatus, dmCount, t.ID)
+		if err != nil && strings.Contains(err.Error(), "no such column") {
+			_, err = db.Exec(`UPDATE task SET status = ? WHERE id = ?`, status, t.ID)
+		}
+	}
+	if status != "canceled" {
+		for _, failure := range failures {
+			if failure == nil {
+				continue
+			}
+			if logErr := util.CreateLog(db, fmt.Sprintf("Task-%d-Error: %v", t.ID, failure)); logErr != nil {
+				log.Printf("cannot persist task failure: %v", logErr)
+			}
+		}
+	}
+	return err
+}
+
+func Shutdown(ctx context.Context) error {
+	GlobalTaskMux.Lock()
+	stopping = true
+	for _, t := range GlobalTaskList {
+		if t.cancel != nil {
+			t.cancel()
+		}
+	}
+	GlobalTaskMux.Unlock()
+	done := make(chan struct{})
+	go func() { taskWorkers.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}

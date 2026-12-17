@@ -1,0 +1,673 @@
+import van, { State } from 'vanjs-core'
+import PQueue from 'p-queue'
+import { Route, goto, now } from '../router'
+import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
+import { cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, MergeSnapshot, showFile, TrackSnapshot } from './data'
+import { createTask, getPlayInfo } from '../work/data'
+import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
+import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../view'
+import { PlayerModalComp } from './playerModal'
+import { Icon } from '../icons'
+import {
+    buildRetryTaskInit,
+    formatRetrySummary,
+    planFailedTaskRetries,
+    RetryReport,
+    RetrySkippedDuplicateItem,
+    RetryUnretryableItem,
+} from './retry'
+import {
+    formatBitrate,
+    formatBytes,
+    formatDuration,
+    formatSpeed,
+    isDownloadPhase,
+    phaseLabels,
+    trackStateLabels,
+    transferPhase,
+} from './transfer'
+
+type ViewTask = TaskInDB & {
+    state: State<TaskStatus>
+    progress: State<number>
+    step: State<string>
+    busy: State<boolean>
+    phase: State<string>
+    speed: State<number>
+    received: State<number>
+    total: State<number>
+    known: State<boolean>
+    expanded: State<boolean>
+    audioTrack: State<TrackSnapshot | null>
+    videoTrack: State<TrackSnapshot | null>
+    mergeStage: State<MergeSnapshot | null>
+    danmakuTrack: State<DanmakuSnapshot | null>
+    hasDanmaku: State<boolean>
+    avgSpeed: State<number>
+    etaSeconds: State<number>
+    elapsedSeconds: State<number>
+    activeConnections: State<number>
+    errorText: State<string>
+    streamSummary: State<string>
+}
+
+type Filter = 'all' | 'active' | 'done' | 'error' | 'canceled'
+const { a, button, div, img, input, li, p, span, ul } = van.tags
+const PAGE_SIZE = 60
+
+export class TaskRoute {
+    element: HTMLElement
+    player = new PlayerModalComp()
+    loading = van.state(false)
+    moreBusy = van.state(false)
+    hasMore = van.state(false)
+    retryingFailed = van.state(false)
+    retriedSourceIds = new Set<number>()
+    retryReport = van.state<RetryReport | null>(null)
+    retryControllers: AbortController[] = []
+    tasks = van.state<ViewTask[]>([])
+    taskMap = new Map<number, ViewTask>()
+    filter = van.state<Filter>('all')
+    query = van.state('')
+    error = van.state('')
+    pollError = van.state('')
+    totalSpeed = van.state(0)
+    downloadCount = van.state(0)
+    pollInFlight?: number
+    page = 0
+    generation = 0
+    timer?: ReturnType<typeof setTimeout>
+    failedCount = van.derive(() => this.tasks.val.filter(t => t.state.val === 'error').length)
+    filtered = van.derive(() => this.tasks.val.filter(task => {
+        const matchesStatus = this.filter.val === 'all' || (this.filter.val === 'active' ? ['waiting', 'running'].includes(task.state.val) : task.state.val === this.filter.val)
+        return matchesStatus && (task.title + ' ' + task.owner).toLocaleLowerCase().includes(this.query.val.toLocaleLowerCase().trim())
+    }))
+    visibleTasks = van.derive(() => new Set(this.filtered.val))
+
+    constructor() {
+        window.addEventListener('hashchange', () => {
+            if (!this.active()) {
+                clearTimeout(this.timer)
+                this.generation++
+                for (const c of this.retryControllers) c.abort()
+                this.retryControllers = []
+            }
+        })
+        document.addEventListener('visibilitychange', () => {
+            clearTimeout(this.timer)
+            if (!document.hidden && this.active() && !this.loading.val) this.load()
+        })
+        this.element = Route({
+            rule: 'task',
+            Loader: () => div(
+                div({ class: 'task-heading-row' },
+                    PageHeading('下载列表', '查看传输进度，展开详情与播放管理已保存的内容。'),
+                    div({ class: 'task-heading-actions' },
+                        button({
+                            class: 'btn btn-secondary retry-failed-btn',
+                            type: 'button',
+                            'aria-label': '仅重试失败项',
+                            disabled: () => this.retryingFailed.val || this.failedCount.val === 0,
+                            title: () => this.failedCount.val === 0 ? '当前没有失败任务' : `重试失败项（当前 ${this.failedCount.val} 项失败）`,
+                            onclick: () => this.retryFailedTasks(),
+                        }, Icon('refresh'), span(() => this.retryingFailed.val ? '正在重试…' : '仅重试失败项')),
+                        a({ class: 'btn btn-secondary new-download', href: '#/work', 'aria-label': '添加下载' }, Icon('plus'), span('添加下载')),
+                    ),
+                ),
+                this.Toolbar(),
+                this.RetryReportBanner(),
+                div({ class: 'task-error', role: 'alert', hidden: () => !this.error.val && !this.pollError.val },
+                    p(() => this.error.val || this.pollError.val), button({ class: 'btn btn-secondary', onclick: () => this.load() }, '重试'),
+                ),
+                () => this.loading.val ? LoadingBox() : div(
+                    div({ class: 'download-summary' },
+                        p({ class: 'task-count', role: 'status' }, () => `已加载 ${this.tasks.val.length} 项，当前显示 ${this.filtered.val.length} 项`),
+                        div({ class: 'summary-right' },
+                            p({ class: 'total-download-speed', 'aria-label': '所有任务的总下载速度' }, Icon('download'), span('总下载速度'), span({ class: 'speed-value' }, () => formatSpeed(this.totalSpeed.val)),
+                                span({ class: 'download-count', hidden: () => this.downloadCount.val === 0 }, () => `${this.downloadCount.val} 项下载中`)),
+                            button({
+                                class: 'btn btn-link summary-expand-all',
+                                type: 'button',
+                                hidden: () => !this.filtered.val.length,
+                                onclick: () => {
+                                    const anyCollapsed = this.filtered.val.some(t => !t.expanded.val)
+                                    this.filtered.val.forEach(t => t.expanded.val = anyCollapsed)
+                                },
+                            }, () => this.filtered.val.some(t => !t.expanded.val) ? '全部展开' : '全部收起'),
+                        ),
+                    ),
+                    this.TaskList(),
+                    () => this.filtered.val.length ? '' : div(this.tasks.val.length
+                        ? EmptyState('download', '没有匹配的下载', '试试其他状态，或更换搜索词。')
+                        : div(EmptyState('download', '还没有下载任务', '解析视频并选择画质后，下载任务会显示在这里。'),
+                            div({ class: 'empty-action' }, a({ class: 'btn btn-primary', href: '#/work' }, '去解析视频')),
+                        )),
+                    div({ class: 'load-more', hidden: () => !this.hasMore.val },
+                        button({ class: 'btn btn-secondary', disabled: this.moreBusy, onclick: () => this.loadMore() }, () => this.moreBusy.val ? '正在加载…' : '加载更多记录'),
+                    ),
+                ),
+            ),
+            async onFirst() { await checkLogin() },
+            onLoad: () => { if (!GLOBAL_HAS_LOGIN.val) return goto('login'); this.load() },
+        })
+    }
+
+    active() { return now.val.split('/')[0] === 'task' }
+
+    make(task: TaskInDB): ViewTask {
+        return {
+            ...task,
+            state: van.state(task.status),
+            progress: van.state(0),
+            step: van.state('正在准备下载'),
+            busy: van.state(false),
+            phase: van.state(''),
+            speed: van.state(0),
+            received: van.state(0),
+            total: van.state(0),
+            known: van.state(true),
+            expanded: van.state(false),
+            audioTrack: van.state<TrackSnapshot | null>(null),
+            videoTrack: van.state<TrackSnapshot | null>(null),
+            mergeStage: van.state<MergeSnapshot | null>(null),
+            danmakuTrack: van.state<DanmakuSnapshot | null>(task.includeDanmaku && task.danmakuStatus ? {
+                state: task.danmakuStatus === 'empty' ? 'empty' : task.danmakuStatus.startsWith('error:') ? 'error' : 'done',
+                progress: 1,
+                doneSegs: 0,
+                totalSegs: 0,
+                totalCount: task.danmakuCount || 0,
+                advancedCount: 0,
+                mode: task.danmakuStatus === 'embedded' || task.danmakuStatus === 'sidecar' ? task.danmakuStatus : undefined,
+                message: task.danmakuStatus === 'empty'
+                    ? '该视频暂无弹幕'
+                    : task.danmakuStatus.startsWith('error:')
+                        ? task.danmakuStatus.slice(6)
+                        : task.danmakuCount
+                            ? `共 ${task.danmakuCount} 条 (${task.danmakuStatus === 'embedded' ? 'MKV 内嵌 danmaku 轨' : 'MP4 外挂 .ass'})`
+                            : undefined,
+            } : null),
+            hasDanmaku: van.state(Boolean(task.includeDanmaku && (task.danmakuStatus === 'embedded' || task.danmakuStatus === 'sidecar' || (task.danmakuCount ?? 0) > 0))),
+            avgSpeed: van.state(0),
+            etaSeconds: van.state(0),
+            elapsedSeconds: van.state(0),
+            activeConnections: van.state(0),
+            errorText: van.state(task.errorMessage || ''),
+            streamSummary: van.state(task.streamInfo || ''),
+        }
+    }
+
+    private syncTaskMap(list: ViewTask[]) {
+        this.taskMap.clear()
+        for (const t of list) this.taskMap.set(t.id, t)
+    }
+
+    async load() {
+        clearTimeout(this.timer)
+        const version = ++this.generation
+        this.loading.val = true
+        this.error.val = ''
+        this.pollError.val = ''
+        this.totalSpeed.val = 0
+        this.downloadCount.val = 0
+        this.page = 0
+        try {
+            const list = await getTaskList(0, PAGE_SIZE)
+            if (!list || version !== this.generation || !this.active()) return
+            const mapped = list.map(task => this.make(task))
+            this.syncTaskMap(mapped)
+            this.tasks.val = mapped
+            this.hasMore.val = list.length === PAGE_SIZE
+        } catch (error) {
+            if (version === this.generation) this.error.val = error instanceof Error ? error.message : '无法读取下载列表，请重试。'
+        } finally {
+            if (version === this.generation) { this.loading.val = false; if (this.active()) this.poll(version) }
+        }
+    }
+
+    async loadMore() {
+        if (this.moreBusy.val) return
+        const version = this.generation
+        this.moreBusy.val = true
+        try {
+            const list = await getTaskList(this.page + 1, PAGE_SIZE)
+            if (!list || version !== this.generation) return
+            const extra = list.filter(t => !this.taskMap.has(t.id)).map(t => this.make(t))
+            for (const t of extra) this.taskMap.set(t.id, t)
+            this.tasks.val = this.tasks.val.concat(extra)
+            this.page++
+            this.hasMore.val = list.length === PAGE_SIZE
+        } catch (error) { this.error.val = error instanceof Error ? error.message : '加载失败，请重试。' }
+        finally { this.moreBusy.val = false }
+    }
+
+    async poll(version: number) {
+        if (version !== this.generation || !this.active() || document.hidden || this.pollInFlight === version) return
+        this.pollInFlight = version
+        try {
+            const active = await getActiveTask()
+            if (!active || version !== this.generation || !this.active()) return
+            this.pollError.val = ''
+            const additions: ViewTask[] = []
+            let totalSpeed = 0
+            let count = 0
+            for (const item of active) {
+                const phase = transferPhase(item)
+                const downloading = item.status === 'running' && isDownloadPhase(phase)
+                const rawSpeed = item.downloadSpeed ?? 0
+                const speed = downloading && Number.isFinite(rawSpeed) ? Math.max(0, rawSpeed) : 0
+                totalSpeed += speed
+                if (downloading) count++
+                let task = this.taskMap.get(item.id)
+                if (!task && ['waiting', 'running'].includes(item.status)) {
+                    task = this.make(item)
+                    additions.push(task)
+                    this.taskMap.set(item.id, task)
+                }
+                if (!task) continue
+                if (task.state.val !== item.status) task.state.val = item.status
+                if (task.phase.val !== phase) task.phase.val = phase
+                if (task.speed.val !== speed) task.speed.val = speed
+                const received = Math.max(0, item.downloadedBytes ?? 0)
+                if (task.received.val !== received) task.received.val = received
+                const total = Math.max(0, item.totalBytes ?? 0)
+                if (task.total.val !== total) task.total.val = total
+                const known = item.progressKnown ?? true
+                if (task.known.val !== known) task.known.val = known
+                const rawProgress = phase === 'audio' ? item.audioProgress : phase === 'video' ? item.videoProgress : phase === 'merging' ? item.mergeProgress : 0
+                const pct = Math.max(0, Math.min(100, Number.isFinite(rawProgress) ? rawProgress * 100 : 0))
+                if (task.progress.val !== pct) task.progress.val = pct
+                const nextStep = phaseLabels[phase] || '正在准备下载'
+                if (task.step.val !== nextStep) task.step.val = nextStep
+
+                task.audioTrack.val = item.audioTrack || null
+                task.videoTrack.val = item.videoTrack || null
+                task.mergeStage.val = item.mergeStage || null
+                if (item.danmakuTrack) {
+                    task.danmakuTrack.val = item.danmakuTrack
+                    task.hasDanmaku.val = item.danmakuTrack.state === 'done' && item.danmakuTrack.totalCount > 0
+                }
+                task.avgSpeed.val = Math.max(0, item.avgSpeed ?? 0)
+                task.etaSeconds.val = Math.max(0, item.etaSeconds ?? 0)
+                task.elapsedSeconds.val = Math.max(0, item.elapsedSeconds ?? 0)
+                task.activeConnections.val = Math.max(0, item.activeConnections ?? 0)
+                if (item.errorMessage) task.errorText.val = item.errorMessage
+                if (item.streamInfo) task.streamSummary.val = item.streamInfo
+            }
+            if (additions.length) this.tasks.val = additions.reverse().concat(this.tasks.val)
+            this.totalSpeed.val = totalSpeed
+            this.downloadCount.val = count
+        } catch {
+            if (version === this.generation) {
+                this.pollError.val = '进度暂时无法更新，请检查应用是否仍在运行。'
+                this.totalSpeed.val = 0
+                this.downloadCount.val = 0
+                this.tasks.val.forEach(task => task.speed.val = 0)
+            }
+        } finally {
+            if (this.pollInFlight === version) this.pollInFlight = undefined
+            if (version === this.generation && this.active() && !document.hidden) {
+                const busy = this.tasks.val.some(task => ['waiting', 'running'].includes(task.state.val))
+                this.timer = setTimeout(() => this.poll(version), busy ? 1000 : 5000)
+            }
+        }
+    }
+
+    RetryReportBanner() {
+        return () => {
+            const report = this.retryReport.val
+            if (!report) return ''
+            return div({ class: 'retry-report', role: 'status' },
+                div({ class: 'retry-report-head' },
+                    p(formatRetrySummary(report)),
+                    button({
+                        class: 'icon-button retry-report-close',
+                        type: 'button',
+                        'aria-label': '关闭重试结果提示',
+                        onclick: () => this.retryReport.val = null,
+                    }, Icon('close')),
+                ),
+                report.error ? p({ class: 'retry-report-error', role: 'alert' }, report.error) : '',
+                report.unretryable.length ? ul({ class: 'retry-report-list' },
+                    report.unretryable.map(item => li(`${item.title}：${item.reason}`)),
+                ) : '',
+            )
+        }
+    }
+
+    async retryFailedTasks() {
+        if (this.retryingFailed.val) return
+        this.retryingFailed.val = true
+        this.retryReport.val = null
+        this.error.val = ''
+        const controllers: AbortController[] = []
+        this.retryControllers = controllers
+        try {
+            const snapshot = this.tasks.val.map(t => ({
+                ...t,
+                liveStatus: t.state.val,
+            }))
+            const plan = planFailedTaskRetries(snapshot, this.retriedSourceIds)
+            const unretryable: RetryUnretryableItem[] = [...plan.unretryable]
+            const skippedDuplicate: RetrySkippedDuplicateItem[] = [...plan.skippedDuplicate]
+
+            if (!plan.candidates.length) {
+                this.retryReport.val = { retried: 0, skippedDuplicate, unretryable }
+                return
+            }
+
+            const resolved: { sourceId: number; title: string; init: TaskInitData }[] = []
+            const queue = new PQueue({ concurrency: 4 })
+            for (const cand of plan.candidates) {
+                queue.add(async () => {
+                    const controller = new AbortController()
+                    controllers.push(controller)
+                    try {
+                        const playInfo = await getPlayInfo(cand.bvid, cand.cid, controller, cand.epid || 0)
+                        const built = buildRetryTaskInit(cand, playInfo)
+                        if (built.ok) {
+                            resolved.push({ sourceId: cand.id, title: cand.title, init: built.init })
+                        } else {
+                            unretryable.push({ id: cand.id, title: cand.title, reason: built.reason })
+                        }
+                    } catch (err) {
+                        unretryable.push({
+                            id: cand.id,
+                            title: cand.title,
+                            reason: err instanceof Error ? err.message : '无法获取视频流地址',
+                        })
+                    }
+                })
+            }
+            await queue.onIdle()
+
+            let created = 0
+            let serverSkippedDup = 0
+            let submitError = ''
+            const succeededSourceIds: number[] = []
+            for (let i = 0; i < resolved.length; i += 200) {
+                const chunk = resolved.slice(i, i + 200)
+                try {
+                    const res = await createTask(chunk.map(item => item.init))
+                    const payload = (res.data || null) as { created?: number; skippedDuplicate?: number } | null
+                    const chunkCreated = typeof payload?.created === 'number' ? payload.created : chunk.length
+                    created += chunkCreated
+                    if (typeof payload?.skippedDuplicate === 'number') {
+                        serverSkippedDup += payload.skippedDuplicate
+                    }
+                    for (const item of chunk) {
+                        succeededSourceIds.push(item.sourceId)
+                    }
+                } catch (err) {
+                    submitError = err instanceof Error ? err.message : '提交重试任务失败'
+                    break
+                }
+            }
+
+            for (const sid of succeededSourceIds) {
+                this.retriedSourceIds.add(sid)
+            }
+            for (let i = 0; i < serverSkippedDup; i++) {
+                skippedDuplicate.push({ id: 0, title: '', reason: '后端检测到重复重试并已跳过' })
+            }
+
+            if (created > 0) {
+                notify(`已重试 ${created} 项失败任务`)
+                try {
+                    const latest = await getTaskList(0, PAGE_SIZE)
+                    if (latest && this.active()) {
+                        const additions: ViewTask[] = []
+                        for (const item of latest) {
+                            if (!this.taskMap.has(item.id)) {
+                                const view = this.make(item)
+                                this.taskMap.set(item.id, view)
+                                additions.push(view)
+                            }
+                        }
+                        if (additions.length) {
+                            this.tasks.val = additions.concat(this.tasks.val)
+                        }
+                    }
+                } catch {}
+                if (this.active()) {
+                    this.poll(this.generation)
+                }
+            }
+
+            this.retryReport.val = {
+                retried: created,
+                skippedDuplicate,
+                unretryable,
+                ...(submitError ? { error: submitError } : {}),
+            }
+        } finally {
+            this.retryControllers = []
+            this.retryingFailed.val = false
+        }
+    }
+
+    Toolbar() {
+        const filters: [Filter, string][] = [['all', '全部'], ['active', '进行中'], ['done', '已完成'], ['error', '失败'], ['canceled', '已取消']]
+        return div({ class: 'task-toolbar' },
+            div({ class: 'task-filters', role: 'group', 'aria-label': '按下载状态筛选' },
+                filters.map(([value, title]) => button({
+                    class: () => `filter-button ${this.filter.val === value ? 'active' : ''}`,
+                    'aria-pressed': () => String(this.filter.val === value), onclick: () => this.filter.val = value,
+                }, title)),
+            ),
+            div({ class: 'task-search-wrap' }, Icon('search'), input({
+                class: 'form-control task-search', type: 'search', placeholder: '搜索标题或发布者', 'aria-label': '搜索下载记录', value: this.query,
+                oninput: event => this.query.val = event.target.value,
+            })),
+        )
+    }
+
+    TaskList() {
+        const list = div({ class: 'task-list', hidden: () => !this.filtered.val.length })
+        const rows = new Map<ViewTask, HTMLElement>()
+        // Keep rows connected while filtering so focus and reactive bindings survive.
+        return div(() => {
+            const tasks = this.tasks.val
+            const current = new Set(tasks)
+            for (const [task, row] of rows) if (!current.has(task)) { row.remove(); rows.delete(task) }
+            tasks.forEach((task, index) => {
+                let row = rows.get(task)
+                if (!row) { row = this.TaskItem(task); rows.set(task, row) }
+                if (list.children[index] !== row) list.insertBefore(row, list.children[index] || null)
+            })
+            return list
+        })
+    }
+
+    private TrackCard(title: string, trackState: State<TrackSnapshot | null>) {
+        return () => {
+            const tr = trackState.val
+            if (!tr) return ''
+            const pct = Math.round(Math.max(0, Math.min(1, tr.progress)) * 100)
+            const spec = [tr.label, tr.codec ? tr.codec.split('.')[0] : '', formatBitrate(tr.bitrate || 0)].filter(Boolean).join(' · ')
+            const stats: string[] = []
+            if (tr.total > 0) stats.push(`${formatBytes(tr.downloaded)} / ${formatBytes(tr.total)}`)
+            else if (tr.downloaded > 0) stats.push(formatBytes(tr.downloaded))
+            if (tr.state === 'downloading' && tr.speed > 0) stats.push(formatSpeed(tr.speed))
+            if (tr.chunksTotal > 1) stats.push(`分片 ${tr.chunksDone}/${tr.chunksTotal}`)
+            if (tr.connections > 0) stats.push(`${tr.connections} 线程`)
+            if (tr.host) stats.push(tr.host)
+            if (tr.retries > 0) stats.push(`重试 ${tr.retries}`)
+
+            return div({ class: 'track-card' },
+                div({ class: 'track-head' },
+                    span({ class: 'track-name' }, title),
+                    span({ class: 'track-state' }, `${trackStateLabels[tr.state] || tr.state}${tr.known ? ` ${pct}%` : ''}`),
+                ),
+                div({ class: `track-bar ${tr.state === 'downloading' && !tr.known ? 'progress-indeterminate' : ''}` },
+                    div({ style: tr.known ? `transform: scaleX(${pct / 100})` : '' }),
+                ),
+                spec ? p({ class: 'track-spec' }, spec) : '',
+                p({ class: 'track-meta' }, stats.join(' · ') || '准备中'),
+            )
+        }
+    }
+
+    private MergeCard(task: ViewTask) {
+        return () => {
+            const m = task.mergeStage.val
+            if (!m) return ''
+            const pct = Math.round(Math.max(0, Math.min(1, m.progress)) * 100)
+            const meta = [m.container ? `容器 ${m.container}` : '', m.speed ? `速率 ${m.speed}` : '', m.outTime ? `已处理 ${m.outTime}` : ''].filter(Boolean).join(' · ')
+            return div({ class: 'track-card' },
+                div({ class: 'track-head' },
+                    span({ class: 'track-name' }, '媒体封装'),
+                    span({ class: 'track-state' }, `${trackStateLabels[m.state] || m.state}${m.state === 'merging' && task.duration > 0 ? ` ${pct}%` : ''}`),
+                ),
+                div({ class: 'track-bar' },
+                    div({ style: `transform: scaleX(${pct / 100})` }),
+                ),
+                p({ class: 'track-meta' }, meta || (task.downloadType === 'audio' ? '单轨封装与元数据写入' : '无损混流与元数据写入')),
+            )
+        }
+    }
+
+    private DanmakuCard(task: ViewTask) {
+        return () => {
+            const d = task.danmakuTrack.val
+            if (!d) return ''
+            const pct = Math.round(Math.max(0, Math.min(1, d.progress)) * 100)
+            const stats: string[] = []
+            if (d.totalSegs > 0) stats.push(`分段 ${d.doneSegs}/${d.totalSegs}`)
+            if (d.mode === 'embedded') stats.push('MKV danmaku 轨')
+            else if (d.mode === 'sidecar') stats.push('MP4 外挂 .ass')
+            if (d.message) stats.push(d.message)
+            else if (d.totalCount > 0) stats.push(`已获取 ${d.totalCount} 条${d.advancedCount > 0 ? `（高级 ${d.advancedCount} 条）` : ''}`)
+            return div({ class: 'track-card' },
+                div({ class: 'track-head' },
+                    span({ class: 'track-name' }, '弹幕轨'),
+                    span({ class: 'track-state' }, `${trackStateLabels[d.state] || d.state}${['fetching', 'converting'].includes(d.state) ? ` ${pct}%` : ''}`),
+                ),
+                div({ class: 'track-bar' },
+                    div({ style: `transform: scaleX(${pct / 100})` }),
+                ),
+                p({ class: 'track-meta' }, stats.join(' · ') || '准备拉取弹幕'),
+            )
+        }
+    }
+
+    private DetailDrawer(task: ViewTask, drawerId: string) {
+        return div({ id: drawerId, class: 'task-detail-drawer', hidden: () => !task.expanded.val },
+            div({ class: 'track-grid' },
+                this.TrackCard('视频轨', task.videoTrack),
+                this.TrackCard('音频轨', task.audioTrack),
+                this.DanmakuCard(task),
+                this.MergeCard(task),
+            ),
+            div({ class: 'telemetry-grid', hidden: () => !['waiting', 'running'].includes(task.state.val) },
+                div(span({ class: 'telemetry-label' }, '实时速度'), span({ class: 'telemetry-value speed-value' }, () => formatSpeed(task.speed.val))),
+                div(span({ class: 'telemetry-label' }, '平均速度'), span({ class: 'telemetry-value speed-value' }, () => formatSpeed(task.avgSpeed.val))),
+                div(span({ class: 'telemetry-label' }, '预计剩余'), span({ class: 'telemetry-value' }, () => task.etaSeconds.val > 0 ? formatDuration(task.etaSeconds.val) : '计算中')),
+                div(span({ class: 'telemetry-label' }, '已用时间'), span({ class: 'telemetry-value' }, () => formatDuration(task.elapsedSeconds.val))),
+                div(span({ class: 'telemetry-label' }, '并发连接'), span({ class: 'telemetry-value' }, () => `${task.activeConnections.val} 路`)),
+                div(
+                    button({
+                        class: 'btn btn-outline-danger btn-sm task-cancel-btn',
+                        type: 'button',
+                        disabled: task.busy,
+                        onclick: async () => {
+                            task.busy.val = true
+                            try {
+                                await cancelTask(task.id)
+                                task.state.val = 'canceled'
+                                task.phase.val = 'canceled'
+                                task.speed.val = 0
+                                notify('已取消下载任务')
+                            }
+                            catch (error) { this.error.val = error instanceof Error ? error.message : '取消失败' }
+                            finally { task.busy.val = false }
+                        },
+                    }, Icon('stop'), '取消任务'),
+                ),
+            ),
+            p({ class: 'task-detail-error', role: 'alert', hidden: () => task.state.val !== 'error' || !task.errorText.val },
+                () => `失败原因：${task.errorText.val}`,
+            ),
+        )
+    }
+
+    TaskItem(task: ViewTask) {
+        const downloading = () => task.state.val === 'running' && isDownloadPhase(task.phase.val)
+        const status = () => ({ waiting: '等待下载', running: task.step.val + (task.known.val ? ` ${task.progress.val.toFixed(0)}%` : ''), done: '已完成', error: '下载失败', canceled: '已取消' })[task.state.val]
+        const ext = task.outputExt || (task.downloadType === 'audio' ? '.m4a' : '.mp4')
+        const open = () => {
+            if (task.state.val === 'done') {
+                this.player.open(
+                    `/api/downloadVideo?id=${task.id}`,
+                    task.title,
+                    task.downloadType === 'audio' ? 'audio' : 'video',
+                    ext,
+                    { hasDanmaku: task.hasDanmaku.val, danmakuUrl: `/api/downloadDanmaku?id=${task.id}` },
+                )
+            }
+        }
+        const drawerId = `task-detail-${task.id}`
+
+        return div({ class: () => `task-item ${['waiting', 'running'].includes(task.state.val) ? 'is-active' : ''}`, hidden: () => !this.visibleTasks.val.has(task) },
+            img({ class: 'task-artwork', src: task.cover, alt: '', loading: 'lazy', referrerPolicy: 'no-referrer', onerror: event => event.target.style.visibility = 'hidden' }),
+            div({ class: 'task-info' },
+                button({ class: 'task-title', disabled: () => task.state.val !== 'done', onclick: open, title: task.title }, task.title),
+                div({ class: 'task-meta' },
+                    span({ class: () => `status-badge status-${task.state.val}` },
+                        () => Icon(task.state.val === 'done' ? 'check' : task.state.val === 'error' ? 'alert' : task.state.val === 'canceled' ? 'stop' : 'download'), span(status)),
+                    span(task.downloadType === 'audio' ? '音频' : task.downloadType === 'video' ? '仅视频' : '视频'),
+                    span(task.owner),
+                    span({ class: 'task-stream-tag', hidden: () => !task.streamSummary.val }, task.streamSummary),
+                ),
+                p({ class: 'task-path', hidden: () => task.state.val !== 'done', title: task.folder }, task.folder),
+            ),
+            div({ class: 'task-transfer', hidden: () => !downloading() },
+                span({ class: 'task-speed speed-value', 'aria-label': '下载速度' }, () => formatSpeed(task.speed.val)),
+                span({ class: 'task-received', hidden: () => task.received.val === 0 }, () => formatBytes(task.received.val) + (task.total.val > 0 ? ` / ${formatBytes(task.total.val)}` : '')),
+            ),
+            () => div({
+                class: `task-progress ${task.known.val ? '' : 'progress-indeterminate'}`, 'data-phase': task.phase.val, role: 'progressbar', 'aria-label': task.title + '下载进度', 'aria-valuemin': 0, 'aria-valuemax': 100,
+                ...(task.known.val ? { 'aria-valuenow': () => Math.round(task.progress.val) } : {}), 'aria-valuetext': status,
+                hidden: () => !['running', 'waiting'].includes(task.state.val),
+            }, div({ style: () => task.known.val ? `transform: scaleX(${task.progress.val / 100})` : '' })),
+            div({ class: 'task-actions' },
+                button({
+                    class: () => `icon-button task-expand-btn ${task.expanded.val ? 'is-expanded' : ''}`,
+                    type: 'button',
+                    title: () => task.expanded.val ? '收起详细进度' : '展开详细进度',
+                    'aria-label': () => `${task.expanded.val ? '收起' : '展开'}详细进度：${task.title}`,
+                    'aria-expanded': () => String(task.expanded.val),
+                    'aria-controls': drawerId,
+                    onclick: () => task.expanded.val = !task.expanded.val,
+                }, Icon('chevronDown')),
+                button({ class: 'icon-button', title: '播放', 'aria-label': `播放 ${task.title}`, hidden: () => task.state.val !== 'done', onclick: open }, Icon('play')),
+                button({
+                    class: 'icon-button', title: '打开文件位置', 'aria-label': `打开文件位置：${task.title}`, disabled: task.busy,
+                    hidden: () => task.state.val !== 'done', onclick: async () => {
+                        task.busy.val = true
+                        try { await showFile(task.id) }
+                        catch (error) { this.error.val = error instanceof Error ? error.message : '无法打开文件位置' }
+                        finally { task.busy.val = false }
+                    },
+                }, Icon('folder')),
+                button({
+                    class: 'icon-button danger', title: '删除', 'aria-label': `删除 ${task.title}`, disabled: task.busy,
+                    hidden: () => !['done', 'error', 'canceled'].includes(task.state.val), onclick: async () => {
+                        if (!await confirmAction('删除这项下载？', `“${task.title}”的下载记录和本地文件将被删除。`, '删除', true)) return
+                        task.busy.val = true
+                        try {
+                            await deleteTask(task.id)
+                            this.taskMap.delete(task.id)
+                            this.tasks.val = this.tasks.val.filter(t => t.id !== task.id)
+                            notify('下载记录已删除')
+                        }
+                        catch (error) { this.error.val = error instanceof Error ? error.message : '删除失败，请重试' }
+                        finally { task.busy.val = false }
+                    },
+                }, Icon('trash')),
+            ),
+            this.DetailDrawer(task, drawerId),
+        )
+    }
+}
+
+export default () => new TaskRoute().element
