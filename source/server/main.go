@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"kamiyadown/danmaku"
+	"kamiyadown/lan"
 	"kamiyadown/router"
 	"kamiyadown/task"
 	"kamiyadown/util"
@@ -171,9 +172,30 @@ func mustInitTables() {
 		"video_codec" text NOT NULL DEFAULT '',
 		"audio_codec" text NOT NULL DEFAULT '',
 		"retry_of" integer NOT NULL DEFAULT 0,
+		"delivery_mode" text NOT NULL DEFAULT '',
+		"stage_status" text NOT NULL DEFAULT '',
+		"stage_expires_at" text NOT NULL DEFAULT '',
+		"stage_bytes" integer NOT NULL DEFAULT 0,
 		"create_at" text NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`); err != nil {
 		log.Fatalln("create table task:", err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS "lan_claim" (
+		"code" TEXT PRIMARY KEY NOT NULL,
+		"task_id" INTEGER NOT NULL,
+		"mode" TEXT NOT NULL,
+		"status" TEXT NOT NULL DEFAULT 'active',
+		"expires_at" TEXT NOT NULL,
+		"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		"confirmed_at" TEXT NOT NULL DEFAULT '',
+		"last_error" TEXT NOT NULL DEFAULT '',
+		"transferred_bytes" INTEGER NOT NULL DEFAULT 0,
+		"total_bytes" INTEGER NOT NULL DEFAULT 0,
+		"resumable" INTEGER NOT NULL DEFAULT 0,
+		"download_token" TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		log.Fatalln("create table lan_claim:", err)
 	}
 
 	if _, err := util.GetCurrentFolder(db); err != nil {
@@ -198,6 +220,9 @@ func mustInitTables() {
 			task.SetDownloadThreads(v)
 		}
 		danmaku.SetStyleConfig(danmaku.ParseStyleFields(fields))
+	}
+	if err := lan.GlobalManager.InitFromDB(db, *port); err != nil {
+		log.Printf("LAN manager init warning: %v", err)
 	}
 }
 
@@ -240,6 +265,10 @@ func addMissingColumns(db *sql.DB) error {
 		{"video_codec", `ALTER TABLE task ADD COLUMN video_codec TEXT NOT NULL DEFAULT ''`},
 		{"audio_codec", `ALTER TABLE task ADD COLUMN audio_codec TEXT NOT NULL DEFAULT ''`},
 		{"retry_of", `ALTER TABLE task ADD COLUMN retry_of INTEGER NOT NULL DEFAULT 0`},
+		{"delivery_mode", `ALTER TABLE task ADD COLUMN delivery_mode TEXT NOT NULL DEFAULT ''`},
+		{"stage_status", `ALTER TABLE task ADD COLUMN stage_status TEXT NOT NULL DEFAULT ''`},
+		{"stage_expires_at", `ALTER TABLE task ADD COLUMN stage_expires_at TEXT NOT NULL DEFAULT ''`},
+		{"stage_bytes", `ALTER TABLE task ADD COLUMN stage_bytes INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, m := range migrations {
 		if !cols[m.col] {
@@ -254,6 +283,8 @@ func addMissingColumns(db *sql.DB) error {
 
 // initHistoryTask 将上一次程序运行时未完成的任务进度全部变为 error
 func initHistoryTask(db *sql.DB) error {
+	_, _ = db.Exec(`UPDATE "task" SET "status" = 'error', "stage_status" = 'interrupted' WHERE "delivery_mode" = 'direct' AND "status" IN ('waiting', 'running')`)
+	_, _ = db.Exec(`UPDATE "task" SET "status" = 'error', "stage_status" = 'error' WHERE "delivery_mode" = 'staged' AND "status" IN ('waiting', 'running')`)
 	_, err := db.Exec(`UPDATE "task" SET "status" = 'error' WHERE "status" IN ('waiting', 'running')`)
 	return err
 }

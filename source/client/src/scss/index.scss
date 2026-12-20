@@ -191,6 +191,18 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .task-speed { font-size: 1.375rem; line-height: 1.25; }
 .task-received { font-size: .75rem; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .task-path { color: var(--muted); font-size: .75rem; margin-top: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lan-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: .75rem; font-weight: 700; border: 1px solid var(--accent); background: var(--accent-soft); color: var(--accent); }
+.lan-task-panel { margin-top: 10px; display: grid; gap: 8px; }
+.lan-task-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.lan-claim-box { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-soft); display: grid; gap: 4px; font-size: .8125rem; }
+.lan-claim-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.lan-claim-code { font-family: var(--font-mono); font-weight: 700; color: var(--accent); letter-spacing: .04em; }
+.lan-claim-url, .lan-claim-meta { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.direct-mode-blocker { margin-top: 8px; padding: 10px 12px; border-radius: 10px; background: var(--danger-soft); color: var(--danger-ink); font-size: .8125rem; display: grid; gap: 8px; }
+.direct-mode-blocker p { margin: 0; }
+.lan-tls-row { margin-top: 14px; }
+.lan-actions-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
+.lan-status-summary { margin-top: 12px; }
 .task-actions { grid-area: actions; display: flex; align-items: center; gap: 7px; }
 .task-progress { grid-area: progress; height: 5px; background: var(--accent-soft); border-radius: 4px; overflow: hidden; }
 .task-progress > div { width: 100%; height: 100%; border-radius: inherit; background: var(--accent-fill); transform-origin: left center; transition: transform 650ms linear; }

@@ -5,6 +5,8 @@ import { getFields, saveFields, getStartup, setStartup, StartupStatus } from './
 import { appearance, setAppearance, Appearance } from '../theme'
 import { Icon, IconName } from '../icons'
 import { PageHeading, confirmAction } from '../view'
+import { cleanLANStage, getLANStatus, LANInterface, saveLANConfig } from '../lan/data'
+import { formatBytes } from '../task/transfer'
 
 const { a, button, div, fieldset, h2, input, label, legend, p, span, form, select, option } = van.tags
 
@@ -36,6 +38,22 @@ export class SettingRoute {
     danmakuBusy = van.state(false)
     danmakuMessage = van.state('')
     danmakuError = van.state(false)
+    lanEnabled = van.state(false)
+    lanBindIp = van.state('')
+    lanPort = van.state('8099')
+    lanUseTls = van.state(false)
+    lanStageTtlHours = van.state('24')
+    lanStageMaxMb = van.state('2048')
+    lanClaimTtlMinutes = van.state('30')
+    lanRunning = van.state(false)
+    lanClaimBaseUrl = van.state('')
+    lanTlsFingerprint = van.state('')
+    lanInterfaces = van.state<LANInterface[]>([])
+    lanStagingBytes = van.state(0)
+    lanStagingFiles = van.state(0)
+    lanBusy = van.state(false)
+    lanMessage = van.state('')
+    lanError = van.state('')
     startup = van.state<StartupStatus>({ supported: false, enabled: false, otherCopy: false })
     startupBusy = van.state(false)
     startupChecked = van.state(false)
@@ -53,7 +71,7 @@ export class SettingRoute {
             Loader: () => div({ class: 'settings-page' },
                 PageHeading('设置', '外观、保存位置与应用偏好。'),
                 div({ hidden: this.stopped },
-                    div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.StartupSection(), this.AppSection()),
+                    div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.LANSection(), this.StartupSection(), this.AppSection()),
                     p({ class: 'version-note' }, 'kamiyadown 2.3.0 · KamiyaShizumi'),
                 ),
                 div({ class: 'stopped-panel', hidden: () => !this.stopped.val, role: 'status' },
@@ -82,8 +100,28 @@ export class SettingRoute {
                 this.danmakuOverlap.val = fields.danmaku_overlap || 'smart'
             }).catch(error => { this.folderError.val = true; this.folderMessage.val = error.message })
                 .finally(() => this.folderLoading.val = false),
+            this.loadLAN(),
             this.loadStartup(),
         ])
+    }
+
+    async loadLAN() {
+        const st = await getLANStatus()
+        if (!st) return
+        this.lanEnabled.val = st.config.enabled
+        this.lanInterfaces.val = st.interfaces || []
+        this.lanBindIp.val = st.config.bindIp || (st.interfaces?.[0]?.ip || '127.0.0.1')
+        this.lanPort.val = String(st.config.port || 8099)
+        this.lanUseTls.val = Boolean(st.config.useTls)
+        this.lanStageTtlHours.val = String(st.config.stageTtlHours || 24)
+        this.lanStageMaxMb.val = String(st.config.stageMaxMb || 2048)
+        this.lanClaimTtlMinutes.val = String(st.config.claimTtlMinutes || 30)
+        this.lanRunning.val = st.running
+        this.lanClaimBaseUrl.val = st.claimBaseUrl || ''
+        this.lanTlsFingerprint.val = st.tlsFingerprint || ''
+        this.lanStagingBytes.val = st.stagingBytes || 0
+        this.lanStagingFiles.val = st.stagingFiles || 0
+        if (st.lastError) this.lanError.val = st.lastError
     }
 
     async loadStartup() {
@@ -254,6 +292,159 @@ export class SettingRoute {
                     ),
                 ),
                 p({ class: () => `field-message ${this.danmakuError.val ? 'text-danger' : 'text-success'}`, role: 'status', hidden: () => !this.danmakuMessage.val }, this.danmakuMessage),
+            ),
+        )
+    }
+
+    LANSection() {
+        const applyStatus = (st: NonNullable<Awaited<ReturnType<typeof getLANStatus>>>) => {
+            this.lanEnabled.val = st.config.enabled
+            this.lanBindIp.val = st.config.bindIp || this.lanBindIp.val
+            this.lanPort.val = String(st.config.port || 8099)
+            this.lanUseTls.val = Boolean(st.config.useTls)
+            this.lanStageTtlHours.val = String(st.config.stageTtlHours || 24)
+            this.lanStageMaxMb.val = String(st.config.stageMaxMb || 2048)
+            this.lanClaimTtlMinutes.val = String(st.config.claimTtlMinutes || 30)
+            this.lanInterfaces.val = st.interfaces || this.lanInterfaces.val
+            this.lanRunning.val = st.running
+            this.lanClaimBaseUrl.val = st.claimBaseUrl || ''
+            this.lanTlsFingerprint.val = st.tlsFingerprint || ''
+            this.lanStagingBytes.val = st.stagingBytes || 0
+            this.lanStagingFiles.val = st.stagingFiles || 0
+        }
+        return div({ class: 'settings-section' }, h2('局域网托管'),
+            form({ class: 'setting-panel', onsubmit: async event => {
+                event.preventDefault()
+                if (this.lanBusy.val) return
+                this.lanBusy.val = true
+                this.lanMessage.val = ''
+                this.lanError.val = ''
+                try {
+                    const st = await saveLANConfig({
+                        enabled: this.lanEnabled.val,
+                        bindIp: this.lanBindIp.val,
+                        port: Number(this.lanPort.val) || 8099,
+                        useTls: this.lanUseTls.val,
+                        stageTtlHours: Number(this.lanStageTtlHours.val) || 24,
+                        stageMaxMb: Number(this.lanStageMaxMb.val) || 2048,
+                        claimTtlMinutes: Number(this.lanClaimTtlMinutes.val) || 30,
+                    })
+                    applyStatus(st)
+                    this.lanMessage.val = st.running
+                        ? `局域网托管已开启：${st.claimBaseUrl}`
+                        : '局域网托管已关闭，未监听任何局域网端口。'
+                } catch (err) {
+                    this.lanError.val = err instanceof Error ? err.message : '保存局域网设置失败'
+                } finally {
+                    this.lanBusy.val = false
+                }
+            } },
+                div({ class: 'setting-row' },
+                    div(
+                        label({ for: 'lan-enabled-switch', class: 'setting-label' }, '启用局域网托管'),
+                        p({ class: 'setting-description' }, '默认关闭。仅监听所选私网地址，仅暴露限时领取页面与文件传输接口，不开放公网或管理接口。'),
+                    ),
+                    input({
+                        id: 'lan-enabled-switch',
+                        type: 'checkbox',
+                        role: 'switch',
+                        class: 'form-check-input startup-switch',
+                        checked: this.lanEnabled,
+                        disabled: this.lanBusy,
+                        onchange: event => { this.lanEnabled.val = (event.target as HTMLInputElement).checked },
+                    }),
+                ),
+                div({ class: 'danmaku-settings-grid lan-settings-grid' },
+                    div({ class: 'perf-field' },
+                        label({ for: 'lan-bind-ip', class: 'setting-label' }, '绑定私网接口'),
+                        () => select({
+                            id: 'lan-bind-ip',
+                            class: 'form-select',
+                            value: this.lanBindIp,
+                            disabled: this.lanBusy,
+                            onchange: event => { this.lanBindIp.val = (event.target as HTMLSelectElement).value },
+                        }, (this.lanInterfaces.val.length ? this.lanInterfaces.val : [{ name: 'Loopback', ip: '127.0.0.1', prefix: '127.0.0.1/8', loopback: true }]).map(it =>
+                            option({ value: it.ip, selected: () => this.lanBindIp.val === it.ip }, it.loopback ? `${it.ip} (仅本机测试)` : `${it.ip} (${it.name})`),
+                        )),
+                    ),
+                    div({ class: 'perf-field' },
+                        label({ for: 'lan-port', class: 'setting-label' }, '局域网端口'),
+                        input({
+                            id: 'lan-port',
+                            type: 'number',
+                            min: 1024,
+                            max: 65535,
+                            class: 'form-control',
+                            value: this.lanPort,
+                            disabled: this.lanBusy,
+                            oninput: event => { this.lanPort.val = (event.target as HTMLInputElement).value },
+                        }),
+                    ),
+                    div({ class: 'perf-field' },
+                        label({ for: 'lan-stage-ttl', class: 'setting-label' }, '暂存保留期限'),
+                        select({
+                            id: 'lan-stage-ttl',
+                            class: 'form-select',
+                            value: this.lanStageTtlHours,
+                            disabled: this.lanBusy,
+                            onchange: event => { this.lanStageTtlHours.val = (event.target as HTMLSelectElement).value },
+                        }, option({ value: '1' }, '1 小时'), option({ value: '6' }, '6 小时'), option({ value: '24' }, '24 小时 (默认)'), option({ value: '72' }, '72 小时')),
+                    ),
+                    div({ class: 'perf-field' },
+                        label({ for: 'lan-stage-max-mb', class: 'setting-label' }, '暂存磁盘上限 (MB)'),
+                        input({
+                            id: 'lan-stage-max-mb',
+                            type: 'number',
+                            min: 1,
+                            max: 102400,
+                            class: 'form-control',
+                            value: this.lanStageMaxMb,
+                            disabled: this.lanBusy,
+                            oninput: event => { this.lanStageMaxMb.val = (event.target as HTMLInputElement).value },
+                        }),
+                    ),
+                ),
+                div({ class: 'lan-tls-row' },
+                    label({ class: 'danmaku-option-row', for: 'lan-use-tls' },
+                        input({
+                            id: 'lan-use-tls',
+                            type: 'checkbox',
+                            class: 'form-check-input',
+                            checked: this.lanUseTls,
+                            disabled: this.lanBusy,
+                            onchange: event => { this.lanUseTls.val = (event.target as HTMLInputElement).checked },
+                        }),
+                        span('启用本地 HTTPS（自签名 TLS 证书）'),
+                    ),
+                ),
+                div({ class: 'lan-actions-row' },
+                    button({ class: 'btn btn-primary lan-save-btn', type: 'submit', disabled: this.lanBusy }, () => this.lanBusy.val ? '正在应用…' : '保存局域网设置'),
+                    button({
+                        class: 'btn btn-secondary lan-clean-expired-btn',
+                        type: 'button',
+                        disabled: this.lanBusy,
+                        onclick: async () => {
+                            this.lanBusy.val = true
+                            this.lanError.val = ''
+                            try {
+                                const res = await cleanLANStage(0)
+                                if (res.status) applyStatus(res.status)
+                                this.lanMessage.val = res.message
+                            } catch (err) {
+                                this.lanError.val = err instanceof Error ? err.message : '清理失败'
+                            } finally {
+                                this.lanBusy.val = false
+                            }
+                        },
+                    }, '清理过期暂存'),
+                ),
+                p({ class: 'setting-description lan-status-summary', role: 'status' }, () => {
+                    const base = this.lanRunning.val
+                        ? `运行中：${this.lanClaimBaseUrl.val}${this.lanTlsFingerprint.val ? ` · TLS 指纹 ${this.lanTlsFingerprint.val.slice(0, 23)}…` : ''}`
+                        : '当前状态：已关闭'
+                    return `${base} · 暂存已用 ${formatBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`
+                }),
+                p({ class: () => `field-message ${this.lanError.val ? 'text-danger' : 'text-success'}`, role: 'status', hidden: () => !this.lanMessage.val && !this.lanError.val }, () => this.lanError.val || this.lanMessage.val),
             ),
         )
     }

@@ -1,0 +1,166 @@
+package router
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+
+	"kamiyadown/lan"
+	"kamiyadown/task"
+	"kamiyadown/util"
+)
+
+func lanRouterFixture(t *testing.T) string {
+	t.Helper()
+	root := routerFixture(t)
+	db := util.MustGetDB()
+	_, err := db.Exec(`DROP TABLE task;
+		CREATE TABLE task(
+			id INTEGER PRIMARY KEY AUTOINCREMENT, bvid TEXT NOT NULL, cid INTEGER NOT NULL, format INTEGER NOT NULL,
+			title TEXT NOT NULL, owner TEXT NOT NULL, cover TEXT NOT NULL, status TEXT NOT NULL, folder TEXT NOT NULL,
+			duration INTEGER NOT NULL, download_type TEXT NOT NULL DEFAULT 'merge', output_ext TEXT NOT NULL DEFAULT '',
+			stream_info TEXT NOT NULL DEFAULT '', error_message TEXT NOT NULL DEFAULT '', include_danmaku INTEGER NOT NULL DEFAULT 0,
+			danmaku_status TEXT NOT NULL DEFAULT '', danmaku_count INTEGER NOT NULL DEFAULT 0, video_width INTEGER NOT NULL DEFAULT 0,
+			video_height INTEGER NOT NULL DEFAULT 0, epid INTEGER NOT NULL DEFAULT 0, video_codec TEXT NOT NULL DEFAULT '',
+			audio_codec TEXT NOT NULL DEFAULT '', retry_of INTEGER NOT NULL DEFAULT 0,
+			delivery_mode TEXT NOT NULL DEFAULT '', stage_status TEXT NOT NULL DEFAULT '', stage_expires_at TEXT NOT NULL DEFAULT '', stage_bytes INTEGER NOT NULL DEFAULT 0,
+			create_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		);
+		CREATE TABLE lan_claim(
+			code TEXT PRIMARY KEY NOT NULL, task_id INTEGER NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'active',
+			expires_at TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, confirmed_at TEXT NOT NULL DEFAULT '',
+			last_error TEXT NOT NULL DEFAULT '', transferred_bytes INTEGER NOT NULL DEFAULT 0, total_bytes INTEGER NOT NULL DEFAULT 0,
+			resumable INTEGER NOT NULL DEFAULT 0, download_token TEXT NOT NULL DEFAULT ''
+		);`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = lan.GlobalManager.InitFromDB(db, 18999)
+	t.Cleanup(func() {
+		_ = lan.GlobalManager.ApplyConfig(db, lan.DefaultConfig())
+	})
+	return root
+}
+
+func loopbackRequestJSON(t *testing.T, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	method := http.MethodGet
+	var data []byte
+	if body != nil {
+		method = http.MethodPost
+		data, _ = json.Marshal(body)
+	}
+	req := httptest.NewRequest(method, "http://127.0.0.1:8098"+path, bytes.NewReader(data))
+	req.RemoteAddr = "127.0.0.1:12345"
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	ProtectAPI(API()).ServeHTTP(rec, req)
+	return rec
+}
+
+func TestRouterLANConfigAndCreateTaskModes(t *testing.T) {
+	root := lanRouterFixture(t)
+	db := util.MustGetDB()
+
+	// 1. Default LAN OFF rejects direct/staged createTask
+	resOff := requestJSON(t, "/createTask", []map[string]any{{
+		"bvid": "BV1KX4y1V7sA", "cid": 101, "format": 80, "title": "direct-when-off", "owner": "up",
+		"cover": "https://example.com/c.jpg", "audio": "http://127.0.0.1:9/a", "duration": 10,
+		"downloadType": "audio", "deliveryMode": "direct",
+	}})
+	if decoded(t, resOff).Success {
+		t.Fatal("expected direct createTask to fail when LAN is OFF")
+	}
+
+	// 2. Non-loopback host control rejected
+	nonLoop := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8098/lan/config", bytes.NewReader([]byte(`{"enabled":true,"bindIp":"127.0.0.1","port":18998,"stageTtlHours":24,"stageMaxMb":512,"claimTtlMinutes":30}`)))
+	nonLoop.RemoteAddr = "192.168.1.50:4444"
+	nonLoopRec := httptest.NewRecorder()
+	ProtectAPI(API()).ServeHTTP(nonLoopRec, nonLoop)
+	if decoded(t, nonLoopRec).Success {
+		t.Fatal("expected non-loopback /lan/config to be rejected")
+	}
+
+	// 3. Enable LAN on 127.0.0.1:18998
+	cfgRes := loopbackRequestJSON(t, "/lan/config", lan.Config{
+		Enabled: true, BindIP: "127.0.0.1", Port: 18998, StageTTLHours: 24, StageMaxMB: 512, ClaimTTLMinutes: 30,
+	})
+	if !decoded(t, cfgRes).Success {
+		t.Fatalf("expected lan/config to succeed: %s", cfgRes.Body.String())
+	}
+
+	// 4. Reject direct mode for merge (no silent fallback to staged!)
+	badDirect := requestJSON(t, "/createTask", []map[string]any{{
+		"bvid": "BV1KX4y1V7sA", "cid": 102, "format": 80, "title": "bad-direct-merge", "owner": "up",
+		"cover": "https://example.com/c.jpg", "audio": "http://127.0.0.1:9/a", "video": "http://127.0.0.1:9/v", "duration": 10,
+		"downloadType": "merge", "deliveryMode": "direct",
+	}})
+	if decoded(t, badDirect).Success {
+		t.Fatal("expected direct merge to be rejected")
+	}
+
+	// 5. Direct audio task makes 0 upstream hits at createTask time and returns claim
+	var upHits atomic.Int32
+	upSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("DIRECT_AUDIO_OK"))
+	}))
+	defer upSrv.Close()
+
+	okDirect := requestJSON(t, "/createTask", []map[string]any{{
+		"bvid": "BV1KX4y1V7sA", "cid": 103, "format": 80, "title": "good-direct-audio", "owner": "up",
+		"cover": "https://example.com/c.jpg", "audio": upSrv.URL + "/a", "duration": 10,
+		"downloadType": "audio", "outputExt": ".m4a", "deliveryMode": "direct",
+	}})
+	dec := decoded(t, okDirect)
+	if !dec.Success {
+		t.Fatalf("expected direct audio createTask to succeed: %s", okDirect.Body.String())
+	}
+	if upHits.Load() != 0 {
+		t.Fatalf("expected 0 upstream hits before target confirms claim, got %d", upHits.Load())
+	}
+
+	// 6. saveStaged serves completed staged artifact for current device
+	dlDir, _ := util.GetCurrentFolder(db)
+	stageDir := lan.StageDir(dlDir)
+	_ = os.MkdirAll(stageDir, 0755)
+	st := &task.Task{TaskInDB: task.TaskInDB{TaskInitOption: task.TaskInitOption{
+		Bvid: "BV1KX4y1V7sA", Cid: 104, Format: 80, Title: "staged-ok", Owner: "up",
+		Cover: "https://example.com/c.jpg", Status: "done", Folder: stageDir, Duration: 10,
+		DownloadType: "merge", OutputExt: ".mp4", DeliveryMode: "staged", StageStatus: "ready", StageBytes: 11,
+	}}}
+	if err := st.Create(db); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(st.FilePath(), []byte("STAGED_DATA"), 0600)
+
+	saveRec := loopbackRequestJSON(t, "/saveStaged?id="+strconvItoa(st.ID), nil)
+	if saveRec.Code != http.StatusOK || saveRec.Body.String() != "STAGED_DATA" {
+		t.Fatalf("expected /saveStaged 200 STAGED_DATA, got %d %q", saveRec.Code, saveRec.Body.String())
+	}
+
+	// Clean staged file via /lan/stage/clean
+	cleanRec := loopbackRequestJSON(t, "/lan/stage/clean", map[string]any{"taskId": st.ID})
+	if !decoded(t, cleanRec).Success {
+		t.Fatalf("expected clean to succeed: %s", cleanRec.Body.String())
+	}
+	if _, err := os.Stat(st.FilePath()); !os.IsNotExist(err) {
+		t.Fatal("expected staged file to be removed")
+	}
+	_ = root
+	_ = filepath.Join
+	_ = json.Marshal
+}
+
+func strconvItoa(v int64) string {
+	return string(bytes.TrimSpace([]byte(func() string {
+		b, _ := json.Marshal(v)
+		return string(b)
+	}())))
+}

@@ -42,10 +42,24 @@ func (t *Task) Start() {
 	}
 	if err != nil {
 		if t.wasCanceledByUser() {
+			if t.EffectiveDeliveryMode() == "staged" {
+				t.mu.Lock()
+				t.StageStatus = "canceled"
+				t.StageBytes = 0
+				t.mu.Unlock()
+				_ = UpdateStageState(db, t.ID, "canceled", 0, "", "任务已取消")
+			}
 			if updateErr := t.UpdateStatus(db, "canceled", errors.New("任务已取消")); updateErr != nil {
 				log.Printf("cannot persist canceled task %d: %v", t.ID, updateErr)
 			}
 			return
+		}
+		if t.EffectiveDeliveryMode() == "staged" {
+			t.mu.Lock()
+			t.StageStatus = "error"
+			t.StageBytes = 0
+			t.mu.Unlock()
+			_ = UpdateStageState(db, t.ID, "error", 0, "", err.Error())
 		}
 		if updateErr := t.UpdateStatus(db, "error", err); updateErr != nil {
 			log.Printf("cannot persist failed task %d: %v", t.ID, updateErr)
@@ -174,6 +188,19 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 	cleanup()
 	if t.wasCanceledByUser() {
 		return context.Canceled
+	}
+	if t.EffectiveDeliveryMode() == "staged" {
+		var stagedSize int64
+		if info, serr := os.Stat(t.FilePath()); serr == nil {
+			stagedSize = info.Size()
+		}
+		t.mu.Lock()
+		t.StageStatus = "ready"
+		t.StageBytes = stagedSize
+		t.mu.Unlock()
+		if uerr := UpdateStageState(db, t.ID, "ready", stagedSize, "", ""); uerr != nil {
+			log.Printf("cannot persist staged ready state for task %d: %v", t.ID, uerr)
+		}
 	}
 	return t.UpdateStatus(db, "done")
 }

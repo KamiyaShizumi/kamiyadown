@@ -2,6 +2,7 @@ package router
 
 import (
 	"kamiyadown/danmaku"
+	"kamiyadown/lan"
 	"kamiyadown/task"
 	"context"
 	"encoding/json"
@@ -42,6 +43,13 @@ func API() *http.ServeMux {
 	router.HandleFunc("/downloadDanmaku", downloadDanmaku)
 	router.HandleFunc("/getSeasonsArchivesListFirstBvid", getSeasonsArchivesListFirstBvid)
 	router.HandleFunc("/getFavList", getFavList)
+	router.HandleFunc("/lan/status", lanStatus)
+	router.HandleFunc("/lan/config", lanSaveConfig)
+	router.HandleFunc("/lan/claims/create", lanCreateClaim)
+	router.HandleFunc("/lan/claims", lanListClaims)
+	router.HandleFunc("/lan/claims/revoke", lanRevokeClaim)
+	router.HandleFunc("/lan/stage/clean", lanCleanStage)
+	router.HandleFunc("/saveStaged", saveStaged)
 	return router
 }
 
@@ -69,6 +77,7 @@ var exitProcess = os.Exit
 func StopApplication() {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	lan.GlobalManager.Shutdown(ctx)
 	task.Shutdown(ctx)
 	util.CloseDatabase()
 }

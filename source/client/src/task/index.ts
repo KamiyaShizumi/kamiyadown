@@ -3,6 +3,7 @@ import PQueue from 'p-queue'
 import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, MergeSnapshot, showFile, TrackSnapshot } from './data'
+import { cleanLANStage, createLANClaim, getLANStatus, LANClaim, listLANClaims, revokeLANClaim } from '../lan/data'
 import { createTask, getPlayInfo } from '../work/data'
 import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
 import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../view'
@@ -49,6 +50,8 @@ type ViewTask = TaskInDB & {
     activeConnections: State<number>
     errorText: State<string>
     streamSummary: State<string>
+    stageStatusState: State<string>
+    stageBytesState: State<number>
 }
 
 type Filter = 'all' | 'active' | 'done' | 'error' | 'canceled'
@@ -77,6 +80,10 @@ export class TaskRoute {
     page = 0
     generation = 0
     timer?: ReturnType<typeof setTimeout>
+    lanRunning = van.state(false)
+    lanClaims = van.state<Record<number, LANClaim[]>>({})
+    openClaimTaskId = van.state<number | null>(null)
+    lanActionBusy = van.state(false)
     failedCount = van.derive(() => this.tasks.val.filter(t => t.state.val === 'error').length)
     filtered = van.derive(() => this.tasks.val.filter(task => {
         const matchesStatus = this.filter.val === 'all' || (this.filter.val === 'active' ? ['waiting', 'running'].includes(task.state.val) : task.state.val === this.filter.val)
@@ -193,6 +200,8 @@ export class TaskRoute {
             activeConnections: van.state(0),
             errorText: van.state(task.errorMessage || ''),
             streamSummary: van.state(task.streamInfo || ''),
+            stageStatusState: van.state(task.stageStatus || ''),
+            stageBytesState: van.state(task.stageBytes || 0),
         }
     }
 
@@ -211,17 +220,38 @@ export class TaskRoute {
         this.downloadCount.val = 0
         this.page = 0
         try {
-            const list = await getTaskList(0, PAGE_SIZE)
+            const [list, lanSt, claims] = await Promise.all([
+                getTaskList(0, PAGE_SIZE),
+                getLANStatus(),
+                listLANClaims(0),
+            ])
             if (!list || version !== this.generation || !this.active()) return
             const mapped = list.map(task => this.make(task))
             this.syncTaskMap(mapped)
             this.tasks.val = mapped
             this.hasMore.val = list.length === PAGE_SIZE
+            this.lanRunning.val = Boolean(lanSt?.running)
+            this.syncClaims(claims)
         } catch (error) {
             if (version === this.generation) this.error.val = error instanceof Error ? error.message : '无法读取下载列表，请重试。'
         } finally {
             if (version === this.generation) { this.loading.val = false; if (this.active()) this.poll(version) }
         }
+    }
+
+    private syncClaims(claims: LANClaim[]) {
+        const grouped: Record<number, LANClaim[]> = {}
+        for (const c of claims) {
+            if (!grouped[c.taskId]) grouped[c.taskId] = []
+            grouped[c.taskId].push(c)
+        }
+        this.lanClaims.val = grouped
+    }
+
+    private async refreshClaims(taskId = 0) {
+        const claims = await listLANClaims(0)
+        this.syncClaims(claims)
+        if (taskId > 0) this.openClaimTaskId.val = taskId
     }
 
     async loadMore() {
@@ -292,6 +322,8 @@ export class TaskRoute {
                 task.activeConnections.val = Math.max(0, item.activeConnections ?? 0)
                 if (item.errorMessage) task.errorText.val = item.errorMessage
                 if (item.streamInfo) task.streamSummary.val = item.streamInfo
+                if (item.stageStatus) task.stageStatusState.val = item.stageStatus
+                if (typeof item.stageBytes === 'number') task.stageBytesState.val = item.stageBytes
             }
             if (additions.length) this.tasks.val = additions.reverse().concat(this.tasks.val)
             this.totalSpeed.val = totalSpeed
@@ -617,8 +649,112 @@ export class TaskRoute {
                     span(task.downloadType === 'audio' ? '音频' : task.downloadType === 'video' ? '仅视频' : '视频'),
                     span(task.owner),
                     span({ class: 'task-stream-tag', hidden: () => !task.streamSummary.val }, task.streamSummary),
+                    task.deliveryMode === 'direct' || task.deliveryMode === 'staged'
+                        ? span({ class: `lan-badge is-${task.deliveryMode}` }, () => {
+                            const st = task.stageStatusState.val
+                            const labelMap: Record<string, string> = {
+                                awaiting_claim: '等待领取',
+                                streaming: '直传中',
+                                completed: '直传完成',
+                                interrupted: '直传中断',
+                                staging: '暂存中',
+                                ready: '暂存就绪',
+                                cleaned: '已清理',
+                                expired: '已过期',
+                                revoked: '已撤销',
+                                canceled: '已取消',
+                                error: '失败',
+                            }
+                            const modeTitle = task.deliveryMode === 'direct' ? '直传' : '主机暂存'
+                            return `${modeTitle} · ${labelMap[st] || st || '处理中'}`
+                        })
+                        : '',
                 ),
-                p({ class: 'task-path', hidden: () => task.state.val !== 'done', title: task.folder }, task.folder),
+                p({ class: 'task-path', hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', title: task.folder }, task.folder),
+                () => {
+                    if (task.deliveryMode !== 'direct' && task.deliveryMode !== 'staged') return ''
+                    const claimList = this.lanClaims.val[task.id] || []
+                    const activeClaim = claimList.find(c => ['active', 'confirmed', 'streaming', 'interrupted'].includes(c.status)) || claimList[0]
+                    const showBox = this.openClaimTaskId.val === task.id || (task.deliveryMode === 'direct' && Boolean(activeClaim))
+                    return div({ class: 'lan-task-panel' },
+                        div({ class: 'lan-task-actions' },
+                            task.deliveryMode === 'staged' && task.state.val === 'done' && task.stageStatusState.val === 'ready'
+                                ? a({ class: 'btn btn-secondary btn-sm lan-save-local-btn', href: `/api/saveStaged?id=${task.id}`, download: '' }, '保存到本机')
+                                : '',
+                            task.stageStatusState.val !== 'cleaned' && task.stageStatusState.val !== 'expired' && task.state.val !== 'canceled'
+                                ? button({
+                                    class: 'btn btn-secondary btn-sm lan-claim-btn',
+                                    type: 'button',
+                                    disabled: () => this.lanActionBusy.val || !this.lanRunning.val,
+                                    onclick: async () => {
+                                        if (activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) && this.openClaimTaskId.val !== task.id) {
+                                            this.openClaimTaskId.val = task.id
+                                            return
+                                        }
+                                        this.lanActionBusy.val = true
+                                        try {
+                                            await createLANClaim(task.id)
+                                            await this.refreshClaims(task.id)
+                                            notify('已生成限时领取码')
+                                        } catch (err) {
+                                            this.error.val = err instanceof Error ? err.message : '生成领取码失败'
+                                        } finally {
+                                            this.lanActionBusy.val = false
+                                        }
+                                    },
+                                }, activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? '查看领取码' : '生成领取码')
+                                : '',
+                            task.deliveryMode === 'staged' && task.stageStatusState.val === 'ready'
+                                ? button({
+                                    class: 'btn btn-outline-danger btn-sm lan-clean-btn',
+                                    type: 'button',
+                                    disabled: this.lanActionBusy,
+                                    onclick: async () => {
+                                        this.lanActionBusy.val = true
+                                        try {
+                                            await cleanLANStage(task.id)
+                                            task.stageStatusState.val = 'cleaned'
+                                            task.stageBytesState.val = 0
+                                            await this.refreshClaims()
+                                            notify('已清理暂存文件')
+                                        } catch (err) {
+                                            this.error.val = err instanceof Error ? err.message : '清理失败'
+                                        } finally {
+                                            this.lanActionBusy.val = false
+                                        }
+                                    },
+                                }, '清理暂存')
+                                : '',
+                        ),
+                        showBox && activeClaim ? div({ class: 'lan-claim-box', 'data-claim-code': activeClaim.code },
+                            div({ class: 'lan-claim-head' },
+                                span('领取码：'),
+                                span({ class: 'lan-claim-code' }, activeClaim.code),
+                                ['active', 'confirmed', 'streaming', 'interrupted'].includes(activeClaim.status)
+                                    ? button({
+                                        class: 'btn btn-outline-danger btn-sm lan-revoke-btn',
+                                        type: 'button',
+                                        disabled: this.lanActionBusy,
+                                        onclick: async () => {
+                                            this.lanActionBusy.val = true
+                                            try {
+                                                await revokeLANClaim(activeClaim.code)
+                                                await this.refreshClaims(task.id)
+                                                notify('已撤销领取码')
+                                            } catch (err) {
+                                                this.error.val = err instanceof Error ? err.message : '撤销失败'
+                                            } finally {
+                                                this.lanActionBusy.val = false
+                                            }
+                                        },
+                                    }, '撤销领取码')
+                                    : '',
+                            ),
+                            activeClaim.claimUrl ? p({ class: 'lan-claim-url' }, `领取地址：${activeClaim.claimUrl}`) : '',
+                            p({ class: 'lan-claim-meta' }, `${activeClaim.statusReason || activeClaim.status}${task.stageExpiresAt ? ` · 保留至 ${task.stageExpiresAt}` : ''}`),
+                        ) : '',
+                    )
+                },
             ),
             div({ class: 'task-transfer', hidden: () => !downloading() },
                 span({ class: 'task-speed speed-value', 'aria-label': '下载速度' }, () => formatSpeed(task.speed.val)),
@@ -639,10 +775,10 @@ export class TaskRoute {
                     'aria-controls': drawerId,
                     onclick: () => task.expanded.val = !task.expanded.val,
                 }, Icon('chevronDown')),
-                button({ class: 'icon-button', title: '播放', 'aria-label': `播放 ${task.title}`, hidden: () => task.state.val !== 'done', onclick: open }, Icon('play')),
+                button({ class: 'icon-button', title: '播放', 'aria-label': `播放 ${task.title}`, hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', onclick: open }, Icon('play')),
                 button({
                     class: 'icon-button', title: '打开文件位置', 'aria-label': `打开文件位置：${task.title}`, disabled: task.busy,
-                    hidden: () => task.state.val !== 'done', onclick: async () => {
+                    hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', onclick: async () => {
                         task.busy.val = true
                         try { await showFile(task.id) }
                         catch (error) { this.error.val = error instanceof Error ? error.message : '无法打开文件位置' }

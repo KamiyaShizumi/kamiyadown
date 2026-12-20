@@ -12,7 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
+	"kamiyadown/lan"
 	"kamiyadown/task"
 	"kamiyadown/util"
 )
@@ -88,6 +90,35 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 		}
 		item.Title = util.FilterFileName(item.Title)
 		item.Status = "waiting"
+		switch strings.ToLower(strings.TrimSpace(item.DeliveryMode)) {
+		case "", "local":
+			item.DeliveryMode = "local"
+		case "direct":
+			item.DeliveryMode = "direct"
+			if !lan.GlobalManager.IsRunning() {
+				util.Res{Message: "请先在「设置 → 局域网托管」中启用局域网托管并选择私网地址"}.Write(w)
+				return
+			}
+			if verr := lan.ValidateDirectMode(item.DownloadType, item.OutputExt, item.IncludeDanmaku); verr != nil {
+				util.Res{Message: verr.Error()}.Write(w)
+				return
+			}
+			cfg := lan.GlobalManager.Config()
+			item.StageStatus = "awaiting_claim"
+			item.StageExpiresAt = time.Now().UTC().Add(time.Duration(cfg.ClaimTTLMinutes) * time.Minute).Format(time.RFC3339)
+		case "staged":
+			item.DeliveryMode = "staged"
+			if !lan.GlobalManager.IsRunning() {
+				util.Res{Message: "请先在「设置 → 局域网托管」中启用局域网托管并选择私网地址"}.Write(w)
+				return
+			}
+			cfg := lan.GlobalManager.Config()
+			item.StageStatus = "staging"
+			item.StageExpiresAt = time.Now().UTC().Add(time.Duration(cfg.StageTTLHours) * time.Hour).Format(time.RFC3339)
+		default:
+			util.Res{Message: "交付方式无效"}.Write(w)
+			return
+		}
 		prepared = append(prepared, &task.Task{TaskInDB: item})
 	}
 	db := util.MustGetDB()
@@ -96,8 +127,25 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 		util.Res{Message: "下载目录不可用"}.Write(w)
 		return
 	}
+	hasStaged := false
 	for _, item := range prepared {
-		item.Folder = folder
+		if item.DeliveryMode == "staged" {
+			hasStaged = true
+			item.Folder = lan.StageDir(folder)
+		} else {
+			item.Folder = folder
+		}
+	}
+	if hasStaged {
+		cfg := lan.GlobalManager.Config()
+		if qerr := lan.CheckStagingQuota(folder, cfg.StageMaxMB, 0); qerr != nil {
+			util.Res{Message: qerr.Error()}.Write(w)
+			return
+		}
+		if merr := os.MkdirAll(lan.StageDir(folder), 0755); merr != nil {
+			util.Res{Message: "无法创建主机暂存目录"}.Write(w)
+			return
+		}
 	}
 	if hasRetry {
 		retryCreateMu.Lock()
@@ -169,8 +217,39 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 		util.Res{Message: "无法保存下载任务"}.Write(w)
 		return
 	}
+	var claims []*lan.Claim
+	cfg := lan.GlobalManager.Config()
+	baseURL := lan.GlobalManager.ClaimBaseURL()
 	for _, item := range prepared {
+		if item.DeliveryMode == "direct" {
+			srcURL := item.Audio
+			backups := item.AudioBackupURLs
+			contentType := "audio/mp4"
+			if item.EffectiveOutputExt() == ".flac" {
+				contentType = "audio/flac"
+			}
+			if item.DownloadType == "video" {
+				srcURL = item.Video
+				backups = item.VideoBackupURLs
+				contentType = "video/mp4"
+			}
+			lan.GlobalManager.RegisterDirectSource(item.ID, lan.DirectSource{
+				PrimaryURL:   srcURL,
+				BackupURLs:   backups,
+				Filename:     item.Title + item.EffectiveOutputExt(),
+				ContentType:  contentType,
+				RegisteredAt: time.Now().UTC(),
+			})
+			if c, cerr := lan.CreateClaim(db, &item.TaskInDB, cfg.ClaimTTLMinutes, baseURL); cerr == nil {
+				claims = append(claims, c)
+			}
+			continue
+		}
 		go item.Start()
+	}
+	if len(claims) > 0 {
+		util.Res{Success: true, Message: "创建成功", Data: map[string]any{"claims": claims}}.Write(w)
+		return
 	}
 	util.Res{Success: true, Message: "创建成功"}.Write(w)
 }
@@ -190,6 +269,10 @@ func cancelTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !task.Cancel(int64(taskID)) {
+		if lan.GlobalManager.CancelDirectTask(util.MustGetDB(), int64(taskID)) {
+			util.Res{Success: true, Message: "已取消直传任务并撤销领取码"}.Write(w)
+			return
+		}
 		util.Res{Success: false, Message: "任务已完成或无法取消"}.Write(w)
 		return
 	}
@@ -285,10 +368,12 @@ func deleteTask(w http.ResponseWriter, r *http.Request) {
 		util.Res{Success: false, Message: fmt.Sprintf("task.GetTask: %v", err)}.Write(w)
 		return
 	}
-	if _task.Status != "done" && _task.Status != "error" && _task.Status != "canceled" {
+	if _task.Status != "done" && _task.Status != "error" && _task.Status != "canceled" && _task.StageStatus != "awaiting_claim" {
 		util.Res{Message: "正在处理的任务暂不能删除"}.Write(w)
 		return
 	}
+	lan.GlobalManager.RemoveDirectSource(int64(taskID))
+	_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', download_token = '' WHERE task_id = ? AND status IN ('active', 'confirmed')`, taskID)
 	filePath := _task.FilePath()
 	err = os.Remove(filePath)
 	if err != nil && !os.IsNotExist(err) {

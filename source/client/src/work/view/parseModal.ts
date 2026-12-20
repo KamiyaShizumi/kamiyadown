@@ -18,6 +18,7 @@ import {
     selectVideo,
 } from '../media'
 import { formatBytes } from '../../task/transfer'
+import { checkDirectModeEligibility, DeliveryMode, getLANStatus } from '../../lan/data'
 
 const { button, div, h2, input, select, option, label, p, span, ul, li } = van.tags
 
@@ -67,6 +68,13 @@ export class ParseModalComp implements VanComponent {
     includeDanmaku = van.state<boolean>((() => {
         try { return localStorage.getItem('kamiyadown.includeDanmaku') === '1' } catch { return false }
     })())
+    /** 交付方式：local 本机保存（默认） | staged 主机暂存 | direct 直传 */
+    deliveryMode = van.state<DeliveryMode>('local')
+    lanRunning = van.state(false)
+    directEligibility = van.derive(() => {
+        const wantDanmaku = this.downloadType.val !== 'audio' && this.includeDanmaku.val
+        return checkDirectModeEligibility(this.downloadType.val, this.containerMode.val, wantDanmaku)
+    })
 
     errorList: State<string[]> = van.state([])
     downloadError = van.state('')
@@ -118,6 +126,13 @@ export class ParseModalComp implements VanComponent {
         this.finishCount.val = 0
         this.errorList.val = []
         this.downloadError.val = ''
+        getLANStatus().then(st => {
+            const running = Boolean(st?.running)
+            this.lanRunning.val = running
+            if (!running && this.deliveryMode.val !== 'local') {
+                this.deliveryMode.val = 'local'
+            }
+        })
         const collected: {
             page: PageInParseResult
             info: PlayInfo | null
@@ -231,6 +246,7 @@ export class ParseModalComp implements VanComponent {
                     videoWidth: activeVideoInfo.width,
                     videoHeight: activeVideoInfo.height,
                     epid: info.page.epid || 0,
+                    ...(this.deliveryMode.val !== 'local' ? { deliveryMode: this.deliveryMode.val } : {}),
                     duration: info.info!.dash.duration,
                     downloadType: this.downloadType.val,
                 }
@@ -432,6 +448,39 @@ export class ParseModalComp implements VanComponent {
                     return '将自动使用 MKV 容器，无损内嵌默认 danmaku 高级字幕轨。'
                 }),
             ),
+            div({ class: 'danmaku-option-block delivery-mode-block', hidden: () => !this.lanRunning.val },
+                label({ for: 'delivery-mode' }, '交付方式'),
+                select({
+                    id: 'delivery-mode',
+                    class: 'form-select',
+                    value: this.deliveryMode,
+                    onchange: event => { this.deliveryMode.val = (event.target as HTMLSelectElement).value as DeliveryMode },
+                },
+                    option({ value: 'local' }, '本机保存（默认）'),
+                    option({ value: 'staged' }, '主机暂存（下载一次 · 支持续传与局域网领取）'),
+                    option({ value: 'direct' }, '直传（确认领取后边下边传 · 主机不留副本）'),
+                ),
+                () => {
+                    if (this.deliveryMode.val === 'direct') {
+                        const chk = this.directEligibility.val
+                        if (!chk.ok) {
+                            return div({ class: 'direct-mode-blocker', role: 'alert' },
+                                p(chk.reason),
+                                button({
+                                    type: 'button',
+                                    class: 'btn btn-secondary btn-sm switch-to-staged-btn',
+                                    onclick: () => { this.deliveryMode.val = 'staged' },
+                                }, '改选「主机暂存」'),
+                            )
+                        }
+                        return p({ class: 'field-help' }, '目标设备确认领取后主机才开始拉取并边下边传，不在主机保留完整副本。')
+                    }
+                    if (this.deliveryMode.val === 'staged') {
+                        return p({ class: 'field-help' }, '队列后台下载一次并保存在主机暂存区，本机保存与局域网领取共享同一成品。')
+                    }
+                    return ''
+                },
+            ),
         )
     }
 
@@ -458,7 +507,7 @@ export class ParseModalComp implements VanComponent {
                 }, () => selected.val < this.allPlayInfo.val.length ? '全选' : '取消全选'),
                 button({ class: 'btn btn-secondary', 'data-bs-dismiss': 'modal', hidden: allFinish }, '取消解析'),
                 button({
-                    class: 'btn btn-primary', hidden: () => !allFinish.val, disabled: () => !selected.val || this.downloadBtnDisabled.val,
+                    class: 'btn btn-primary', hidden: () => !allFinish.val, disabled: () => !selected.val || this.downloadBtnDisabled.val || (this.deliveryMode.val === 'direct' && !this.directEligibility.val.ok),
                     onclick: () => this.download(),
                 }, Icon('download'), () => this.downloadBtnDisabled.val ? '正在添加…' : '开始下载'),
             ),

@@ -272,6 +272,10 @@ export type TaskInitData = {
     videoHeight?: number
     epid?: number
     retryOf?: number
+    deliveryMode?: 'local' | 'direct' | 'staged'
+    stageStatus?: string
+    stageExpiresAt?: string
+    stageBytes?: number
     duration: number
     downloadType: 'audio' | 'video' | 'merge'
 }
