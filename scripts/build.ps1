@@ -6,6 +6,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
+$distribution = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'distribution-notices.json') -Raw -Encoding utf8 | ConvertFrom-Json
 $outputPath = [IO.Path]::GetFullPath((Join-Path $projectRoot $Destination))
 if (-not $outputPath.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
     throw '输出目录必须位于当前项目内。'
@@ -94,7 +95,9 @@ try {
         New-Item -ItemType Directory -Force -Path (Split-Path $ffmpeg -Parent) | Out-Null
         Copy-Item -LiteralPath $existingFFmpeg -Destination $ffmpeg
     }
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'source/LICENSE') -Destination (Join-Path $outputPath 'LICENSE') -Force
+    foreach ($notice in $distribution.files.PSObject.Properties) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot $notice.Value) -Destination (Join-Path $outputPath $notice.Name) -Force
+    }
     Copy-Item -LiteralPath (Join-Path $projectRoot 'MODIFICATIONS.md') -Destination (Join-Path $outputPath 'MODIFICATIONS.md') -Force
     if (Test-Path -LiteralPath (Join-Path $projectRoot 'doc/AUDIT_REPORT.md')) {
         Copy-Item -LiteralPath (Join-Path $projectRoot 'doc/AUDIT_REPORT.md') -Destination (Join-Path $outputPath 'AUDIT_REPORT.md') -Force

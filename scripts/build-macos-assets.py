@@ -2,6 +2,7 @@
 from pathlib import Path
 import argparse
 import io
+import json
 import shutil
 import struct
 
@@ -191,7 +192,17 @@ README_TXT_TEMPLATE = """kamiyadown v{version} Setup (macOS Universal) - KamiyaS
    - If FFmpeg is not installed yet, run: brew install ffmpeg
 
 3. To uninstall, double-click "Uninstall kamiyadown.command".
+
+4. See LICENSE, LICENSE-UPSTREAM, UPSTREAM.md, and THIRD-PARTY-NOTICES.md
+   on the disk image or in kamiyadown.app/Contents/Resources.
 """
+
+
+def copy_distribution_notices(root: Path, *destinations: Path) -> None:
+    manifest = json.loads((root / "scripts" / "distribution-notices.json").read_text(encoding="utf-8"))
+    for filename, source in manifest["files"].items():
+        for destination in destinations:
+            shutil.copy2(root / source, destination / filename)
 
 
 def main() -> None:
@@ -219,7 +230,8 @@ def main() -> None:
     build_icns(root / "source" / "branding" / "app-icon.png", icns_path)
     build_universal_macho(Path(args.arm64), Path(args.amd64), app_macos / "kamiyadown")
     shutil.copytree(root / "source" / "server" / "static", app_macos / "static")
-    for doc in ["source/LICENSE", "MODIFICATIONS.md", "README.md"]:
+    copy_distribution_notices(root, stage, app_res)
+    for doc in ["MODIFICATIONS.md", "README.md"]:
         src_doc = root / doc
         if src_doc.exists():
             shutil.copy2(src_doc, app_macos / src_doc.name)

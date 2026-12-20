@@ -5,6 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
+$distribution = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'distribution-notices.json') -Raw -Encoding utf8 | ConvertFrom-Json
 $go = Join-Path $root '.tools/go/bin/go.exe'
 if (-not (Test-Path $go)) { $go = (Get-Command go -ErrorAction Stop).Source }
 
@@ -74,7 +75,10 @@ $distArt = Join-Path $distStatic 'art'
 if (Test-Path $distArt) { Remove-Item $distArt -Recurse -Force }
 Copy-Item "$builtStatic\*" $distStatic -Recurse -Force
 Get-ChildItem (Join-Path $distStatic 'assets') -File | Where-Object { -not (Test-Path (Join-Path $builtStatic ("assets/" + $_.Name))) } | Remove-Item -Force
-foreach ($doc in @('source/LICENSE', 'MODIFICATIONS.md', 'README.md', 'doc/AUDIT_REPORT.md', 'doc/FRONTEND_DESIGN.md', 'doc/MOTION_DESIGN.md')) {
+foreach ($notice in $distribution.files.PSObject.Properties) {
+    Copy-Item -LiteralPath (Join-Path $root $notice.Value) -Destination (Join-Path $distDir $notice.Name) -Force
+}
+foreach ($doc in @('MODIFICATIONS.md', 'README.md', 'doc/AUDIT_REPORT.md', 'doc/FRONTEND_DESIGN.md', 'doc/MOTION_DESIGN.md')) {
     $src = Join-Path $root $doc
     if (Test-Path $src) { Copy-Item $src (Join-Path $distDir (Split-Path $src -Leaf)) -Force }
 }
@@ -87,7 +91,10 @@ New-Item -ItemType Directory -Force -Path $payloadStage | Out-Null
 Copy-Item (Join-Path $distDir 'kamiyadown.exe') $payloadStage
 Copy-Item (Join-Path $distDir 'static') (Join-Path $payloadStage 'static') -Recurse
 Copy-Item (Join-Path $distDir 'bin') (Join-Path $payloadStage 'bin') -Recurse
-foreach ($doc in @('LICENSE', 'MODIFICATIONS.md', 'README.md', 'AUDIT_REPORT.md', 'FRONTEND_DESIGN.md', 'MOTION_DESIGN.md')) {
+foreach ($notice in $distribution.files.PSObject.Properties) {
+    Copy-Item -LiteralPath (Join-Path $distDir $notice.Name) -Destination (Join-Path $payloadStage $notice.Name) -Force
+}
+foreach ($doc in @('MODIFICATIONS.md', 'README.md', 'AUDIT_REPORT.md', 'FRONTEND_DESIGN.md', 'MOTION_DESIGN.md')) {
     $src = Join-Path $distDir $doc
     if (Test-Path $src) { Copy-Item $src $payloadStage }
 }
@@ -156,6 +163,7 @@ $sums | Set-Content -LiteralPath (Join-Path $releaseDir 'SHA256SUMS.txt') -Encod
 [ordered]@{
     name = 'kamiyadown'
     author = 'KamiyaShizumi'
+    license = $distribution.license
     version = $Version
     tag = $versionTag
     built_at = (Get-Date).ToUniversalTime().ToString('o')

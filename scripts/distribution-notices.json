@@ -1,0 +1,9 @@
+{
+  "license": "AGPL-3.0-only",
+  "files": {
+    "LICENSE": "LICENSE",
+    "LICENSE-UPSTREAM": "source/LICENSE",
+    "UPSTREAM.md": "UPSTREAM.md",
+    "THIRD-PARTY-NOTICES.md": "THIRD-PARTY-NOTICES.md"
+  }
+}

@@ -1,6 +1,6 @@
 # kamiyadown
 
-> 由 **KamiyaShizumi** 维护的 Bilibili 本地下载与桌面工具，基于 [iuroc/bilidown](https://github.com/iuroc/bilidown) `v2.1.1` 重构并持续增强，仓库整体以 **GNU AGPL v3 (`AGPL-3.0`)** 协议发布，保留上游 **Apache License 2.0** 原始许可与第三方声明。
+> 由 **KamiyaShizumi** 维护的 Bilibili 本地下载与桌面工具，基于 [iuroc/bilidown](https://github.com/iuroc/bilidown) `v2.1.1` 重构并持续增强，项目自有代码及获授权的修改采用 **GNU AGPL v3 (`AGPL-3.0-only`)**，保留上游 **Apache License 2.0** 原文与第三方声明。
 
 ---
 
@@ -99,6 +99,7 @@ python .\scripts\check-icons.py kamiyadown    # 校验 Windows 内嵌图标资�
 
 ## 许可证与上游归属
 
-- **本仓库许可**：整体代码与文档采用 **GNU Affero General Public License v3.0 (`AGPL-3.0`)**，全文见根目录 [LICENSE](LICENSE)。
-- **上游归属**：衍生自 [iuroc/bilidown](https://github.com/iuroc/bilidown) `v2.1.1`（提交 `feeba0d1aa0e831bdb31d9ae6f201e5117e4e657`），原始 **Apache License 2.0** 文本（`Copyright 2025 iuroc`）完整保留于 [source/LICENSE](source/LICENSE) 及 [UPSTREAM.md](UPSTREAM.md)。
-- **第三方组件**：前端与后端依赖的第三方开源组件（包括 Bootstrap、Plyr、VanJS、p-queue、systray、go-qrcode、modernc.org/sqlite、`golang.org/x/sys` 等）均按各自原许可（MIT / BSD-3-Clause / Apache-2.0）保留声明；自启实现参考 Microsoft [Run and RunOnce Registry Keys](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys)。
+- **本项目**：kamiyadown 自有代码、文档与获授权的修改采用 GNU Affero General Public License v3.0（`AGPL-3.0-only`），见 [LICENSE](LICENSE)。
+- **上游**：本项目衍生自 [iuroc/bilidown](https://github.com/iuroc/bilidown) `v2.1.1`（提交 `feeba0d1aa0e831bdb31d9ae6f201e5117e4e657`）。完整的 Apache 2.0 许可及原作者署名保留于 [source/LICENSE](source/LICENSE)，来源与修改见 [UPSTREAM.md](UPSTREAM.md) 和 [MODIFICATIONS.md](MODIFICATIONS.md)。
+- **第三方组件**：保留各自许可及声明，见 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)。自启实现参考 Microsoft [Run and RunOnce Registry Keys](https://learn.microsoft.com/en-us/windows/win32/setupapi/run-and-runonce-registry-keys)。
+- **发行包**：`LICENSE` 是项目许可，`LICENSE-UPSTREAM` 是未改动的上游许可（GoReleaser 归档中为 `upstream/LICENSE`）；另附项目来源与第三方说明。对外分发二进制时，按 AGPL 第 6 条提供该构建的对应源代码；修改后的网络部署另需遵守第 13 条。随包分发的 FFmpeg 须按实际构建版的许可单独核验。

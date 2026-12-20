@@ -54,3 +54,8 @@
 - **纯 Go 原生弹幕拉取与 ASS 转换引擎（`source/server/danmaku/`）**：基于 B 站 Protobuf 接口（`x/v2/dm/web/view` + 并发 `seg.so` 分段 + `specialDms` `.bin` 专包）全量拉取并按 `dmid` 去重，完整支持普通滚动/顶部/底部/逆向弹幕、**Mode 7 高级定位与 SVG 路径动画弹幕**及 **Mode 9 BAS 脚本弹幕**（`def text` / `def path` / `set` 时间轴）。
 - **无损软封装与外挂兼容**：下载选项新增「包含弹幕」开关；「自动适配」或 MKV 容器自动将 ASS 无损内嵌为默认字幕轨（`title=danmaku`、`language=chi`、`disposition=default`），保持单文件整洁；手动选择 MP4 时生成同名外挂 `.ass` 字幕（删除任务时联动清理）。
 - **设置项、实时进度与播放器联动**：设置页新增「弹幕」分组（不透明度、显示区域、字号缩放、防重叠策略）；任务详情抽屉新增「弹幕轨」实时进度与高级弹幕统计；网页播放器支持本地播放器提示及 `/api/downloadDanmaku` 一键导出 `.ass`。
+
+## 项目许可和发行附带文件
+
+- 将前端自身许可元数据统一为 `AGPL-3.0-only`，保留锁文件中依赖的许可字段。
+- 发行包主 `LICENSE` 取自项目根目录，并随包保留原样的 Apache 2.0 文本（`LICENSE-UPSTREAM`，GoReleaser 归档中为 `upstream/LICENSE`）、来源说明和第三方声明。未改动依赖版本或既有发行包。

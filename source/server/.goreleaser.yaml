@@ -1,4 +1,4 @@
-# This is an example .goreleaser.yml file with some sensible defaults.
+# Based on the upstream GoReleaser configuration; adapted for the kamiyadown distribution notices.
 # Make sure to check the documentation at https://goreleaser.com
 
 # The lines below are called `modelines`. See `:help modeline`
@@ -60,6 +60,15 @@ archives:
           - goos: windows
             format: zip
       files:
+          - src: ../../LICENSE
+            strip_parent: true
+          - src: ../LICENSE
+            dst: upstream
+            strip_parent: true
+          - src: ../../UPSTREAM.md
+            strip_parent: true
+          - src: ../../THIRD-PARTY-NOTICES.md
+            strip_parent: true
           - static/**
           - >-
               {{- if eq .Os "windows" }}bin/ffmpeg.exe{{- end }}

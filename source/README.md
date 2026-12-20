@@ -1,4 +1,4 @@
-本地增强版的使用、构建和验证说明见上一级目录的 README.md。以下保留上游原始文档。
+kamiyadown 的使用、构建和验证说明见 [项目 README](../README.md)。当前项目自有代码及获授权的修改采用 [GNU AGPL v3（`AGPL-3.0-only`）](../LICENSE)，上游的 [Apache 2.0 原始许可](LICENSE) 和 [署名及来源](../UPSTREAM.md) 保留不变。以下为上游原始文档，其中的下载和发布指引适用于原项目。
 
 # Bilidown
 
