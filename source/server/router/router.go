@@ -49,6 +49,9 @@ func API() *http.ServeMux {
 	router.HandleFunc("/lan/claims", lanListClaims)
 	router.HandleFunc("/lan/claims/revoke", lanRevokeClaim)
 	router.HandleFunc("/lan/stage/clean", lanCleanStage)
+	router.HandleFunc("/lan/devices", lanDevices)
+	router.HandleFunc("/lan/handoff", lanHandoff)
+	router.HandleFunc("/lan/qrcode", lanQRCode)
 	router.HandleFunc("/saveStaged", saveStaged)
 	return router
 }

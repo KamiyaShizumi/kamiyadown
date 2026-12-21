@@ -27,6 +27,15 @@ const claimPageHTML = `<!DOCTYPE html>
   .alert { padding: 12px 14px; border-radius: 10px; font-size: .9rem; }
   .alert.err { background: var(--err-bg); color: var(--err); }
   .alert.ok { background: var(--ok-bg); color: var(--ok); }
+  .presence-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); display: grid; gap: 10px; background: color-mix(in srgb, var(--bg) 55%, var(--card)); }
+  .presence-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .presence-status { font-size: .82rem; font-weight: 600; color: var(--muted); }
+  .presence-status.is-online { color: var(--ok); }
+  .presence-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .presence-row input[type="text"] { text-transform: none; letter-spacing: normal; min-height: 40px; padding: 8px 12px; }
+  .presence-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: .9rem; cursor: pointer; user-select: none; }
+  .presence-toggle input[type="checkbox"] { width: 18px; height: 18px; min-width: 18px; min-height: 18px; margin: 0; accent-color: var(--accent); }
+  .presence-note { margin: 0; font-size: .78rem; color: var(--muted); }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -36,6 +45,21 @@ const claimPageHTML = `<!DOCTYPE html>
     <h1>kamiyadown 局域网领取</h1>
     <p class="sub">仅在您点击「确认领取并下载」后才会开始传输，不会自动写入本机目录。</p>
   </div>
+  <section class="presence-card" aria-label="本页在线状态">
+    <div class="presence-head">
+      <strong style="font-size:.95rem">接收页在线状态</strong>
+      <span id="presence-status" class="presence-status">正在连接…</span>
+    </div>
+    <div class="presence-row">
+      <input id="presence-label" type="text" maxlength="32" placeholder="设备备注名（如 iPhone 浏览器）" aria-label="设备备注名">
+      <label class="presence-toggle" for="presence-willing">
+        <input id="presence-willing" type="checkbox" checked>
+        <span>愿意接收（向主机显示在线）</span>
+      </label>
+    </div>
+    <p class="presence-note">仅表示本页在线可达，不代表已配对、已授权或自动保存；每次文件传输仍需您手动点击「确认领取并下载」。</p>
+  </section>
+  <div id="handoff-banner" class="alert ok" role="status" hidden></div>
   <form id="lookup-form" class="row">
     <input id="code-input" type="text" placeholder="输入领取码（例如 ABCD-EFGH-JKLM-NPQR）" autocomplete="off" spellcheck="false" aria-label="领取码">
     <button type="submit">查询</button>
@@ -68,9 +92,147 @@ const claimPageHTML = `<!DOCTYPE html>
   const confirmBtn = document.getElementById('confirm-btn');
   const refreshBtn = document.getElementById('refresh-btn');
   const transferBox = document.getElementById('transfer-box');
+  const presenceLabel = document.getElementById('presence-label');
+  const presenceWilling = document.getElementById('presence-willing');
+  const presenceStatus = document.getElementById('presence-status');
+  const handoffBanner = document.getElementById('handoff-banner');
   let currentCode = '';
   let pollTimer = null;
   let pollFailures = 0;
+  let presenceES = null;
+  let presenceTimer = null;
+  let presenceFails = 0;
+
+  const SID_KEY = 'kamiyadown_lan_sid';
+  function getSessionId() {
+    let sid = '';
+    try { sid = sessionStorage.getItem(SID_KEY) || ''; } catch {}
+    if (!sid || sid.length < 16) {
+      const bytes = new Uint8Array(12);
+      if (window.crypto && crypto.getRandomValues) crypto.getRandomValues(bytes);
+      else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+      sid = Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+      try { sessionStorage.setItem(SID_KEY, sid); } catch {}
+    }
+    return sid;
+  }
+  function inferDevice() {
+    const ua = navigator.userAgent || '';
+    if (/iPad/i.test(ua)) return { label: 'iPad 浏览器', deviceType: 'tablet' };
+    if (/iPhone/i.test(ua)) return { label: 'iPhone 浏览器', deviceType: 'mobile' };
+    if (/Android/i.test(ua)) return { label: /Mobile/i.test(ua) ? 'Android 手机' : 'Android 平板', deviceType: /Mobile/i.test(ua) ? 'mobile' : 'tablet' };
+    if (/Windows/i.test(ua)) return { label: 'Windows 浏览器', deviceType: 'desktop' };
+    if (/Macintosh|Mac OS X/i.test(ua)) return { label: 'macOS 浏览器', deviceType: 'desktop' };
+    if (/Linux/i.test(ua)) return { label: 'Linux 浏览器', deviceType: 'desktop' };
+    return { label: '浏览器设备', deviceType: 'browser' };
+  }
+  const sessionId = getSessionId();
+  const inferred = inferDevice();
+  presenceLabel.value = inferred.label;
+
+  function setPresenceUI(text, online) {
+    presenceStatus.textContent = text;
+    presenceStatus.className = online ? 'presence-status is-online' : 'presence-status';
+  }
+  function closePresenceStream() {
+    if (presenceES) { try { presenceES.close(); } catch {} presenceES = null; }
+  }
+  function stopHeartbeat() {
+    if (presenceTimer) { clearTimeout(presenceTimer); presenceTimer = null; }
+  }
+  function handleHandoffOffer(offer) {
+    if (!offer || !offer.code) return;
+    handoffBanner.textContent = '主机已向本页发送单次领取提示，请核对文件信息后手动确认下载。';
+    handoffBanner.hidden = false;
+    input.value = offer.code;
+    loadInfo(offer.code);
+  }
+  function scheduleHeartbeat() {
+    stopHeartbeat();
+    if (!presenceWilling.checked || document.hidden) return;
+    const delay = Math.min(36000, 12000 * (1 + presenceFails));
+    presenceTimer = setTimeout(sendHeartbeat, delay);
+  }
+  async function sendHeartbeat() {
+    if (!presenceWilling.checked || document.hidden) return;
+    try {
+      const res = await fetch('/claim/api/presence/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, willing: true }),
+      });
+      const json = await res.json();
+      if (!json.success) {
+        presenceFails = 0;
+        await announcePresence();
+        return;
+      }
+      presenceFails = 0;
+      setPresenceUI('在线（等待主机交接或手动输入）', true);
+      if (json.data && json.data.handoff) handleHandoffOffer(json.data.handoff);
+    } catch {
+      presenceFails = Math.min(2, presenceFails + 1);
+      setPresenceUI('连接波动，稍后自动重连', false);
+    }
+    scheduleHeartbeat();
+  }
+  function connectPresenceSSE() {
+    closePresenceStream();
+    if (!presenceWilling.checked || typeof EventSource === 'undefined') return;
+    try {
+      const es = new EventSource('/claim/api/presence/events?sessionId=' + encodeURIComponent(sessionId));
+      presenceES = es;
+      es.addEventListener('handoff', ev => {
+        try { handleHandoffOffer(JSON.parse(ev.data)); } catch {}
+      });
+      es.onerror = () => {
+        if (presenceES !== es) return;
+        closePresenceStream();
+      };
+    } catch {}
+  }
+  async function announcePresence() {
+    const willing = Boolean(presenceWilling.checked);
+    const label = (presenceLabel.value || '').trim() || inferred.label;
+    closePresenceStream();
+    stopHeartbeat();
+    try {
+      const res = await fetch('/claim/api/presence/announce', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionId, label, deviceType: inferred.deviceType, willing }),
+      });
+      const json = await res.json();
+      if (!json.success) {
+        setPresenceUI(json.message || '在线状态登记失败（仍可手动输入领取码）', false);
+        return;
+      }
+      presenceFails = 0;
+      if (willing) {
+        setPresenceUI('在线（等待主机交接或手动输入）', true);
+        connectPresenceSSE();
+        scheduleHeartbeat();
+      } else {
+        setPresenceUI('已暂停向主机显示在线，仍可手动输入领取码', false);
+      }
+    } catch {
+      setPresenceUI('暂无法联系主机（仍可手动输入领取码）', false);
+    }
+  }
+  function leavePresence() {
+    closePresenceStream();
+    stopHeartbeat();
+    const url = '/claim/api/presence/leave?sessionId=' + encodeURIComponent(sessionId);
+    try {
+      if (navigator.sendBeacon && navigator.sendBeacon(url)) return;
+    } catch {}
+    try { fetch(url, { method: 'POST', keepalive: true }); } catch {}
+  }
+
+  presenceWilling.addEventListener('change', () => announcePresence());
+  presenceLabel.addEventListener('change', () => announcePresence());
+  window.addEventListener('pagehide', leavePresence);
+  window.addEventListener('beforeunload', leavePresence);
 
   function showErr(msg) {
     errBox.textContent = msg;
@@ -80,8 +242,9 @@ const claimPageHTML = `<!DOCTYPE html>
   function formatSize(n) {
     if (!n || n <= 0) return '未知大小';
     if (n < 1024) return n + ' B';
-    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
-    return (n / 1048576).toFixed(1) + ' MB';
+    if (n < 1048576) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KiB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1).replace(/\.0$/, '') + ' MiB';
+    return (n / 1073741824).toFixed(2).replace(/\.00$/, '') + ' GiB';
   }
 
   function renderInfo(c) {
@@ -181,7 +344,12 @@ const claimPageHTML = `<!DOCTYPE html>
   }
 
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && currentCode && pollTimer) pollStatus();
+    if (!document.hidden) {
+      if (currentCode && pollTimer) pollStatus();
+      if (presenceWilling.checked) announcePresence();
+    } else {
+      stopHeartbeat();
+    }
   });
 
   document.getElementById('lookup-form').addEventListener('submit', e => {
@@ -228,6 +396,7 @@ const claimPageHTML = `<!DOCTYPE html>
     }
   });
 
+  announcePresence();
   const initCode = params.get('code');
   if (initCode) {
     input.value = initCode;

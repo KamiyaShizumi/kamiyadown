@@ -12,6 +12,8 @@ import (
 	"kamiyadown/lan"
 	"kamiyadown/task"
 	"kamiyadown/util"
+
+	"github.com/skip2/go-qrcode"
 )
 
 func requireLoopback(w http.ResponseWriter, r *http.Request) bool {
@@ -164,6 +166,92 @@ func lanCleanStage(w http.ResponseWriter, r *http.Request) {
 		Message: fmt.Sprintf("已清理 %d 项过期暂存/领取记录", cleaned),
 		Data:    lan.GlobalManager.Status(db),
 	}.Write(w)
+}
+
+func lanDevices(w http.ResponseWriter, r *http.Request) {
+	if !requireLoopback(w, r) {
+		return
+	}
+	util.Res{
+		Success: true,
+		Data: map[string]any{
+			"serviceDiscovery": lan.GlobalManager.DiscoveryStatus(),
+			"devices":          lan.GlobalManager.Discovery().ListDevices(time.Now()),
+			"updatedAt":        time.Now().UTC().Format(time.RFC3339),
+		},
+	}.Write(w)
+}
+
+func lanHandoff(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	if !requireLoopback(w, r) {
+		return
+	}
+	defer r.Body.Close()
+	var body struct {
+		Code      string `json:"code"`
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		util.Res{Success: false, Message: "参数错误"}.Write(w)
+		return
+	}
+	if !lan.GlobalManager.IsRunning() {
+		util.Res{Success: false, Message: "局域网托管未启用"}.Write(w)
+		return
+	}
+	db := util.MustGetDB()
+	claim, err := lan.GetClaimByCode(db, body.Code, lan.GlobalManager.ClaimBaseURL())
+	if err != nil {
+		util.Res{Success: false, Message: err.Error()}.Write(w)
+		return
+	}
+	if !claim.CanDownload {
+		util.Res{Success: false, Message: claim.StatusReason}.Write(w)
+		return
+	}
+	dev, err := lan.GlobalManager.Discovery().SendHandoffOffer(body.SessionID, claim.Code, time.Now())
+	if err != nil {
+		util.Res{Success: false, Message: err.Error()}.Write(w)
+		return
+	}
+	util.Res{
+		Success: true,
+		Message: fmt.Sprintf("已向「%s」发送单次领取提示，等待对方在接收页手动确认下载。", dev.Label),
+		Data:    dev,
+	}.Write(w)
+}
+
+func lanQRCode(w http.ResponseWriter, r *http.Request) {
+	if !requireLoopback(w, r) {
+		return
+	}
+	if !lan.GlobalManager.IsRunning() {
+		http.Error(w, "局域网托管未启用", http.StatusServiceUnavailable)
+		return
+	}
+	baseURL := strings.TrimRight(lan.GlobalManager.ClaimBaseURL(), "/")
+	targetURL := baseURL + "/claim"
+	if rawCode := strings.TrimSpace(r.URL.Query().Get("code")); rawCode != "" {
+		code := lan.NormalizeCode(rawCode)
+		if code == "" {
+			http.Error(w, "领取码格式无效", http.StatusBadRequest)
+			return
+		}
+		targetURL = baseURL + "/claim?code=" + code
+	}
+	png, err := qrcode.Encode(targetURL, qrcode.Medium, 220)
+	if err != nil {
+		http.Error(w, "无法生成二维码", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(png)
 }
 
 func saveStaged(w http.ResponseWriter, r *http.Request) {

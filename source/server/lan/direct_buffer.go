@@ -102,6 +102,7 @@ type DirectBufferBudget struct {
 	inUseChunks         int
 	peakChunks          int
 	reservedFloorChunks int
+	waiters             int
 	notifyCh            chan struct{}
 }
 
@@ -118,7 +119,11 @@ func NewDirectBufferBudget(capBytes int64) *DirectBufferBudget {
 
 var GlobalDirectBufferBudget = NewDirectBufferBudget(GlobalDirectBufferHardCapBytes)
 
+// broadcastLocked only allocates a new channel when at least one producer is actually blocked.
 func (b *DirectBufferBudget) broadcastLocked() {
+	if b.waiters == 0 {
+		return
+	}
 	close(b.notifyCh)
 	b.notifyCh = make(chan struct{})
 }
@@ -168,8 +173,6 @@ func (b *DirectBufferBudget) AcquireChunk(ctx context.Context, streamAllocated, 
 		b.mu.Lock()
 		canGlobal := b.inUseChunks < b.capChunks
 		if canGlobal && streamAllocated >= streamFloor {
-			// Preserve unused floor chunks for other active streams.
-			// Subtract this stream's own floor since it is already fully utilized.
 			otherFloor := b.reservedFloorChunks - streamFloor
 			if otherFloor < 0 {
 				otherFloor = 0
@@ -191,6 +194,7 @@ func (b *DirectBufferBudget) AcquireChunk(ctx context.Context, streamAllocated, 
 			return waited, !waitStart.IsZero(), nil
 		}
 		ch := b.notifyCh
+		b.waiters++
 		b.mu.Unlock()
 
 		if waitStart.IsZero() {
@@ -198,7 +202,13 @@ func (b *DirectBufferBudget) AcquireChunk(ctx context.Context, streamAllocated, 
 		}
 		select {
 		case <-ch:
+			b.mu.Lock()
+			b.waiters--
+			b.mu.Unlock()
 		case <-ctx.Done():
+			b.mu.Lock()
+			b.waiters--
+			b.mu.Unlock()
 			return time.Since(waitStart), true, ctx.Err()
 		}
 	}
@@ -253,21 +263,25 @@ type ringChunk struct {
 	w      int
 }
 
+// directStreamBuffer uses an inline circular ring of ringChunk values and 1-buffered
+// notification channels so steady-state reads/writes incur zero heap allocations.
 type directStreamBuffer struct {
-	mu           sync.Mutex
-	budget       *DirectBufferBudget
-	floorChunks  int
-	maxChunks    int
-	chunks       []*ringChunk
-	allocated    int
-	peakAlloc    int
-	prodDone     bool
-	prodErr      error
-	consClosed   bool
-	dataReady    chan struct{}
-	spaceReady   chan struct{}
-	stalls       int64
-	stallWait    time.Duration
+	mu          sync.Mutex
+	budget      *DirectBufferBudget
+	floorChunks int
+	maxChunks   int
+	ring        []ringChunk
+	headIdx     int
+	tailIdx     int
+	count       int
+	peakAlloc   int
+	prodDone    bool
+	prodErr     error
+	consClosed  bool
+	dataReady   chan struct{} // buffered(1), zero-alloc signal
+	spaceReady  chan struct{} // buffered(1), zero-alloc signal
+	stalls      int64
+	stallWait   time.Duration
 }
 
 func newDirectStreamBuffer(budget *DirectBufferBudget, spec DirectBufferSpec) *directStreamBuffer {
@@ -280,31 +294,39 @@ func newDirectStreamBuffer(budget *DirectBufferBudget, spec DirectBufferSpec) *d
 		budget:      budget,
 		floorChunks: grantedFloor,
 		maxChunks:   spec.MaxChunks,
-		chunks:      make([]*ringChunk, 0, min(spec.MaxChunks, 16)),
-		dataReady:   make(chan struct{}),
-		spaceReady:  make(chan struct{}),
+		ring:        make([]ringChunk, spec.MaxChunks),
+		dataReady:   make(chan struct{}, 1),
+		spaceReady:  make(chan struct{}, 1),
 	}
 }
 
-func (s *directStreamBuffer) signalDataLocked() {
-	close(s.dataReady)
-	s.dataReady = make(chan struct{})
+func (s *directStreamBuffer) signalData() {
+	select {
+	case s.dataReady <- struct{}{}:
+	default:
+	}
 }
 
-func (s *directStreamBuffer) signalSpaceLocked() {
-	close(s.spaceReady)
-	s.spaceReady = make(chan struct{})
+func (s *directStreamBuffer) signalSpace() {
+	select {
+	case s.spaceReady <- struct{}{}:
+	default:
+	}
 }
 
 func (s *directStreamBuffer) runProducer(ctx context.Context, src io.Reader) {
 	defer func() {
 		s.mu.Lock()
 		s.prodDone = true
-		s.signalDataLocked()
 		s.mu.Unlock()
+		s.signalData()
 	}()
 
-	var tail *ringChunk
+	hasTail := false
+	tailSlot := 0
+	var tailBuf *[]byte
+	tailW := 0
+
 	for {
 		if ctx.Err() != nil {
 			s.mu.Lock()
@@ -314,16 +336,15 @@ func (s *directStreamBuffer) runProducer(ctx context.Context, src io.Reader) {
 			s.mu.Unlock()
 			return
 		}
-		if tail == nil || tail.w >= DirectBufferBytes {
-			// Wait for per-stream tier room first, then acquire global chunk.
+
+		if !hasTail || tailW >= DirectBufferBytes {
 			for {
 				s.mu.Lock()
 				if s.consClosed {
 					s.mu.Unlock()
 					return
 				}
-				alloc := s.allocated
-				ch := s.spaceReady
+				alloc := s.count
 				s.mu.Unlock()
 
 				if alloc < s.maxChunks {
@@ -341,7 +362,6 @@ func (s *directStreamBuffer) runProducer(ctx context.Context, src io.Reader) {
 						s.mu.Unlock()
 					}
 					bufPtr := directBufferPool.Get().(*[]byte)
-					nc := &ringChunk{bufPtr: bufPtr}
 					s.mu.Lock()
 					if s.consClosed {
 						s.mu.Unlock()
@@ -349,20 +369,26 @@ func (s *directStreamBuffer) runProducer(ctx context.Context, src io.Reader) {
 						s.budget.ReleaseChunk()
 						return
 					}
-					s.chunks = append(s.chunks, nc)
-					s.allocated++
-					if s.allocated > s.peakAlloc {
-						s.peakAlloc = s.allocated
+					tailSlot = s.tailIdx
+					s.ring[tailSlot] = ringChunk{bufPtr: bufPtr}
+					s.tailIdx++
+					if s.tailIdx == s.maxChunks {
+						s.tailIdx = 0
+					}
+					s.count++
+					if s.count > s.peakAlloc {
+						s.peakAlloc = s.count
 					}
 					s.mu.Unlock()
-					tail = nc
+					tailBuf = bufPtr
+					tailW = 0
+					hasTail = true
 					break
 				}
 
-				// Stream tier cap reached: record backpressure stall and wait for consumer to drain a chunk.
 				waitStart := time.Now()
 				select {
-				case <-ch:
+				case <-s.spaceReady:
 					s.mu.Lock()
 					s.stalls++
 					s.stallWait += time.Since(waitStart)
@@ -378,14 +404,18 @@ func (s *directStreamBuffer) runProducer(ctx context.Context, src io.Reader) {
 			}
 		}
 
-		dst := (*tail.bufPtr)[tail.w:]
+		dst := (*tailBuf)[tailW:]
 		n, rerr := src.Read(dst)
+
 		if n > 0 {
+			tailW += n
+
 			s.mu.Lock()
-			tail.w += n
-			s.signalDataLocked()
+			s.ring[tailSlot].w = tailW
 			closed := s.consClosed
 			s.mu.Unlock()
+
+			s.signalData()
 			if closed {
 				return
 			}
@@ -396,6 +426,7 @@ func (s *directStreamBuffer) runProducer(ctx context.Context, src io.Reader) {
 				s.prodErr = rerr
 			}
 			s.mu.Unlock()
+			s.signalData()
 			return
 		}
 	}
@@ -404,49 +435,42 @@ func (s *directStreamBuffer) runProducer(ctx context.Context, src io.Reader) {
 func (s *directStreamBuffer) releaseAll() {
 	s.mu.Lock()
 	s.consClosed = true
-	toFree := s.chunks
-	s.chunks = nil
-	alloc := s.allocated
-	s.allocated = 0
+	count := s.count
+	head := s.headIdx
+	maxC := s.maxChunks
 	floor := s.floorChunks
 	s.floorChunks = 0
-	s.signalSpaceLocked()
-	s.signalDataLocked()
+	var toFree []*[]byte
+	if count > 0 {
+		toFree = make([]*[]byte, 0, count)
+		for i := 0; i < count; i++ {
+			idx := (head + i) % maxC
+			if s.ring[idx].bufPtr != nil {
+				toFree = append(toFree, s.ring[idx].bufPtr)
+				s.ring[idx].bufPtr = nil
+			}
+		}
+	}
+	s.count = 0
+	s.headIdx = 0
+	s.tailIdx = 0
 	s.mu.Unlock()
 
-	for _, ch := range toFree {
-		directBufferPool.Put(ch.bufPtr)
+	s.signalSpace()
+	s.signalData()
+
+	for _, ptr := range toFree {
+		directBufferPool.Put(ptr)
 	}
-	for i := 0; i < alloc; i++ {
+	for i := 0; i < count; i++ {
 		s.budget.ReleaseChunk()
 	}
 	s.budget.ReleaseFloor(floor)
 }
 
-func (s *directStreamBuffer) popHeadIfDone() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if len(s.chunks) == 0 {
-		return
-	}
-	head := s.chunks[0]
-	if head.r < head.w {
-		return
-	}
-	// Recycle head chunk when fully consumed AND either full (256 KiB) or producer is finished.
-	if head.r >= DirectBufferBytes || (s.prodDone && len(s.chunks) > 0) {
-		s.chunks[0] = nil
-		s.chunks = s.chunks[1:]
-		s.allocated--
-		directBufferPool.Put(head.bufPtr)
-		s.budget.ReleaseChunk()
-		s.signalSpaceLocked()
-	}
-}
-
-// StreamViaDirectBuffer streams src -> w through a bounded, lazily allocated segmented ring buffer
-// adhering to tier capacity and GlobalDirectBufferBudget. The first chunk is forwarded immediately
-// without waiting for the buffer (or even a single 256 KiB chunk) to fill.
+// StreamViaDirectBuffer streams src -> w through a bounded, lazily allocated inline circular ring buffer
+// adhering to tier capacity and GlobalDirectBufferBudget. The very first read is signaled and flushed
+// immediately without waiting for the buffer (or even a single 256 KiB chunk) to fill.
 func StreamViaDirectBuffer(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -471,8 +495,8 @@ func StreamViaDirectBuffer(
 		prodCancel()
 		ring.mu.Lock()
 		ring.consClosed = true
-		ring.signalSpaceLocked()
 		ring.mu.Unlock()
+		ring.signalSpace()
 		if srcCloser != nil {
 			_ = srcCloser.Close()
 		}
@@ -501,14 +525,16 @@ func StreamViaDirectBuffer(
 	for {
 		ring.mu.Lock()
 		var slice []byte
-		var head *ringChunk
-		if len(ring.chunks) > 0 && ring.chunks[0].r < ring.chunks[0].w {
-			head = ring.chunks[0]
-			slice = (*head.bufPtr)[head.r:head.w]
+		var headSlot int
+		if ring.count > 0 {
+			h := &ring.ring[ring.headIdx]
+			if h.r < h.w {
+				headSlot = ring.headIdx
+				slice = (*h.bufPtr)[h.r:h.w]
+			}
 		}
 		prodDone := ring.prodDone
 		prodErr := ring.prodErr
-		waitCh := ring.dataReady
 		ring.mu.Unlock()
 
 		if len(slice) > 0 {
@@ -533,10 +559,27 @@ func StreamViaDirectBuffer(
 				if onBytes != nil {
 					onBytes(written)
 				}
+				var freedPtr *[]byte
 				ring.mu.Lock()
-				head.r += wn
+				h := &ring.ring[headSlot]
+				h.r += wn
+				if h.r >= h.w && (h.r >= DirectBufferBytes || ring.prodDone) {
+					freedPtr = h.bufPtr
+					h.bufPtr = nil
+					h.r = 0
+					h.w = 0
+					ring.headIdx++
+					if ring.headIdx == ring.maxChunks {
+						ring.headIdx = 0
+					}
+					ring.count--
+				}
 				ring.mu.Unlock()
-				ring.popHeadIfDone()
+				if freedPtr != nil {
+					directBufferPool.Put(freedPtr)
+					ring.budget.ReleaseChunk()
+					ring.signalSpace()
+				}
 			}
 			if werr != nil {
 				copyErr = werr
@@ -561,7 +604,7 @@ func StreamViaDirectBuffer(
 			break
 		}
 		select {
-		case <-waitCh:
+		case <-ring.dataReady:
 		case <-ctx.Done():
 			copyErr = ctx.Err()
 			goto finish
@@ -570,6 +613,10 @@ func StreamViaDirectBuffer(
 
 finish:
 	prodCancel()
+	ring.mu.Lock()
+	ring.consClosed = true
+	ring.mu.Unlock()
+	ring.signalSpace()
 	if srcCloser != nil {
 		_ = srcCloser.Close()
 	}

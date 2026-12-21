@@ -1,6 +1,7 @@
 package lan
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -98,11 +99,62 @@ func CheckedStagedFilePath(record *task.TaskInDB) (string, error) {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		return "", errors.New("暂存文件路径越界")
 	}
-	info, err := os.Stat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return "", errors.New("暂存文件不存在")
-	}
 	return path, nil
+}
+
+func copyWithBackpressure(ctx context.Context, w http.ResponseWriter, src io.Reader, onBytes func(int64)) (int64, error) {
+	bufPtr := directBufferPool.Get().(*[]byte)
+	defer directBufferPool.Put(bufPtr)
+	buf := *bufPtr
+
+	rc := http.NewResponseController(w)
+	defer func() { _ = rc.SetWriteDeadline(time.Time{}) }()
+
+	flusher, canFlush := w.(http.Flusher)
+	var written int64
+	var lastFlush time.Time
+	var lastDeadline time.Time
+	flushedFirst := false
+
+	for {
+		if ctx.Err() != nil {
+			return written, ctx.Err()
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			now := time.Now()
+			if lastDeadline.IsZero() || now.Sub(lastDeadline) >= directDeadlineInterval {
+				if directWriteTimeout > 0 {
+					_ = rc.SetWriteDeadline(now.Add(directWriteTimeout))
+				}
+				lastDeadline = now
+			}
+			wn, werr := w.Write(buf[:n])
+			if wn > 0 {
+				written += int64(wn)
+				if onBytes != nil {
+					onBytes(written)
+				}
+			}
+			if werr != nil {
+				return written, werr
+			}
+			if wn != n {
+				return written, io.ErrShortWrite
+			}
+			if canFlush && (!flushedFirst || now.Sub(lastFlush) >= directFlushInterval) {
+				flusher.Flush()
+				flushedFirst = true
+				lastFlush = now
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return written, nil
+			}
+			return written, rerr
+		}
+	}
 }
 
 func ifRangeMatches(ifRange, etag string, modTime time.Time) bool {
@@ -153,6 +205,10 @@ func ServeStagedFile(w http.ResponseWriter, r *http.Request, record *task.TaskIn
 	if serr != nil {
 		http.Error(w, "无法读取文件信息", http.StatusInternalServerError)
 		return StagedServeResult{StatusCode: http.StatusInternalServerError, Err: serr}
+	}
+	if !info.Mode().IsRegular() {
+		http.Error(w, "暂存文件无效", http.StatusNotFound)
+		return StagedServeResult{StatusCode: http.StatusNotFound}
 	}
 
 	size := info.Size()
@@ -209,7 +265,7 @@ func ServeStagedFile(w http.ResponseWriter, r *http.Request, record *task.TaskIn
 	}
 
 	reader := io.NewSectionReader(f, start, length)
-	written, copyErr := copyWithBackpressure(r.Context(), w, reader, nil, func(n int64) {
+	written, copyErr := copyWithBackpressure(r.Context(), w, reader, func(n int64) {
 		if opts.OnBytes != nil {
 			opts.OnBytes(start + n)
 		}

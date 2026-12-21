@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -216,86 +215,6 @@ func openUpstreamWithRetry(ctx context.Context, client *bilibili.BiliClient, url
 func isStrongETag(etag string) bool {
 	etag = strings.TrimSpace(etag)
 	return etag != "" && !strings.HasPrefix(etag, "W/")
-}
-
-func copyWithBackpressure(
-	ctx context.Context,
-	w http.ResponseWriter,
-	src io.Reader,
-	firstChunk []byte,
-	onBytes func(int64),
-) (int64, error) {
-	bufPtr := directBufferPool.Get().(*[]byte)
-	defer directBufferPool.Put(bufPtr)
-	buf := *bufPtr
-
-	rc := http.NewResponseController(w)
-	setDeadline := func() {
-		if directWriteTimeout > 0 {
-			_ = rc.SetWriteDeadline(time.Now().Add(directWriteTimeout))
-		}
-	}
-	clearDeadline := func() {
-		_ = rc.SetWriteDeadline(time.Time{})
-	}
-	defer clearDeadline()
-
-	flusher, canFlush := w.(http.Flusher)
-	var written int64
-	var lastFlush time.Time
-	var lastDeadline time.Time
-	flushedFirst := false
-
-	writeChunk := func(chunk []byte) error {
-		now := time.Now()
-		if lastDeadline.IsZero() || now.Sub(lastDeadline) >= directDeadlineInterval {
-			setDeadline()
-			lastDeadline = now
-		}
-		wn, werr := w.Write(chunk)
-		if wn > 0 {
-			written += int64(wn)
-			if onBytes != nil {
-				onBytes(written)
-			}
-		}
-		if werr != nil {
-			return werr
-		}
-		if wn != len(chunk) {
-			return io.ErrShortWrite
-		}
-		if canFlush && (!flushedFirst || now.Sub(lastFlush) >= directFlushInterval) {
-			flusher.Flush()
-			flushedFirst = true
-			lastFlush = now
-		}
-		return nil
-	}
-
-	if len(firstChunk) > 0 {
-		if err := writeChunk(firstChunk); err != nil {
-			return written, err
-		}
-	}
-
-	for {
-		if ctx.Err() != nil {
-			return written, ctx.Err()
-		}
-		n, rerr := src.Read(buf)
-		if n > 0 {
-			if werr := writeChunk(buf[:n]); werr != nil {
-				return written, werr
-			}
-		}
-		if rerr != nil {
-			if rerr == io.EOF {
-				return written, nil
-			}
-			return written, rerr
-		}
-	}
 }
 
 func isClaimOrTaskRevoked(db *sql.DB, code string, taskID int64) bool {

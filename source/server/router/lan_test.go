@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"kamiyadown/lan"
 	"kamiyadown/task"
@@ -184,5 +185,97 @@ func TestRouterLANConfigAndCreateTaskModes(t *testing.T) {
 	}
 	if _, err := os.Stat(st.FilePath()); !os.IsNotExist(err) {
 		t.Fatal("expected staged file to be removed")
+	}
+}
+
+func TestRouterLANDiscoveryHandoffAndQRCode(t *testing.T) {
+	lanRouterFixture(t)
+	db := util.MustGetDB()
+
+	// Non-loopback requests must be rejected.
+	for _, path := range []string{"/lan/devices", "/lan/qrcode"} {
+		req := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8098"+path, nil)
+		req.RemoteAddr = "192.168.1.50:4444"
+		rec := httptest.NewRecorder()
+		ProtectAPI(API()).ServeHTTP(rec, req)
+		if path == "/lan/devices" {
+			if decoded(t, rec).Success {
+				t.Fatalf("expected non-loopback %s to be rejected", path)
+			}
+		} else if strings.HasPrefix(rec.Body.String(), "\x89PNG") {
+			t.Fatalf("expected non-loopback %s not to return PNG", path)
+		}
+	}
+
+	// Enable LAN on loopback.
+	cfgRes := loopbackRequestJSON(t, "/lan/config", lan.Config{
+		Enabled: true, BindIP: "127.0.0.1", Port: 18997, StageTTLHours: 24, StageMaxMB: 512, ClaimTTLMinutes: 30,
+	})
+	if !decoded(t, cfgRes).Success {
+		t.Fatalf("enable LAN failed: %s", cfgRes.Body.String())
+	}
+
+	// QR code entry PNG.
+	qrRec := loopbackRequestJSON(t, "/lan/qrcode", nil)
+	if qrRec.Code != http.StatusOK || qrRec.Header().Get("Content-Type") != "image/png" || !bytes.HasPrefix(qrRec.Body.Bytes(), []byte("\x89PNG")) {
+		t.Fatalf("expected valid PNG for /lan/qrcode, got code=%d ct=%q len=%d", qrRec.Code, qrRec.Header().Get("Content-Type"), qrRec.Body.Len())
+	}
+
+	// QR code bad code -> 400.
+	badQR := loopbackRequestJSON(t, "/lan/qrcode?code=bad", nil)
+	if badQR.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid code QR, got %d", badQR.Code)
+	}
+
+	// Create a staged task and claim code for handoff test.
+	dlDir, _ := util.GetCurrentFolder(db)
+	stageDir := lan.StageDir(dlDir)
+	_ = os.MkdirAll(stageDir, 0755)
+	st := &task.Task{TaskInDB: task.TaskInDB{TaskInitOption: task.TaskInitOption{
+		Bvid: "BV1KX4y1V7sA", Cid: 201, Format: 80, Title: "handoff-demo", Owner: "up",
+		Cover: "https://example.com/c.jpg", Status: "done", Folder: stageDir, Duration: 10,
+		DownloadType: "merge", OutputExt: ".mp4", DeliveryMode: "staged", StageStatus: "ready", StageBytes: 11,
+	}}}
+	if err := st.Create(db); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(st.FilePath(), []byte("STAGED_DATA"), 0600)
+	claim, err := lan.CreateClaim(db, &st.TaskInDB, 30, lan.GlobalManager.ClaimBaseURL())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// QR code with valid claim code -> PNG.
+	claimQR := loopbackRequestJSON(t, "/lan/qrcode?code="+claim.Code, nil)
+	if claimQR.Code != http.StatusOK || !bytes.HasPrefix(claimQR.Body.Bytes(), []byte("\x89PNG")) {
+		t.Fatalf("expected valid PNG for claim QR, got code=%d", claimQR.Code)
+	}
+
+	// Announce a synthetic receiver, list via /lan/devices, send handoff via /lan/handoff.
+	now := time.Now()
+	if _, err := lan.GlobalManager.Discovery().Announce("sess-router-0001", "Phone Router", "mobile", "192.168.2.25:55555", true, now); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { lan.GlobalManager.Discovery().Clear() })
+
+	devRec := loopbackRequestJSON(t, "/lan/devices", nil)
+	if !strings.Contains(devRec.Body.String(), "Phone Router") || !strings.Contains(devRec.Body.String(), "sess-router-0001") {
+		t.Fatalf("expected discovered device in /lan/devices, got %s", devRec.Body.String())
+	}
+
+	// Unknown session rejected.
+	badHandoff := loopbackRequestJSON(t, "/lan/handoff", map[string]string{"code": claim.Code, "sessionId": "sess-missing-999"})
+	if decoded(t, badHandoff).Success {
+		t.Fatalf("expected handoff to unknown session to fail")
+	}
+
+	// Valid session receives handoff.
+	okHandoff := loopbackRequestJSON(t, "/lan/handoff", map[string]string{"code": claim.Code, "sessionId": "sess-router-0001"})
+	if !decoded(t, okHandoff).Success {
+		t.Fatalf("expected handoff to succeed, got %s", okHandoff.Body.String())
+	}
+	offer, ok := lan.GlobalManager.Discovery().Heartbeat("sess-router-0001", "192.168.2.25:55555", true, now.Add(time.Second))
+	if !ok || offer == nil || offer.Code != claim.Code {
+		t.Fatalf("expected queued offer %q on receiver heartbeat, got ok=%v offer=%+v", claim.Code, ok, offer)
 	}
 }

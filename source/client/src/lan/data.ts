@@ -67,11 +67,53 @@ export type LANConfig = {
     claimTtlMinutes: number
 }
 
+export type LANServiceDiscovery = {
+    protocol: string
+    serviceType: string
+    serviceName?: string
+    active: boolean
+    reason: string
+}
+
+export type LANDiscoveredDevice = {
+    sessionId: string
+    label: string
+    deviceType: 'mobile' | 'tablet' | 'desktop' | 'browser'
+    remoteIp: string
+    status: 'online' | 'stale'
+    willing: boolean
+    sseConnected: boolean
+    firstSeen: string
+    lastSeen: string
+}
+
+export type LANDevicesSnapshot = {
+    serviceDiscovery: LANServiceDiscovery
+    devices: LANDiscoveredDevice[]
+    updatedAt: string
+}
+
+export function formatBinaryBytes(bytes: number): string {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+    if (bytes < 1024) return `${Math.round(bytes)} B`
+    if (bytes < 1024 * 1024) {
+        const v = bytes / 1024
+        return `${Number.isInteger(v) ? v : v.toFixed(1).replace(/\.0$/, '')} KiB`
+    }
+    if (bytes < 1024 * 1024 * 1024) {
+        const v = bytes / (1024 * 1024)
+        return `${Number.isInteger(v) ? v : v.toFixed(1).replace(/\.0$/, '')} MiB`
+    }
+    const v = bytes / (1024 * 1024 * 1024)
+    return `${Number.isInteger(v) ? v : v.toFixed(2).replace(/\.00$/, '')} GiB`
+}
+
 export type LANStatus = {
     config: LANConfig
     running: boolean
     boundAddr?: string
     claimBaseUrl?: string
+    claimEntryUrl?: string
     tlsFingerprint?: string
     lastError?: string
     interfaces: LANInterface[]
@@ -87,6 +129,8 @@ export type LANStatus = {
     directBufferInUseBytes?: number
     directBufferCapBytes?: number
     directBufferChunkBytes?: number
+    serviceDiscovery?: LANServiceDiscovery
+    discoveredDevices?: LANDiscoveredDevice[]
     updatedAt: string
 }
 
@@ -232,4 +276,25 @@ export async function cleanLANStage(taskId = 0): Promise<{ message: string; stat
     }).then(r => r.json()) as ResJSON<LANStatus>
     if (!res.success) throw new Error(res.message || '清理暂存失败')
     return { message: res.message, status: res.data }
+}
+
+export async function listLANDevices(): Promise<LANDevicesSnapshot | null> {
+    try {
+        const res = await fetch('/api/lan/devices', { signal: AbortSignal.timeout(5000) }).then(r => r.json()) as ResJSON<LANDevicesSnapshot>
+        if (!res.success || !res.data) return null
+        return res.data
+    } catch {
+        return null
+    }
+}
+
+export async function sendLANHandoff(code: string, sessionId: string): Promise<{ message: string; device?: LANDiscoveredDevice }> {
+    const res = await fetch('/api/lan/handoff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code, sessionId }),
+        signal: AbortSignal.timeout(8000),
+    }).then(r => r.json()) as ResJSON<LANDiscoveredDevice>
+    if (!res.success) throw new Error(res.message || '发送领取提示失败')
+    return { message: res.message, device: res.data }
 }

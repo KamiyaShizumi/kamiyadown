@@ -5,10 +5,9 @@ import { getFields, saveFields, getStartup, setStartup, StartupStatus } from './
 import { appearance, setAppearance, Appearance } from '../theme'
 import { Icon, IconName } from '../icons'
 import { PageHeading, confirmAction } from '../view'
-import { cleanLANStage, getLANStatus, LANInterface, LANStatus, saveLANConfig } from '../lan/data'
-import { formatBytes } from '../task/transfer'
+import { cleanLANStage, formatBinaryBytes, getLANStatus, LANInterface, LANStatus, saveLANConfig } from '../lan/data'
 
-const { a, button, dd, div, dl, dt, fieldset, h2, input, label, legend, p, span, form, select, option } = van.tags
+const { a, button, dd, div, dl, dt, fieldset, h2, img, input, label, legend, p, span, form, select, option } = van.tags
 
 export type Fields = {
     download_folder: string
@@ -379,14 +378,77 @@ export class SettingRoute {
                     if (!st) return '未知'
                     return `连接 ${st.activeConnections ?? 0} · 传输 ${st.activeTransfers ?? 0}/${st.maxConcurrentTransfers ?? 6} · ${st.transferStatus || '未启用'}`
                 }),
-                infoRow('主机暂存空间', () => `${formatBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`),
+                infoRow('主机暂存空间', () => `${formatBinaryBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`),
                 infoRow('直传主机内存缓冲', () => {
                     const st = this.lanStatus.val
                     const inUse = st?.directBufferInUseBytes ?? 0
                     const cap = st?.directBufferCapBytes || 96 * 1024 * 1024
-                    return `${formatBytes(inUse)} / ${formatBytes(cap)}（纯内存硬上限 · 临时磁盘 0 B）`
+                    return `${formatBinaryBytes(inUse)} / ${formatBinaryBytes(cap)}（纯内存硬上限 · 临时磁盘 0 B）`
                 }, true),
             ),
+        )
+    }
+
+    private LANDiscoveryPanel() {
+        const deviceTypeLabel: Record<string, string> = {
+            mobile: '手机',
+            tablet: '平板',
+            desktop: '电脑',
+            browser: '浏览器',
+        }
+        return div({ class: 'lan-discovery-panel', 'aria-label': '局域网设备发现与接收入口' },
+            div({ class: 'lan-info-head' },
+                div(
+                    span({ class: 'setting-label' }, '局域网设备发现与接收入口'),
+                    p({ class: 'lan-info-meta' }, '仅列出已主动打开本产品 /claim 接收页的同局域网浏览器会话，不会扫描网段或列出未运行本产品的普通硬件；发现仅表示在线可达，不代表固定配对、已授权或已保存。'),
+                ),
+                button({
+                    type: 'button',
+                    class: 'btn btn-secondary btn-sm lan-discovery-refresh-btn',
+                    disabled: this.lanRefreshing,
+                    onclick: () => this.loadLAN(true),
+                }, () => this.lanRefreshing.val ? '刷新中…' : '刷新发现'),
+            ),
+            p({ class: 'lan-discovery-sd' }, () => {
+                const sd = this.lanStatus.val?.serviceDiscovery
+                if (!sd) return '可发现服务 (mDNS / DNS-SD)：未启用'
+                const state = sd.active ? `已开启（${sd.serviceName || sd.serviceType}）` : '未开启'
+                return `可发现服务 (mDNS / DNS-SD)：${state} · ${sd.reason}`
+            }),
+            () => {
+                const st = this.lanStatus.val
+                const entryUrl = st?.claimEntryUrl || ''
+                if (!this.lanRunning.val || !entryUrl) return ''
+                const qrSrc = `/api/lan/qrcode?v=${encodeURIComponent(st?.updatedAt || entryUrl)}`
+                return div({ class: 'lan-entry-box' },
+                    img({ class: 'lan-entry-qr', src: qrSrc, alt: '局域网接收页二维码', width: 112, height: 112 }),
+                    div({ class: 'lan-entry-copy' },
+                        span({ class: 'setting-label' }, '轻量接收入口（免安装、无固定配对）'),
+                        p({ class: 'lan-entry-url is-mono' }, entryUrl),
+                        p({ class: 'lan-info-meta' }, '同局域网设备扫码或在浏览器打开此地址即可上线接收；若 mDNS 不可用，请始终使用此二维码或地址作为兜底。'),
+                    ),
+                )
+            },
+            () => {
+                const devices = this.lanStatus.val?.discoveredDevices || []
+                if (!devices.length) {
+                    return p({ class: 'lan-device-empty' }, '暂无在线接收页：请在同局域网设备浏览器扫描上方二维码或打开接收地址，开启「愿意接收」后将自动出现在此列表。')
+                }
+                return div({ class: 'lan-device-list' },
+                    devices.map(dev => div({ class: 'lan-device-row', 'data-session-id': dev.sessionId },
+                        div({ class: 'lan-device-main' },
+                            span({ class: 'lan-device-name' }, dev.label),
+                            span({ class: 'lan-device-tag' }, deviceTypeLabel[dev.deviceType] || '浏览器'),
+                            span({ class: 'lan-device-ip is-mono' }, dev.remoteIp),
+                        ),
+                        div({ class: 'lan-device-meta' },
+                            span({ class: `lan-device-badge ${dev.status === 'online' ? 'is-online' : 'is-stale'}` }, dev.status === 'online' ? '在线' : '失联'),
+                            span({ class: 'lan-device-willing' }, dev.willing ? '愿意接收' : '暂不接收'),
+                            span({ class: 'lan-device-time' }, `最近心跳 ${this.formatUpdatedAt(dev.lastSeen)}`),
+                        ),
+                    )),
+                )
+            },
         )
     }
 
@@ -470,7 +532,7 @@ export class SettingRoute {
                         }, option({ value: '1' }, '1 小时'), option({ value: '6' }, '6 小时'), option({ value: '24' }, '24 小时 (默认)'), option({ value: '72' }, '72 小时')),
                     ),
                     div({ class: 'perf-field' },
-                        label({ for: 'lan-stage-max-mb', class: 'setting-label' }, '暂存磁盘上限 (MB)'),
+                        label({ for: 'lan-stage-max-mb', class: 'setting-label' }, '暂存磁盘上限 (MiB)'),
                         input({
                             id: 'lan-stage-max-mb',
                             type: 'number',
@@ -518,11 +580,12 @@ export class SettingRoute {
                     }, '清理过期暂存'),
                 ),
                 this.LANInfoPanel(),
+                this.LANDiscoveryPanel(),
                 p({ class: 'setting-description lan-status-summary', role: 'status' }, () => {
                     const base = this.lanRunning.val
                         ? `运行中：${this.lanClaimBaseUrl.val}${this.lanTlsFingerprint.val ? ` · TLS 指纹 ${this.lanTlsFingerprint.val.slice(0, 23)}…` : ''}`
                         : '当前状态：已关闭'
-                    return `${base} · 暂存已用 ${formatBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`
+                    return `${base} · 暂存已用 ${formatBinaryBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`
                 }),
                 p({ class: () => `field-message ${this.lanError.val ? 'text-danger' : 'text-success'}`, role: 'status', hidden: () => !this.lanMessage.val && !this.lanError.val }, () => this.lanError.val || this.lanMessage.val),
             ),

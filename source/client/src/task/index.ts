@@ -3,7 +3,7 @@ import PQueue from 'p-queue'
 import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, MergeSnapshot, showFile, TrackSnapshot } from './data'
-import { cleanLANStage, createLANClaim, getLANStatus, LANClaim, listLANClaims, revokeLANClaim } from '../lan/data'
+import { cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
 import { createTask, getPlayInfo } from '../work/data'
 import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
 import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../view'
@@ -82,6 +82,8 @@ export class TaskRoute {
     timer?: ReturnType<typeof setTimeout>
     lanRunning = van.state(false)
     lanClaims = van.state<Record<number, LANClaim[]>>({})
+    lanDevices = van.state<LANDiscoveredDevice[]>([])
+    handoffFeedback = van.state<Record<number, string>>({})
     openClaimTaskId = van.state<number | null>(null)
     lanActionBusy = van.state(false)
     private lastClaimPollAt = 0
@@ -232,6 +234,7 @@ export class TaskRoute {
             this.tasks.val = mapped
             this.hasMore.val = list.length === PAGE_SIZE
             this.lanRunning.val = Boolean(lanSt?.running)
+            this.lanDevices.val = lanSt?.discoveredDevices || []
             this.syncClaims(claims)
         } catch (error) {
             if (version === this.generation) this.error.val = error instanceof Error ? error.message : '无法读取下载列表，请重试。'
@@ -253,6 +256,11 @@ export class TaskRoute {
         const claims = await listLANClaims(0)
         this.syncClaims(claims)
         if (taskId > 0) this.openClaimTaskId.val = taskId
+    }
+
+    private async refreshLANDevices() {
+        const snap = await listLANDevices()
+        if (snap) this.lanDevices.val = snap.devices || []
     }
 
     async loadMore() {
@@ -698,12 +706,13 @@ export class TaskRoute {
                                     onclick: async () => {
                                         if (activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) && this.openClaimTaskId.val !== task.id) {
                                             this.openClaimTaskId.val = task.id
+                                            this.refreshLANDevices()
                                             return
                                         }
                                         this.lanActionBusy.val = true
                                         try {
                                             await createLANClaim(task.id)
-                                            await this.refreshClaims(task.id)
+                                            await Promise.all([this.refreshClaims(task.id), this.refreshLANDevices()])
                                             notify('已生成限时领取码')
                                         } catch (err) {
                                             this.error.val = err instanceof Error ? err.message : '生成领取码失败'
@@ -759,8 +768,63 @@ export class TaskRoute {
                                     }, '撤销领取码')
                                     : '',
                             ),
-                            activeClaim.claimUrl ? p({ class: 'lan-claim-url' }, `领取地址：${activeClaim.claimUrl}`) : '',
-                            p({ class: 'lan-claim-meta' }, `${activeClaim.statusReason || activeClaim.status}${task.stageExpiresAt ? ` · 保留至 ${task.stageExpiresAt}` : ''}`),
+                            div({ class: 'lan-claim-body' },
+                                ['active', 'confirmed', 'interrupted'].includes(activeClaim.status)
+                                    ? img({
+                                        class: 'lan-claim-qr',
+                                        src: `/api/lan/qrcode?code=${encodeURIComponent(activeClaim.code)}`,
+                                        alt: '单次领取二维码',
+                                        width: 96,
+                                        height: 96,
+                                    })
+                                    : '',
+                                div({ class: 'lan-claim-details' },
+                                    activeClaim.claimUrl ? p({ class: 'lan-claim-url' }, `领取地址：${activeClaim.claimUrl}`) : '',
+                                    p({ class: 'lan-claim-meta' }, `${activeClaim.statusReason || activeClaim.status}${task.stageExpiresAt ? ` · 保留至 ${task.stageExpiresAt}` : ''}`),
+                                ),
+                            ),
+                            ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? div({ class: 'lan-handoff-bar' },
+                                div({ class: 'lan-handoff-head' },
+                                    span({ class: 'lan-handoff-title' }, '单次交接到在线接收页'),
+                                    button({
+                                        class: 'btn btn-link btn-sm',
+                                        type: 'button',
+                                        onclick: () => this.refreshLANDevices(),
+                                    }, '刷新在线设备'),
+                                ),
+                                () => {
+                                    const readyDevices = this.lanDevices.val.filter(d => d.status === 'online' && d.willing)
+                                    if (!readyDevices.length) {
+                                        return p({ class: 'lan-claim-meta' }, '暂无在线且愿意接收的接收页；请目标设备扫描上方二维码、打开 /claim 接收页或手工输入领取码。')
+                                    }
+                                    return div({ class: 'lan-handoff-list' },
+                                        readyDevices.map(dev => div({ class: 'lan-handoff-item', 'data-session-id': dev.sessionId },
+                                            span(`${dev.label} (${dev.remoteIp})`),
+                                            button({
+                                                class: 'btn btn-secondary btn-sm lan-handoff-btn',
+                                                type: 'button',
+                                                disabled: this.lanActionBusy,
+                                                onclick: async () => {
+                                                    this.lanActionBusy.val = true
+                                                    try {
+                                                        const res = await sendLANHandoff(activeClaim.code, dev.sessionId)
+                                                        this.handoffFeedback.val = { ...this.handoffFeedback.val, [task.id]: res.message }
+                                                        notify('已发送单次领取提示')
+                                                    } catch (err) {
+                                                        const msg = err instanceof Error ? err.message : '发送领取提示失败'
+                                                        this.handoffFeedback.val = { ...this.handoffFeedback.val, [task.id]: msg }
+                                                    } finally {
+                                                        this.lanActionBusy.val = false
+                                                    }
+                                                },
+                                            }, '发送领取提示'),
+                                        )),
+                                    )
+                                },
+                                () => this.handoffFeedback.val[task.id]
+                                    ? p({ class: 'lan-handoff-feedback', role: 'status' }, this.handoffFeedback.val[task.id])
+                                    : '',
+                            ) : '',
                         ) : '',
                     )
                 },

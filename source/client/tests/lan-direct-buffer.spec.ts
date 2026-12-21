@@ -117,7 +117,7 @@ test('直传主机缓冲三档：UI 展示、默认 staged/中档、小档 Range
         await expect(page.locator('.lan-info-panel')).toContainText('已启用（运行中）')
         await expect(page.locator('.lan-info-panel')).toContainText('协商链路速率 (Link Speed)')
         await expect(page.locator('.lan-info-panel')).toContainText('直传主机内存缓冲')
-        await expect(page.locator('.lan-info-panel')).toContainText('0 B / 96.0 MB')
+        await expect(page.locator('.lan-info-panel')).toContainText('0 B / 96 MiB')
 
         // 2. 验证下载弹窗默认 staged；切到 direct 后默认中档（16 MiB），三档文案准确
         await page.goto('/#/work')

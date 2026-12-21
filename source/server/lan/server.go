@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -43,10 +44,13 @@ type Status struct {
 	ActiveStaged           int               `json:"activeStaged"`
 	MaxConcurrentTransfers int               `json:"maxConcurrentTransfers"`
 	TransferStatus         string            `json:"transferStatus"`
-	DirectBufferInUseBytes int64             `json:"directBufferInUseBytes"`
-	DirectBufferCapBytes   int64             `json:"directBufferCapBytes"`
-	DirectBufferChunkBytes int               `json:"directBufferChunkBytes"`
-	UpdatedAt              string            `json:"updatedAt"`
+	DirectBufferInUseBytes int64                  `json:"directBufferInUseBytes"`
+	DirectBufferCapBytes   int64                  `json:"directBufferCapBytes"`
+	DirectBufferChunkBytes int                    `json:"directBufferChunkBytes"`
+	ClaimEntryURL          string                 `json:"claimEntryUrl,omitempty"`
+	ServiceDiscovery       ServiceDiscoveryStatus `json:"serviceDiscovery"`
+	DiscoveredDevices      []DiscoveredDevice     `json:"discoveredDevices"`
+	UpdatedAt              string                 `json:"updatedAt"`
 }
 
 type tcpNoDelayListener struct {
@@ -110,6 +114,8 @@ type Manager struct {
 
 	transferSem *util.Semaphore
 	activeConns atomic.Int64
+	discovery   *DiscoveryRegistry
+	mdns        *mdnsAdvertiser
 }
 
 var GlobalManager = &Manager{
@@ -119,6 +125,7 @@ var GlobalManager = &Manager{
 	canceledTasks:   make(map[int64]time.Time),
 	failLimits:      make(map[string]*rateEntry),
 	transferSem:     util.NewSemaphore(defaultMaxConcurrentTransfers),
+	discovery:       NewDiscoveryRegistry(),
 }
 
 func (m *Manager) InitFromDB(db *sql.DB, mainPort int) error {
@@ -180,6 +187,9 @@ func (m *Manager) sweepMaps() {
 		if now.Sub(ts) > canceledTaskTTL {
 			delete(m.canceledTasks, id)
 		}
+	}
+	if m.discovery != nil {
+		m.discovery.SweepExpired(now)
 	}
 }
 
@@ -267,10 +277,13 @@ func (m *Manager) ApplyConfig(db *sql.DB, cfg Config) error {
 		},
 	}
 
+	mdns := startMDNSAdvertiser(cfg.BindIP, cfg.Port, cfg.UseTLS)
+
 	m.mu.Lock()
 	m.ln = ln
 	m.srv = srv
 	m.srvCancel = srvCancel
+	m.mdns = mdns
 	m.running = true
 	m.boundAddr = addr
 	m.claimBaseURL = baseURL
@@ -294,15 +307,23 @@ func (m *Manager) stopListener() {
 	srv := m.srv
 	ln := m.ln
 	srvCancel := m.srvCancel
+	mdns := m.mdns
 	m.srv = nil
 	m.ln = nil
 	m.srvCancel = nil
+	m.mdns = nil
 	m.running = false
 	m.boundAddr = ""
 	m.claimBaseURL = ""
 	m.tlsFingerprint = ""
 	m.mu.Unlock()
 
+	if mdns != nil {
+		mdns.Stop()
+	}
+	if m.discovery != nil {
+		m.discovery.Clear()
+	}
 	if srvCancel != nil {
 		srvCancel()
 	}
@@ -412,7 +433,27 @@ func (m *Manager) StatusWithOptions(db *sql.DB, forceRefresh bool) Status {
 			st.ActiveStaged++
 		}
 	}
+	mdns := m.mdns
 	m.mu.RUnlock()
+
+	if st.Running && st.ClaimBaseURL != "" {
+		st.ClaimEntryURL = st.ClaimBaseURL + "/claim"
+	}
+	if mdns != nil {
+		st.ServiceDiscovery = mdns.Status()
+	} else {
+		st.ServiceDiscovery = ServiceDiscoveryStatus{
+			Protocol:    "mDNS / DNS-SD",
+			ServiceType: mdnsServiceType,
+			Active:      false,
+			Reason:      "局域网托管未启用；开启并绑定私网地址后启用被动 mDNS 服务发现。",
+		}
+	}
+	if m.discovery != nil {
+		st.DiscoveredDevices = m.discovery.ListDevices(time.Now())
+	} else {
+		st.DiscoveredDevices = []DiscoveredDevice{}
+	}
 
 	st.ActiveConnections = int(m.activeConns.Load())
 	switch {
@@ -669,7 +710,20 @@ func (m *Manager) protectLAN(boundAddr string, next http.Handler) http.Handler {
 			http.Error(w, "仅允许同局域网私网设备访问", http.StatusForbidden)
 			return
 		}
-		if r.Host != boundAddr {
+		allowedHost := false
+		if r.Host == boundAddr {
+			allowedHost = true
+		} else {
+			m.mu.RLock()
+			mdns := m.mdns
+			m.mu.RUnlock()
+			if mdns != nil {
+				if allowed := mdns.AllowedHost(); allowed != "" && strings.EqualFold(r.Host, allowed) {
+					allowedHost = true
+				}
+			}
+		}
+		if !allowedHost {
 			http.Error(w, "无效的访问主机", http.StatusForbidden)
 			return
 		}
@@ -691,6 +745,25 @@ func (m *Manager) protectLAN(boundAddr string, next http.Handler) http.Handler {
 	})
 }
 
+func (m *Manager) Discovery() *DiscoveryRegistry {
+	return m.discovery
+}
+
+func (m *Manager) DiscoveryStatus() ServiceDiscoveryStatus {
+	m.mu.RLock()
+	mdns := m.mdns
+	m.mu.RUnlock()
+	if mdns != nil {
+		return mdns.Status()
+	}
+	return ServiceDiscoveryStatus{
+		Protocol:    "mDNS / DNS-SD",
+		ServiceType: mdnsServiceType,
+		Active:      false,
+		Reason:      "局域网托管未启用；开启并绑定私网地址后启用被动 mDNS 服务发现。",
+	}
+}
+
 func (m *Manager) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/claim", m.handleClaimPage)
@@ -698,7 +771,134 @@ func (m *Manager) routes() *http.ServeMux {
 	mux.HandleFunc("/claim/api/confirm", m.handleClaimConfirm)
 	mux.HandleFunc("/claim/api/download", m.handleClaimDownload)
 	mux.HandleFunc("/claim/api/status", m.handleClaimStatus)
+	mux.HandleFunc("/claim/api/presence/announce", m.handlePresenceAnnounce)
+	mux.HandleFunc("/claim/api/presence/heartbeat", m.handlePresenceHeartbeat)
+	mux.HandleFunc("/claim/api/presence/leave", m.handlePresenceLeave)
+	mux.HandleFunc("/claim/api/presence/events", m.handlePresenceEvents)
 	return mux
+}
+
+func (m *Manager) handlePresenceAnnounce(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	if m.checkRateLimited(r.RemoteAddr) {
+		http.Error(w, "尝试过于频繁，请稍后再试", http.StatusTooManyRequests)
+		return
+	}
+	defer r.Body.Close()
+	var body struct {
+		SessionID  string `json:"sessionId"`
+		Label      string `json:"label"`
+		DeviceType string `json:"deviceType"`
+		Willing    bool   `json:"willing"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+		util.Res{Success: false, Message: "参数错误"}.Write(w)
+		return
+	}
+	dev, err := m.discovery.Announce(body.SessionID, body.Label, body.DeviceType, r.RemoteAddr, body.Willing, time.Now())
+	if err != nil {
+		m.recordFailure(r.RemoteAddr)
+		util.Res{Success: false, Message: err.Error()}.Write(w)
+		return
+	}
+	// Return ONLY the caller's own session status — never expose other peers or host metadata.
+	util.Res{Success: true, Data: map[string]any{
+		"sessionId": dev.SessionID,
+		"label":     dev.Label,
+		"status":    dev.Status,
+		"willing":   dev.Willing,
+	}}.Write(w)
+}
+
+func (m *Manager) handlePresenceHeartbeat(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	defer r.Body.Close()
+	var body struct {
+		SessionID string `json:"sessionId"`
+		Willing   bool   `json:"willing"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&body); err != nil {
+		util.Res{Success: false, Message: "参数错误"}.Write(w)
+		return
+	}
+	offer, ok := m.discovery.Heartbeat(body.SessionID, r.RemoteAddr, body.Willing, time.Now())
+	if !ok {
+		util.Res{Success: false, Message: "会话已过期，请重新上线"}.Write(w)
+		return
+	}
+	data := map[string]any{"ok": true}
+	if offer != nil {
+		data["handoff"] = offer
+	}
+	util.Res{Success: true, Data: data}.Write(w)
+}
+
+func (m *Manager) handlePresenceLeave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	defer r.Body.Close()
+	var body struct {
+		SessionID string `json:"sessionId"`
+	}
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048)).Decode(&body)
+	if body.SessionID == "" {
+		body.SessionID = r.URL.Query().Get("sessionId")
+	}
+	m.discovery.Leave(body.SessionID, r.RemoteAddr)
+	util.Res{Success: true}.Write(w)
+}
+
+func (m *Manager) handlePresenceEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+	sid := r.URL.Query().Get("sessionId")
+	ch, detach, attached := m.discovery.AttachSSE(sid, r.RemoteAddr, time.Now())
+	if !attached {
+		http.Error(w, "会话不存在或已过期", http.StatusNotFound)
+		return
+	}
+	defer detach()
+
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	_, _ = fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
+
+	ping := time.NewTicker(10 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case offer, open := <-ch:
+			if !open {
+				return
+			}
+			payload, _ := json.Marshal(offer)
+			_, _ = fmt.Fprintf(w, "event: handoff\ndata: %s\n\n", payload)
+			flusher.Flush()
+		case <-ping.C:
+			_, _ = fmt.Fprint(w, ": ping\n\n")
+			flusher.Flush()
+		}
+	}
 }
 
 // RoutesForTest exposes the protected LAN handler for unit/integration tests without opening a TCP socket.
