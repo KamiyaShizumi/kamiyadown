@@ -43,8 +43,9 @@ type TaskInitOption struct {
 	VideoHeight     int                `json:"videoHeight,omitempty"`
 	Epid            int                `json:"epid,omitempty"`
 	RetryOf         int64              `json:"retryOf,omitempty"`
-	DeliveryMode    string             `json:"deliveryMode,omitempty"` // "" / "local" | "direct" | "staged"
-	StageStatus     string             `json:"stageStatus,omitempty"`
+	DeliveryMode     string             `json:"deliveryMode,omitempty"` // "" / "local" | "direct" | "staged"
+	DirectBufferTier string             `json:"directBufferTier,omitempty"`
+	StageStatus      string             `json:"stageStatus,omitempty"`
 	StageExpiresAt  string             `json:"stageExpiresAt,omitempty"`
 	StageBytes      int64              `json:"stageBytes,omitempty"`
 	Duration        int                `json:"duration"`

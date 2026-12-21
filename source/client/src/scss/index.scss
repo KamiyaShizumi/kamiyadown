@@ -202,6 +202,11 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .direct-mode-blocker p { margin: 0; }
 .direct-mode-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .direct-mode-notice { margin-top: 6px; }
+.direct-buffer-block { margin-top: 8px; display: grid; gap: 8px; }
+.direct-buffer-label { font-size: .85rem; font-weight: 600; margin: 0; }
+.direct-buffer-spec { padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-soft); font-size: .78rem; color: var(--muted); display: grid; gap: 4px; }
+.direct-buffer-spec p { margin: 0; }
+.direct-buffer-note { color: var(--ink); }
 .lan-tls-row { margin-top: 14px; }
 .lan-actions-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 16px; }
 .lan-info-panel { margin-top: 16px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface-soft); display: grid; gap: 12px; }

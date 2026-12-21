@@ -103,6 +103,11 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 				util.Res{Message: verr.Error()}.Write(w)
 				return
 			}
+			if berr := lan.ValidateDirectBufferTier(item.DirectBufferTier); berr != nil {
+				util.Res{Message: berr.Error()}.Write(w)
+				return
+			}
+			item.DirectBufferTier = string(lan.NormalizeDirectBufferTier(item.DirectBufferTier))
 			cfg := lan.GlobalManager.Config()
 			item.StageStatus = "awaiting_claim"
 			item.StageExpiresAt = time.Now().UTC().Add(time.Duration(cfg.ClaimTTLMinutes) * time.Minute).Format(time.RFC3339)
@@ -264,6 +269,7 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 				Owner:           item.Owner,
 				Filename:        item.Title + ext,
 				ContentType:     contentType,
+				BufferTier:      lan.NormalizeDirectBufferTier(item.DirectBufferTier),
 				RegisteredAt:    time.Now().UTC(),
 			})
 			if c, cerr := lan.CreateClaim(db, &item.TaskInDB, cfg.ClaimTTLMinutes, baseURL); cerr == nil {

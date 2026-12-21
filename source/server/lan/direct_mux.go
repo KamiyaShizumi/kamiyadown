@@ -338,15 +338,37 @@ func streamDirectMux(
 		return
 	}
 
-	// First-chunk gate: read the initial muxed bytes before committing HTTP 200.
-	firstBufPtr := directBufferPool.Get().(*[]byte)
-	defer directBufferPool.Put(firstBufPtr)
-	firstBuf := *firstBufPtr
+	tier := NormalizeDirectBufferTier(string(src.BufferTier))
+	// Stream FFmpeg stdout through the bounded host ring buffer.
+	// firstChunkGate commits HTTP 200 headers only after FFmpeg produces its first valid bytes.
+	headersCommitted := false
+	bstats := StreamViaDirectBuffer(upCtx, w, stdout, stdout, tier, func(_ []byte) error {
+		headersCommitted = true
+		_ = task.UpdateTaskStatusAndStage(db, taskID, "running", "streaming", 0, "")
+		UpdateClaimTransfer(db, code, "streaming", 0, 0, false, "")
+		if counter != nil {
+			counter.Store(0)
+		}
+		w.Header().Set("Content-Type", contentType)
+		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(src.Filename)))
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Accept-Ranges", "none")
+		w.Header().Set("X-Kamiyadown-Stream-Mux", muxKind)
+		w.Header().Set("X-Kamiyadown-Direct-Buffer", string(tier))
+		w.WriteHeader(http.StatusOK)
+		return nil
+	}, func(n int64) {
+		if counter != nil {
+			counter.Store(n)
+		}
+	})
 
-	firstN, firstErr := stdout.Read(firstBuf)
-	if firstN == 0 {
+	if !headersCommitted {
 		upCancel()
-		_ = stdout.Close()
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
 		waitErr := cmd.Wait()
 		fCode, fMsg := getFatal()
 		if isTerminalAuthStatus(fCode) {
@@ -364,8 +386,8 @@ func streamDirectMux(
 		if reason == "" {
 			reason = stderr.String()
 		}
-		if reason == "" && firstErr != nil {
-			reason = firstErr.Error()
+		if reason == "" && bstats.ReadErr != nil {
+			reason = bstats.ReadErr.Error()
 		}
 		if reason == "" && waitErr != nil {
 			reason = waitErr.Error()
@@ -380,56 +402,13 @@ func streamDirectMux(
 		return
 	}
 
-	_ = task.UpdateTaskStatusAndStage(db, taskID, "running", "streaming", 0, "")
-	UpdateClaimTransfer(db, code, "streaming", 0, 0, false, "")
-	if counter != nil {
-		counter.Store(0)
-	}
-
-	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(src.Filename)))
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Accept-Ranges", "none")
-	w.Header().Set("X-Kamiyadown-Stream-Mux", muxKind)
-	w.WriteHeader(http.StatusOK)
-
-	var written int64
-	var copyErr error
-	if firstErr != nil && firstErr != io.EOF {
-		// Write the valid bytes we already read, then record the read error.
-		var werr error
-		written, werr = copyWithBackpressure(upCtx, w, bytes.NewReader(nil), firstBuf[:firstN], func(n int64) {
-			if counter != nil {
-				counter.Store(n)
-			}
-		})
-		if werr != nil {
-			copyErr = werr
-		} else {
-			copyErr = firstErr
-		}
-	} else if firstErr == io.EOF {
-		written, copyErr = copyWithBackpressure(upCtx, w, bytes.NewReader(nil), firstBuf[:firstN], func(n int64) {
-			if counter != nil {
-				counter.Store(n)
-			}
-		})
-	} else {
-		written, copyErr = copyWithBackpressure(upCtx, w, stdout, firstBuf[:firstN], func(n int64) {
-			if counter != nil {
-				counter.Store(n)
-			}
-		})
-	}
-
+	written, copyErr := bstats.Written, bstats.CopyErr
 	if copyErr != nil || upCtx.Err() != nil {
 		upCancel()
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
 	}
-	_ = stdout.Close()
 	waitErr := cmd.Wait()
 	fCode, fMsg := getFatal()
 

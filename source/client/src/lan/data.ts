@@ -2,6 +2,47 @@ import { ResJSON } from '../mixin'
 
 export type DeliveryMode = 'local' | 'direct' | 'staged'
 
+export type DirectBufferTier = 'small' | 'medium' | 'large'
+
+export type DirectBufferTierOption = {
+    tier: DirectBufferTier
+    label: string
+    capacityMiB: number
+    chunkKiB: number
+    tempDiskBytes: number
+    note: string
+}
+
+export const DIRECT_BUFFER_CHUNK_KIB = 256
+export const DIRECT_BUFFER_GLOBAL_CAP_MIB = 96
+
+export const DIRECT_BUFFER_TIERS: DirectBufferTierOption[] = [
+    {
+        tier: 'small',
+        label: '小档',
+        capacityMiB: 4,
+        chunkKiB: DIRECT_BUFFER_CHUNK_KIB,
+        tempDiskBytes: 0,
+        note: '低内存占用，适合内存受限主机或网络稳定的局域网环境。',
+    },
+    {
+        tier: 'medium',
+        label: '中档（默认）',
+        capacityMiB: 16,
+        chunkKiB: DIRECT_BUFFER_CHUNK_KIB,
+        tempDiskBytes: 0,
+        note: '内存与平滑抖动之间的均衡默认档位。',
+    },
+    {
+        tier: 'large',
+        label: '大档',
+        capacityMiB: 48,
+        chunkKiB: DIRECT_BUFFER_CHUNK_KIB,
+        tempDiskBytes: 0,
+        note: '大档用于吸收短暂读写不均，可能改善抖动时的稳定吞吐，但不改变网卡协商速率、不保证更快。',
+    },
+]
+
 export type LANInterface = {
     name: string
     ip: string
@@ -43,6 +84,9 @@ export type LANStatus = {
     activeStaged: number
     maxConcurrentTransfers: number
     transferStatus: string
+    directBufferInUseBytes?: number
+    directBufferCapBytes?: number
+    directBufferChunkBytes?: number
     updatedAt: string
 }
 

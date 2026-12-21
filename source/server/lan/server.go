@@ -43,7 +43,26 @@ type Status struct {
 	ActiveStaged           int               `json:"activeStaged"`
 	MaxConcurrentTransfers int               `json:"maxConcurrentTransfers"`
 	TransferStatus         string            `json:"transferStatus"`
+	DirectBufferInUseBytes int64             `json:"directBufferInUseBytes"`
+	DirectBufferCapBytes   int64             `json:"directBufferCapBytes"`
+	DirectBufferChunkBytes int               `json:"directBufferChunkBytes"`
 	UpdatedAt              string            `json:"updatedAt"`
+}
+
+type tcpNoDelayListener struct {
+	net.Listener
+}
+
+func (l tcpNoDelayListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		if tc, ok := c.(*net.TCPConn); ok {
+			_ = tc.SetNoDelay(true)
+			_ = tc.SetKeepAlive(true)
+			_ = tc.SetKeepAlivePeriod(30 * time.Second)
+		}
+	}
+	return c, err
 }
 
 type rateEntry struct {
@@ -210,6 +229,7 @@ func (m *Manager) ApplyConfig(db *sql.DB, cfg Config) error {
 		m.mu.Unlock()
 		return err
 	}
+	ln = tcpNoDelayListener{Listener: ln}
 
 	var tlsFingerprint string
 	scheme := "http"
@@ -379,6 +399,9 @@ func (m *Manager) StatusWithOptions(db *sql.DB, forceRefresh bool) Status {
 		TLSFingerprint:         m.tlsFingerprint,
 		LastError:              m.lastError,
 		MaxConcurrentTransfers: m.transferSem.Limit(),
+		DirectBufferInUseBytes: GlobalDirectBufferBudget.InUseBytes(),
+		DirectBufferCapBytes:   GlobalDirectBufferBudget.CapBytes(),
+		DirectBufferChunkBytes: DirectBufferBytes,
 		UpdatedAt:              time.Now().UTC().Format(time.RFC3339),
 	}
 	for _, tr := range m.activeTransfers {

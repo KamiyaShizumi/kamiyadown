@@ -788,7 +788,7 @@ func TestLANSecurityBoundariesAndTLS(t *testing.T) {
 		rec := httptest.NewRecorder()
 		handler.ServeHTTP(rec, req)
 		body := rec.Body.String()
-		for _, forbidden := range []string{"macAddress", "networkName", "linkSpeedDisplay", "rxLinkSpeedMbps", "txLinkSpeedMbps", "activeConnections", `"interfaces"`} {
+		for _, forbidden := range []string{"macAddress", "networkName", "linkSpeedDisplay", "rxLinkSpeedMbps", "txLinkSpeedMbps", "activeConnections", `"interfaces"`, "directBufferCapBytes", "directBufferInUseBytes"} {
 			if strings.Contains(body, forbidden) {
 				t.Fatalf("sensitive field %q leaked on %s", forbidden, path)
 			}

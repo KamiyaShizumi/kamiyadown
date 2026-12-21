@@ -273,6 +273,7 @@ export type TaskInitData = {
     epid?: number
     retryOf?: number
     deliveryMode?: 'local' | 'direct' | 'staged'
+    directBufferTier?: 'small' | 'medium' | 'large'
     stageStatus?: string
     stageExpiresAt?: string
     stageBytes?: number

@@ -102,13 +102,21 @@ func TestRouterLANConfigAndCreateTaskModes(t *testing.T) {
 	}
 	stRec := loopbackRequestJSON(t, "/lan/status?refresh=1", nil)
 	stBody := stRec.Body.String()
-	for _, field := range []string{`"activeInterface"`, `"activeConnections"`, `"transferStatus"`, `"updatedAt"`, `"linkSpeedDisplay"`} {
+	for _, field := range []string{`"activeInterface"`, `"activeConnections"`, `"transferStatus"`, `"updatedAt"`, `"linkSpeedDisplay"`, `"directBufferCapBytes"`} {
 		if !strings.Contains(stBody, field) {
 			t.Fatalf("expected %s in /lan/status response, got %s", field, stBody)
 		}
 	}
 
-	// 4. Reject direct mode for MP4 + danmaku (no silent degradation!)
+	// 4. Reject direct mode for MP4 + danmaku and invalid directBufferTier
+	badTier := requestJSON(t, "/createTask", []map[string]any{{
+		"bvid": "BV1KX4y1V7sA", "cid": 102, "format": 80, "title": "bad-tier", "owner": "up",
+		"cover": "https://example.com/c.jpg", "audio": "http://127.0.0.1:9/a", "duration": 10,
+		"downloadType": "audio", "outputExt": ".m4a", "deliveryMode": "direct", "directBufferTier": "huge",
+	}})
+	if decoded(t, badTier).Success {
+		t.Fatal("expected invalid directBufferTier to be rejected")
+	}
 	badDirectDM := requestJSON(t, "/createTask", []map[string]any{{
 		"bvid": "BV1KX4y1V7sA", "cid": 102, "format": 80, "title": "bad-direct-mp4-dm", "owner": "up",
 		"cover": "https://example.com/c.jpg", "audio": "http://127.0.0.1:9/a", "video": "http://127.0.0.1:9/v", "duration": 10,

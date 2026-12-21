@@ -18,7 +18,15 @@ import {
     selectVideo,
 } from '../media'
 import { formatBytes } from '../../task/transfer'
-import { checkDirectModeEligibility, DeliveryMode, getLANStatus } from '../../lan/data'
+import {
+    checkDirectModeEligibility,
+    DeliveryMode,
+    DIRECT_BUFFER_CHUNK_KIB,
+    DIRECT_BUFFER_GLOBAL_CAP_MIB,
+    DIRECT_BUFFER_TIERS,
+    DirectBufferTier,
+    getLANStatus,
+} from '../../lan/data'
 
 const { button, div, h2, input, select, option, label, p, span, ul, li } = van.tags
 
@@ -68,8 +76,10 @@ export class ParseModalComp implements VanComponent {
     includeDanmaku = van.state<boolean>((() => {
         try { return localStorage.getItem('kamiyadown.includeDanmaku') === '1' } catch { return false }
     })())
-    /** 交付方式：local 本机保存（默认） | staged 主机暂存 | direct 直传 */
+    /** 交付方式：local 本机保存 | staged 主机暂存（LAN 默认） | direct 直传 */
     deliveryMode = van.state<DeliveryMode>('local')
+    /** 直传主机纯内存缓冲档位：small 4 MiB | medium 16 MiB（默认） | large 48 MiB */
+    directBufferTier = van.state<DirectBufferTier>('medium')
     lanRunning = van.state(false)
     directEligibility = van.derive(() => {
         const wantDanmaku = this.downloadType.val !== 'audio' && this.includeDanmaku.val
@@ -249,6 +259,7 @@ export class ParseModalComp implements VanComponent {
                     videoHeight: activeVideoInfo.height,
                     epid: info.page.epid || 0,
                     ...(this.deliveryMode.val !== 'local' ? { deliveryMode: this.deliveryMode.val } : {}),
+                    ...(this.deliveryMode.val === 'direct' ? { directBufferTier: this.directBufferTier.val } : {}),
                     duration: info.info!.dash.duration,
                     downloadType: this.downloadType.val,
                 }
@@ -482,7 +493,23 @@ export class ParseModalComp implements VanComponent {
                                 ),
                             )
                         }
-                        return p({ class: 'field-help direct-mode-notice' }, chk.notice || '')
+                        const tierSpec = DIRECT_BUFFER_TIERS.find(t => t.tier === this.directBufferTier.val) || DIRECT_BUFFER_TIERS[1]
+                        return div({ class: 'direct-buffer-block' },
+                            p({ class: 'field-help direct-mode-notice' }, chk.notice || ''),
+                            label({ for: 'direct-buffer-tier', class: 'direct-buffer-label' }, '直传主机缓冲（纯内存 · 单流与 FFmpeg 合并均生效）'),
+                            select({
+                                id: 'direct-buffer-tier',
+                                class: 'form-select',
+                                value: this.directBufferTier,
+                                onchange: event => { this.directBufferTier.val = (event.target as HTMLSelectElement).value as DirectBufferTier },
+                            }, DIRECT_BUFFER_TIERS.map(t => option({ value: t.tier, selected: () => this.directBufferTier.val === t.tier }, `${t.label} · ${t.capacityMiB} MiB（纯内存）`))),
+                            div({ class: 'direct-buffer-spec', role: 'status' },
+                                p(() => `队列总容量：${tierSpec.capacityMiB} MiB（单次 I/O 块 ${DIRECT_BUFFER_CHUNK_KIB} KiB；收到首字节即发送，无需等缓冲填满）`),
+                                p(() => `主机内存占用：单任务峰值 ≤ ${tierSpec.capacityMiB} MiB（并发直传共享硬上限 ${DIRECT_BUFFER_GLOBAL_CAP_MIB} MiB）`),
+                                p('临时磁盘占用：0 B（纯内存，不在主机留完整副本，不静默转暂存）'),
+                                p({ class: 'direct-buffer-note' }, () => tierSpec.note),
+                            ),
+                        )
                     }
                     if (this.deliveryMode.val === 'staged') {
                         return p({ class: 'field-help' }, '队列后台下载并合并一次，保存在主机暂存区，本机保存与局域网领取共享同一成品并支持断点续传。')

@@ -57,6 +57,7 @@ type DirectSource struct {
 	Owner           string
 	Filename        string
 	ContentType     string
+	BufferTier      DirectBufferTier
 	RegisteredAt    time.Time
 
 	// Observed metadata for single-stream Range / If-Range safety validation.
@@ -470,6 +471,8 @@ func StreamDirect(
 	} else {
 		w.Header().Set("Accept-Ranges", "none")
 	}
+	tier := NormalizeDirectBufferTier(string(src.BufferTier))
+	w.Header().Set("X-Kamiyadown-Direct-Buffer", string(tier))
 	if resp.StatusCode == http.StatusPartialContent {
 		if cr := resp.Header.Get("Content-Range"); cr != "" {
 			w.Header().Set("Content-Range", cr)
@@ -479,11 +482,12 @@ func StreamDirect(
 		w.WriteHeader(http.StatusOK)
 	}
 
-	written, copyErr := copyWithBackpressure(upCtx, w, resp.Body, nil, func(n int64) {
+	bstats := StreamViaDirectBuffer(upCtx, w, resp.Body, resp.Body, tier, nil, func(n int64) {
 		if counter != nil {
 			counter.Store(actualStart + n)
 		}
 	})
+	written, copyErr := bstats.Written, bstats.CopyErr
 	totalTransferred := actualStart + written
 
 	if copyErr == nil && (expectedBytes < 0 || written == expectedBytes) && upCtx.Err() == nil {

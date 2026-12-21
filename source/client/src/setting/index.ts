@@ -380,6 +380,12 @@ export class SettingRoute {
                     return `连接 ${st.activeConnections ?? 0} · 传输 ${st.activeTransfers ?? 0}/${st.maxConcurrentTransfers ?? 6} · ${st.transferStatus || '未启用'}`
                 }),
                 infoRow('主机暂存空间', () => `${formatBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`),
+                infoRow('直传主机内存缓冲', () => {
+                    const st = this.lanStatus.val
+                    const inUse = st?.directBufferInUseBytes ?? 0
+                    const cap = st?.directBufferCapBytes || 96 * 1024 * 1024
+                    return `${formatBytes(inUse)} / ${formatBytes(cap)}（纯内存硬上限 · 临时磁盘 0 B）`
+                }, true),
             ),
         )
     }
