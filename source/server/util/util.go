@@ -23,8 +23,24 @@ var invalidFileName = regexp.MustCompile(`[\\/:*?"<>|\x00-\x1f]`)
 
 func CheckBvidFormat(bvid string) bool { return bvidPattern.MatchString(bvid) }
 
+var defaultDownloadMu sync.RWMutex
+var defaultDownloadFolder string
+
+// SetDefaultDownloadFolder overrides the default download folder (e.g. macOS ~/Downloads/kamiyadown or --data-dir/download).
+func SetDefaultDownloadFolder(path string) {
+	defaultDownloadMu.Lock()
+	defaultDownloadFolder = strings.TrimSpace(path)
+	defaultDownloadMu.Unlock()
+}
+
 // GetDefaultDownloadFolder 获取默认下载路径
 func GetDefaultDownloadFolder() (string, error) {
+	defaultDownloadMu.RLock()
+	configured := defaultDownloadFolder
+	defaultDownloadMu.RUnlock()
+	if configured != "" {
+		return filepath.Abs(configured)
+	}
 	return filepath.Abs("./download")
 }
 

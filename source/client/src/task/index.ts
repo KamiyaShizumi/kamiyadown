@@ -4,7 +4,7 @@ import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, MergeSnapshot, showFile, TrackSnapshot } from './data'
 import { cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
-import { isLANMode } from '../lan/workbench'
+import { createTaskRecovery, getTaskRecoveryStatuses, isLANMode, recoverTaskByCode, revokeTaskRecovery, TaskRecoveryStatus } from '../lan/workbench'
 import { createTask, getPlayInfo } from '../work/data'
 import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
 import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../view'
@@ -87,6 +87,12 @@ export class TaskRoute {
     handoffFeedback = van.state<Record<number, string>>({})
     openClaimTaskId = van.state<number | null>(null)
     lanActionBusy = van.state(false)
+    recoveryStatuses = van.state<Record<number, TaskRecoveryStatus>>({})
+    issuedRecoveryCodes = van.state<Record<number, string>>({})
+    recoverInput = van.state('')
+    recoverBusy = van.state(false)
+    recoverMessage = van.state('')
+    recoverError = van.state('')
     private lastClaimPollAt = 0
     failedCount = van.derive(() => this.tasks.val.filter(t => t.state.val === 'error').length)
     filtered = van.derive(() => this.tasks.val.filter(task => {
@@ -100,6 +106,7 @@ export class TaskRoute {
             if (!this.active()) {
                 clearTimeout(this.timer)
                 this.generation++
+                this.issuedRecoveryCodes.val = {}
                 for (const c of this.retryControllers) c.abort()
                 this.retryControllers = []
             }
@@ -126,6 +133,7 @@ export class TaskRoute {
                     ),
                 ),
                 this.Toolbar(),
+                this.LANRecoveryBar(),
                 this.RetryReportBanner(),
                 div({ class: 'task-error', role: 'alert', hidden: () => !this.error.val && !this.pollError.val },
                     p(() => this.error.val || this.pollError.val), button({ class: 'btn btn-secondary', onclick: () => this.load() }, '重试'),
@@ -224,10 +232,11 @@ export class TaskRoute {
         this.downloadCount.val = 0
         this.page = 0
         try {
-            const [list, lanSt, claims] = await Promise.all([
+            const [list, lanSt, claims, recStatuses] = await Promise.all([
                 getTaskList(0, PAGE_SIZE),
                 isLANMode() ? Promise.resolve(null) : getLANStatus(),
                 listLANClaims(0),
+                isLANMode() ? getTaskRecoveryStatuses() : Promise.resolve({} as Record<number, TaskRecoveryStatus>),
             ])
             if (!list || version !== this.generation || !this.active()) return
             const mapped = list.map(task => this.make(task))
@@ -237,6 +246,7 @@ export class TaskRoute {
             this.lanRunning.val = isLANMode() ? true : Boolean(lanSt?.running)
             this.lanDevices.val = lanSt?.discoveredDevices || []
             this.syncClaims(claims)
+            this.recoveryStatuses.val = recStatuses
         } catch (error) {
             if (version === this.generation) this.error.val = error instanceof Error ? error.message : '无法读取下载列表，请重试。'
         } finally {
@@ -360,6 +370,139 @@ export class TaskRoute {
                 const busy = this.tasks.val.some(task => ['waiting', 'running'].includes(task.state.val))
                 this.timer = setTimeout(() => this.poll(version), busy ? 1000 : 5000)
             }
+        }
+    }
+
+    LANRecoveryBar() {
+        return () => {
+            if (!isLANMode()) return ''
+            const submit = async (event: Event) => {
+                event.preventDefault()
+                const code = this.recoverInput.val.trim()
+                if (!code || this.recoverBusy.val) return
+                this.recoverBusy.val = true
+                this.recoverError.val = ''
+                this.recoverMessage.val = ''
+                try {
+                    const res = await recoverTaskByCode(code)
+                    this.recoverInput.val = ''
+                    this.recoverMessage.val = res.message
+                    notify('已找回该条任务')
+                    await this.load()
+                } catch (err) {
+                    this.recoverError.val = err instanceof Error ? err.message : '恢复凭证无效或已撤销'
+                } finally {
+                    this.recoverBusy.val = false
+                }
+            }
+            return div({ class: 'lan-recover-bar' },
+                div({ class: 'lan-recover-copy' },
+                    p({ class: 'lan-recover-title' }, '隔夜或会话过期后找回单条任务'),
+                    p({ class: 'lan-recover-hint' }, '输入此前保存的单任务恢复凭证，仅找回该条任务，不会访问其他设备或主机任务。'),
+                ),
+                van.tags.form({ class: 'lan-recover-form', onsubmit: submit },
+                    input({
+                        class: 'form-control lan-recover-input',
+                        type: 'password',
+                        autocomplete: 'off',
+                        spellcheck: false,
+                        placeholder: '输入单任务恢复凭证（KMR-…）',
+                        'aria-label': '单任务恢复凭证',
+                        value: this.recoverInput,
+                        oninput: (e: Event) => this.recoverInput.val = (e.target as HTMLInputElement).value,
+                    }),
+                    button({
+                        class: 'btn btn-secondary lan-recover-submit',
+                        type: 'submit',
+                        disabled: () => this.recoverBusy.val || !this.recoverInput.val.trim(),
+                    }, () => this.recoverBusy.val ? '正在找回…' : '找回任务'),
+                ),
+                () => this.recoverMessage.val ? p({ class: 'lan-recover-status', role: 'status' }, this.recoverMessage.val) : '',
+                () => this.recoverError.val ? p({ class: 'lan-recover-error', role: 'alert' }, this.recoverError.val) : '',
+            )
+        }
+    }
+
+    private TaskRecoveryControls(task: ViewTask) {
+        return () => {
+            if (!isLANMode()) return ''
+            const st = this.recoveryStatuses.val[task.id]
+            const issued = this.issuedRecoveryCodes.val[task.id]
+            return div({ class: 'lan-recovery-row' },
+                div({ class: 'lan-recovery-actions' },
+                    span({ class: 'lan-recovery-badge' }, st?.active ? `已设恢复凭证（${st.hint || '已启用'}）` : '未设恢复凭证'),
+                    button({
+                        class: 'btn btn-secondary btn-sm lan-recovery-create-btn',
+                        type: 'button',
+                        disabled: this.lanActionBusy,
+                        onclick: async () => {
+                            this.lanActionBusy.val = true
+                            try {
+                                const res = await createTaskRecovery(task.id)
+                                this.recoveryStatuses.val = {
+                                    ...this.recoveryStatuses.val,
+                                    [task.id]: { taskId: task.id, active: true, hint: res.hint, createdAt: res.createdAt },
+                                }
+                                this.issuedRecoveryCodes.val = { ...this.issuedRecoveryCodes.val, [task.id]: res.code }
+                                notify('已生成单任务恢复凭证，请妥善保存')
+                            } catch (err) {
+                                this.error.val = err instanceof Error ? err.message : '生成恢复凭证失败'
+                            } finally {
+                                this.lanActionBusy.val = false
+                            }
+                        },
+                    }, st?.active ? '轮换恢复凭证' : '生成恢复凭证'),
+                    st?.active ? button({
+                        class: 'btn btn-outline-danger btn-sm lan-recovery-revoke-btn',
+                        type: 'button',
+                        disabled: this.lanActionBusy,
+                        onclick: async () => {
+                            this.lanActionBusy.val = true
+                            try {
+                                await revokeTaskRecovery(task.id)
+                                const nextSt = { ...this.recoveryStatuses.val }
+                                delete nextSt[task.id]
+                                this.recoveryStatuses.val = nextSt
+                                const nextIssued = { ...this.issuedRecoveryCodes.val }
+                                delete nextIssued[task.id]
+                                this.issuedRecoveryCodes.val = nextIssued
+                                notify('单任务恢复凭证已撤销')
+                            } catch (err) {
+                                this.error.val = err instanceof Error ? err.message : '撤销恢复凭证失败'
+                            } finally {
+                                this.lanActionBusy.val = false
+                            }
+                        },
+                    }, '撤销凭证') : '',
+                ),
+                issued ? div({ class: 'lan-recovery-secret-box', role: 'status' },
+                    div({ class: 'lan-recovery-secret-head' },
+                        van.tags.code({ class: 'lan-recovery-secret-code' }, issued),
+                        button({
+                            class: 'btn btn-secondary btn-sm',
+                            type: 'button',
+                            onclick: async () => {
+                                try {
+                                    await navigator.clipboard.writeText(issued)
+                                    notify('恢复凭证已复制')
+                                } catch {
+                                    notify('请手动选中并复制凭证')
+                                }
+                            },
+                        }, '复制凭证'),
+                        button({
+                            class: 'btn btn-link btn-sm',
+                            type: 'button',
+                            onclick: () => {
+                                const next = { ...this.issuedRecoveryCodes.val }
+                                delete next[task.id]
+                                this.issuedRecoveryCodes.val = next
+                            },
+                        }, '已保存，隐藏'),
+                    ),
+                    p({ class: 'lan-recovery-secret-note' }, '仅本次显示，不写入 URL 或日志；会话过期或换浏览器后凭此凭证仅可找回本条任务。'),
+                ) : '',
+            )
         }
     }
 
@@ -690,6 +833,9 @@ export class TaskRoute {
                         : '',
                 ),
                 p({ class: 'task-path', hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', title: task.folder }, task.folder),
+                () => isLANMode() && task.state.val === 'error' && task.errorText.val
+                    ? p({ class: 'lan-task-notice', role: 'alert' }, task.errorText.val)
+                    : '',
                 () => {
                     if (task.deliveryMode !== 'direct' && task.deliveryMode !== 'staged') return ''
                     const claimList = this.lanClaims.val[task.id] || []
@@ -862,6 +1008,7 @@ export class TaskRoute {
                         ) : '',
                     )
                 },
+                this.TaskRecoveryControls(task),
             ),
             div({ class: 'task-transfer', hidden: () => !downloading() },
                 span({ class: 'task-speed speed-value', 'aria-label': '下载速度' }, () => formatSpeed(task.speed.val)),

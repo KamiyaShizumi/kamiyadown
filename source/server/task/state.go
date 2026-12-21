@@ -116,6 +116,20 @@ func GetDownloadThreads() int {
 	return int(downloadThreads.Load())
 }
 
+// UpdateOwnerSession updates the in-memory owner session for a single recovered task.
+func UpdateOwnerSession(taskID int64, ownerSession string) {
+	GlobalTaskMux.Lock()
+	for _, t := range GlobalTaskList {
+		if t.ID == taskID {
+			t.mu.Lock()
+			t.OwnerSession = ownerSession
+			t.mu.Unlock()
+			break
+		}
+	}
+	GlobalTaskMux.Unlock()
+}
+
 func SetMaxConcurrentDownloads(n int) {
 	if n < 1 {
 		n = 1

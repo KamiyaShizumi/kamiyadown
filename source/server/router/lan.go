@@ -282,6 +282,29 @@ func lanRevokeAllSessions(w http.ResponseWriter, r *http.Request) {
 	}.Write(w)
 }
 
+func lanRevokeTaskRecovery(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	if !requireLoopback(w, r) {
+		return
+	}
+	defer r.Body.Close()
+	var body struct {
+		TaskID int64 `json:"taskId"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || body.TaskID <= 0 {
+		util.Res{Success: false, Message: "请提供有效的任务编号"}.Write(w)
+		return
+	}
+	if err := lan.RevokeTaskRecovery(util.MustGetDB(), body.TaskID, time.Now().UTC()); err != nil {
+		util.Res{Success: false, Message: "撤销恢复凭证失败"}.Write(w)
+		return
+	}
+	util.Res{Success: true, Message: "已撤销该任务的恢复凭证"}.Write(w)
+}
+
 func saveStaged(w http.ResponseWriter, r *http.Request) {
 	if !requireLoopback(w, r) {
 		return

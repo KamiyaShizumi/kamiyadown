@@ -401,6 +401,130 @@ func LANWorkbenchAPI() http.Handler {
 		downloadDanmaku.ServeHTTP(w, r)
 	})
 
+	// Session-isolated single-task revocable recovery credentials (never via URL query / logs / referrer).
+	setNoStoreNoReferrer := func(w http.ResponseWriter) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+	}
+	mux.HandleFunc("/workbench/task/recovery/create", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreNoReferrer(w)
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+			return
+		}
+		sess, ok := requireLANAuth(w, r, true)
+		if !ok {
+			return
+		}
+		defer r.Body.Close()
+		var body struct {
+			TaskID int64 `json:"taskId"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || body.TaskID <= 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			util.Res{Success: false, Message: "请提供有效的任务编号"}.Write(w)
+			return
+		}
+		if _, ok := verifyLANTaskOwner(w, sess, int(body.TaskID)); !ok {
+			return
+		}
+		issue, err := lan.IssueTaskRecovery(util.MustGetDB(), body.TaskID, time.Now().UTC())
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			util.Res{Success: false, Message: err.Error()}.Write(w)
+			return
+		}
+		util.Res{Success: true, Message: "已生成单任务恢复凭证，请妥善保存", Data: issue}.Write(w)
+	})
+	mux.HandleFunc("/workbench/task/recovery/revoke", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreNoReferrer(w)
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+			return
+		}
+		sess, ok := requireLANAuth(w, r, true)
+		if !ok {
+			return
+		}
+		defer r.Body.Close()
+		var body struct {
+			TaskID int64 `json:"taskId"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil || body.TaskID <= 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			util.Res{Success: false, Message: "请提供有效的任务编号"}.Write(w)
+			return
+		}
+		if _, ok := verifyLANTaskOwner(w, sess, int(body.TaskID)); !ok {
+			return
+		}
+		if err := lan.RevokeTaskRecovery(util.MustGetDB(), body.TaskID, time.Now().UTC()); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			util.Res{Success: false, Message: "撤销恢复凭证失败"}.Write(w)
+			return
+		}
+		util.Res{Success: true, Message: "单任务恢复凭证已撤销"}.Write(w)
+	})
+	mux.HandleFunc("/workbench/task/recovery/status", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreNoReferrer(w)
+		sess, ok := requireLANAuth(w, r, false)
+		if !ok {
+			return
+		}
+		db := util.MustGetDB()
+		owned, err := task.GetTaskListByOwner(db, sess.ID, 0, 200)
+		if err != nil {
+			util.Res{Success: false, Message: "读取恢复凭证状态失败"}.Write(w)
+			return
+		}
+		ids := make([]int64, 0, len(owned))
+		for _, tk := range owned {
+			ids = append(ids, tk.ID)
+		}
+		statuses, err := lan.ListTaskRecoveryStatuses(db, ids)
+		if err != nil {
+			util.Res{Success: false, Message: "读取恢复凭证状态失败"}.Write(w)
+			return
+		}
+		util.Res{Success: true, Data: statuses}.Write(w)
+	})
+	mux.HandleFunc("/workbench/task/recover", func(w http.ResponseWriter, r *http.Request) {
+		setNoStoreNoReferrer(w)
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+			return
+		}
+		sess, ok := requireLANAuth(w, r, true)
+		if !ok {
+			return
+		}
+		if lan.GlobalManager.CheckRateLimited(r.RemoteAddr) {
+			http.Error(w, "尝试过于频繁，请稍后再试", http.StatusTooManyRequests)
+			return
+		}
+		defer r.Body.Close()
+		var body struct {
+			RecoveryCode string `json:"recoveryCode"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); err != nil {
+			lan.GlobalManager.RecordFailure(r.RemoteAddr)
+			w.WriteHeader(http.StatusBadRequest)
+			util.Res{Success: false, Message: "请通过请求体提交恢复凭证"}.Write(w)
+			return
+		}
+		tk, err := lan.RecoverTaskByCode(util.MustGetDB(), body.RecoveryCode, sess.ID, time.Now().UTC())
+		if err != nil {
+			lan.GlobalManager.RecordFailure(r.RemoteAddr)
+			writeLANForbidden(w, lan.ErrInvalidRecoveryCode.Error())
+			return
+		}
+		sanitizeTaskFolder(tk)
+		util.Res{Success: true, Message: "已找回该条任务（仅恢复凭证对应的这一项）", Data: tk}.Write(w)
+	})
+
 	// Session-isolated secondary cross-device claim helpers
 	mux.HandleFunc("/lan/claims/create", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {

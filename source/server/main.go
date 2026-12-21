@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
@@ -23,6 +22,7 @@ import (
 	"kamiyadown/lan"
 	"kamiyadown/router"
 	"kamiyadown/service"
+	"kamiyadown/startup"
 	"kamiyadown/task"
 	"kamiyadown/util"
 
@@ -36,12 +36,13 @@ const (
 	AUTHOR    = "KamiyaShizumi" // 软件署名
 )
 
-var host = flag.String("host", "127.0.0.1", "HTTP 监听地址，默认仅本机")
+var host = flag.String("host", "127.0.0.1", "本机管理接口监听地址，默认仅回环 127.0.0.1（跨设备访问请在设置中开启受限局域网托管）")
 var background = flag.Bool("background", false, "在后台启动，不打开浏览器")
 var headless = flag.Bool("headless", false, "不显示托盘，用于后台托管或本地验证")
-var dataDir = flag.String("data-dir", "", "数据与日志目录（可选，默认与可执行文件同目录）")
+var dataDir = flag.String("data-dir", "", "数据与日志目录（优先覆盖平台默认路径；macOS 默认位于 Application Support/Logs）")
 var allowLoopbackMedia = flag.Bool("allow-loopback-media", false, "仅用于隔离合成测试：允许 LAN 工作台拉取本机回环测试媒体")
 var port = flag.Int("port", HTTP_PORT, "HTTP 服务端口")
+var activePort = HTTP_PORT
 var urlLocal string
 var urlLocalUnix string
 var listener net.Listener
@@ -50,45 +51,91 @@ var exeDir string
 
 func main() {
 	flag.Parse()
+	portExplicit := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			portExplicit = true
+		}
+	})
 	// Windows logon starts apps from a different directory. Resolve all assets
-	// and the database relative to the executable before doing any work.
+	// and writable paths consistently before doing any work.
 	executable, err := os.Executable()
 	if err != nil {
 		log.Fatal(err)
 	}
 	exeDir = filepath.Dir(executable)
-	if err := os.Chdir(exeDir); err != nil {
+	cfgDir, _ := os.UserConfigDir()
+	homeDir, _ := os.UserHomeDir()
+	resolved, err := service.ResolvePaths(service.PathEnv{
+		GOOS:          runtime.GOOS,
+		ExePath:       executable,
+		UserConfigDir: cfgDir,
+		UserHomeDir:   homeDir,
+		FlagDataDir:   *dataDir,
+	})
+	if err != nil {
 		log.Fatal(err)
 	}
-	staticDir = filepath.Join(exeDir, "static")
-	activeDataDir := exeDir
-	if strings.TrimSpace(*dataDir) != "" {
-		absDir, aerr := filepath.Abs(strings.TrimSpace(*dataDir))
-		if aerr != nil {
-			log.Fatal(aerr)
+	if runtime.GOOS == "windows" || !resolved.InMacAppBundle {
+		if err := os.Chdir(exeDir); err != nil {
+			log.Fatal(err)
 		}
-		if merr := os.MkdirAll(absDir, 0755); merr != nil {
-			log.Fatal(merr)
-		}
-		activeDataDir = absDir
-		util.SetDefaultDBPath(filepath.Join(activeDataDir, "data.db"))
 	}
-	if rl, lerr := service.NewRollingLogger(filepath.Join(activeDataDir, "logs", "kamiyadown-service.log"), service.DefaultLogMaxBytes, service.DefaultLogMaxBackups); lerr == nil {
+	if err := os.MkdirAll(resolved.DataDir, 0755); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.MkdirAll(resolved.LogDir, 0755); err != nil {
+		log.Fatal(err)
+	}
+	staticDir = resolved.StaticDir
+	util.SetDefaultDBPath(resolved.DBPath)
+	util.SetDefaultDownloadFolder(resolved.DefaultDownloadDir)
+
+	effPort, shouldPersistPort, perr := service.ResolveEffectivePort(*port, portExplicit, HTTP_PORT, resolved.ConfigPath)
+	if perr != nil {
+		log.Printf("服务端口配置警告：%v", perr)
+	}
+	activePort = effPort
+
+	inheritedDataDir := ""
+	if resolved.ExplicitDataDir || runtime.GOOS == "darwin" {
+		inheritedDataDir = resolved.DataDir
+	}
+	startup.SetLaunchOptions(startup.LaunchOptions{
+		Port:     activePort,
+		DataDir:  inheritedDataDir,
+		Headless: *headless,
+	})
+
+	if rl, lerr := service.NewRollingLogger(filepath.Join(resolved.LogDir, "kamiyadown-service.log"), service.DefaultLogMaxBytes, service.DefaultLogMaxBackups); lerr == nil {
 		service.SetRollingLogger(rl)
 		log.SetOutput(io.MultiWriter(os.Stderr, rl))
 	}
 	lan.SetAllowLoopbackMedia(*allowLoopbackMedia)
-	urlLocal = fmt.Sprintf("http://127.0.0.1:%d", *port)
+	urlLocal = fmt.Sprintf("http://127.0.0.1:%d", activePort)
 	urlLocalUnix = fmt.Sprintf("%s?___%d", urlLocal, time.Now().UnixMilli())
 	// Reserve the port before touching SQLite. A second launch must never
 	// reset the first instance's active tasks.
-	listener, err = net.Listen("tcp", net.JoinHostPort(*host, strconv.Itoa(*port)))
+	listener, err = net.Listen("tcp", net.JoinHostPort(*host, strconv.Itoa(activePort)))
 	if err != nil {
-		log.Printf("无法监听端口 %d：%v", *port, err)
+		log.Printf("无法监听端口 %d：%v", activePort, err)
 		if !*background && !*headless {
-			util.ShowStartupError(fmt.Sprintf("无法使用端口 %d。请先从托盘退出已运行的 kamiyadown，再打开当前版本。\n\n也可以使用 --port 参数指定其他端口。", *port))
+			util.ShowStartupError(fmt.Sprintf("无法使用端口 %d。请先从托盘退出已运行的 kamiyadown，再打开当前版本。\n\n也可以使用 --port 参数指定其他端口。", activePort))
 		}
 		return
+	}
+	if shouldPersistPort {
+		if serr := service.SaveServiceConfig(resolved.ConfigPath, service.ServiceConfig{Port: activePort}); serr != nil {
+			log.Printf("保存服务端口配置失败：%v", serr)
+		}
+	}
+	if resolved.LegacyDBPath != "" {
+		mres, merr := service.MigrateLegacyDataIfSafe(resolved.LegacyDBPath, resolved.DBPath)
+		if merr != nil {
+			log.Printf("旧数据迁移检查失败（action=%s）：%v", mres.Action, merr)
+		} else if mres.Action != "none" {
+			log.Printf("旧数据迁移检查（action=%s）：%s", mres.Action, mres.Reason)
+		}
 	}
 	checkFFmpeg()
 	if *headless {
@@ -244,10 +291,21 @@ func mustInitTables() {
 	)`); err != nil {
 		log.Fatalln("create table lan_claim:", err)
 	}
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS "lan_task_recovery" (
+		"task_id" INTEGER PRIMARY KEY NOT NULL,
+		"token_hash" TEXT NOT NULL DEFAULT '',
+		"hint" TEXT NOT NULL DEFAULT '',
+		"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		"last_used_at" TEXT NOT NULL DEFAULT '',
+		"revoked_at" TEXT NOT NULL DEFAULT ''
+	)`); err != nil {
+		log.Fatalln("create table lan_task_recovery:", err)
+	}
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_task_id ON lan_claim(task_id)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_status_expires ON lan_claim(status, expires_at)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_delivery_stage ON task(delivery_mode, stage_status)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_owner_session ON task(owner_session, id DESC)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_task_recovery_hash ON lan_task_recovery(token_hash)`)
 
 	if _, err := util.GetCurrentFolder(db); err != nil {
 		log.Fatalln("util.GetCurrentFolder:", err)
@@ -276,7 +334,7 @@ func mustInitTables() {
 		danmaku.SetStyleConfig(danmaku.ParseStyleFields(fields))
 	}
 	lan.GlobalManager.SetWorkbenchHandlers(router.LANWorkbenchAPI(), staticDir)
-	if err := lan.GlobalManager.InitFromDB(db, *port); err != nil {
+	if err := lan.GlobalManager.InitFromDB(db, activePort); err != nil {
 		log.Printf("LAN manager init warning: %v", err)
 	}
 }

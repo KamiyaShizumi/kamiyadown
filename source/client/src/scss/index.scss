@@ -524,4 +524,22 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
     .lan-consent-gate { margin: 20px auto; }
     .lan-consent-actions .btn { flex: 1 1 100%; justify-content: center; }
     .lan-task-actions .btn { min-height: 40px; }
+    .lan-recover-form { flex-direction: column; align-items: stretch; }
 }
+.lan-recover-bar { margin: 0 0 16px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); display: grid; gap: 10px; }
+.lan-recover-copy { display: grid; gap: 2px; }
+.lan-recover-title { margin: 0; font-size: .9375rem; font-weight: 600; color: var(--ink); }
+.lan-recover-hint { margin: 0; font-size: .8125rem; color: var(--muted); }
+.lan-recover-form { display: flex; gap: 8px; align-items: center; }
+.lan-recover-input { flex: 1 1 auto; min-width: 0; }
+.lan-recover-submit { flex: 0 0 auto; white-space: nowrap; }
+.lan-recover-status { margin: 0; font-size: .8125rem; color: var(--ok); }
+.lan-recover-error { margin: 0; font-size: .8125rem; color: var(--err); }
+.lan-task-notice { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--err-bg); color: var(--err); font-size: .8125rem; }
+.lan-recovery-row { margin-top: 8px; display: grid; gap: 8px; }
+.lan-recovery-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lan-recovery-badge { font-size: .75rem; color: var(--muted); padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; }
+.lan-recovery-secret-box { padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--ok-bg); display: grid; gap: 6px; }
+.lan-recovery-secret-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.lan-recovery-secret-code { font-size: .8125rem; font-weight: 600; word-break: break-all; color: var(--ink); user-select: all; }
+.lan-recovery-secret-note { margin: 0; font-size: .75rem; color: var(--muted); }

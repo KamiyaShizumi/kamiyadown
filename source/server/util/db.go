@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 )
@@ -137,11 +139,31 @@ func SetDefaultDBPath(path string) {
 
 func OpenDatabase(path string) (*sql.DB, error) {
 	// Driver pragmas apply to every connection, including a replacement after an error.
-	separator := "?"
-	if strings.Contains(path, "?") {
-		separator = "&"
+	const pragmas = "_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8000)"
+	dsn := path
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if strings.ContainsAny(path, "?#%") {
+			abs, err := filepath.Abs(path)
+			if err != nil {
+				return nil, err
+			}
+			slashPath := filepath.ToSlash(abs)
+			if !strings.HasPrefix(slashPath, "/") {
+				slashPath = "/" + slashPath
+			}
+			u := url.URL{Scheme: "file", Path: slashPath, RawQuery: pragmas}
+			dsn = u.String()
+		} else {
+			dsn = path + "?" + pragmas
+		}
+	} else {
+		separator := "?"
+		if strings.Contains(path, "?") {
+			separator = "&"
+		}
+		dsn = path + separator + pragmas
 	}
-	db, err := sql.Open("sqlite", path+separator+"_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-8000)")
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}

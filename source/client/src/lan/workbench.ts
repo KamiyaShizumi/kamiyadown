@@ -1,5 +1,21 @@
 import van from 'vanjs-core'
 import { ResJSON } from '../mixin'
+import type { TaskInDB } from '../work/type'
+
+export type TaskRecoveryStatus = {
+    taskId: number
+    active: boolean
+    hint?: string
+    createdAt?: string
+    lastUsedAt?: string
+}
+
+export type TaskRecoveryIssue = {
+    taskId: number
+    code: string
+    hint: string
+    createdAt: string
+}
 
 export type RecoveryReport = {
     bootAt: string
@@ -142,6 +158,59 @@ export async function logoutLANSession(): Promise<void> {
         sessionLabel: undefined,
         expiresAt: undefined,
     }
+}
+
+export async function getTaskRecoveryStatuses(): Promise<Record<number, TaskRecoveryStatus>> {
+    if (!isLANMode()) return {}
+    try {
+        const res = await fetch('/api/workbench/task/recovery/status', { signal: AbortSignal.timeout(5000) })
+        if (!res.ok) return {}
+        const json = await res.json() as ResJSON<Record<number, TaskRecoveryStatus>>
+        return json.success && json.data ? json.data : {}
+    } catch {
+        return {}
+    }
+}
+
+export async function createTaskRecovery(taskId: number): Promise<TaskRecoveryIssue> {
+    const res = await fetch('/api/workbench/task/recovery/create', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
+        body: JSON.stringify({ taskId }),
+        signal: AbortSignal.timeout(8000),
+    })
+    const json = await res.json() as ResJSON<TaskRecoveryIssue>
+    if (!res.ok || !json.success || !json.data) {
+        throw new Error(json.message || '生成恢复凭证失败')
+    }
+    return json.data
+}
+
+export async function revokeTaskRecovery(taskId: number): Promise<void> {
+    const res = await fetch('/api/workbench/task/recovery/revoke', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
+        body: JSON.stringify({ taskId }),
+        signal: AbortSignal.timeout(8000),
+    })
+    const json = await res.json() as ResJSON
+    if (!res.ok || !json.success) {
+        throw new Error(json.message || '撤销恢复凭证失败')
+    }
+}
+
+export async function recoverTaskByCode(recoveryCode: string): Promise<{ message: string; task: TaskInDB }> {
+    const res = await fetch('/api/workbench/task/recover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
+        body: JSON.stringify({ recoveryCode }),
+        signal: AbortSignal.timeout(8000),
+    })
+    const json = await res.json() as ResJSON<TaskInDB>
+    if (!res.ok || !json.success || !json.data) {
+        throw new Error(json.message || '恢复凭证无效或已撤销')
+    }
+    return { message: json.message || '已找回该条任务', task: json.data }
 }
 
 export async function checkHostHealthNow(): Promise<boolean> {

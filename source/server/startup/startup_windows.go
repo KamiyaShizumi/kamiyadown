@@ -34,12 +34,13 @@ func expectedCommand() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return commandFor(executable)
+	return commandForWithOptions(executable, GetLaunchOptions())
 }
 func Get() (Status, error) {
+	opts := GetLaunchOptions()
 	command, err := expectedCommand()
 	if err != nil {
-		return Status{Supported: true}, err
+		return Status{Supported: true, Port: effectivePort(opts.Port), DataDir: opts.DataDir}, err
 	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
@@ -47,7 +48,9 @@ func Get() (Status, error) {
 			Supported: true,
 			Scope:     "user-login",
 			Mechanism: "Windows HKCU Run",
-			ScopeNote: "当前用户登录后在后台运行（严格按需开启，默认关闭；不安装系统级服务或计划任务）。",
+			ScopeNote: "当前用户登录后在后台运行（严格按需开启，默认关闭；继承当前端口与数据目录，不安装系统级服务或计划任务）。",
+			Port:      effectivePort(opts.Port),
+			DataDir:   opts.DataDir,
 		}, nil
 	}
 	if err != nil {

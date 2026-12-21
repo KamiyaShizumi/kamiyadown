@@ -54,6 +54,7 @@ func API() *http.ServeMux {
 	router.HandleFunc("/lan/handoff", lanHandoff)
 	router.HandleFunc("/lan/qrcode", lanQRCode)
 	router.HandleFunc("/lan/sessions/revoke", lanRevokeAllSessions)
+	router.HandleFunc("/lan/recovery/revoke", lanRevokeTaskRecovery)
 	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		apiHealth(w, r, "local")
 	})

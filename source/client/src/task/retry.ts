@@ -251,6 +251,8 @@ export function buildRetryTaskInit(
             videoHeight: videoInfo.height,
             epid: task.epid || 0,
             retryOf: task.id,
+            deliveryMode: task.deliveryMode || undefined,
+            directBufferTier: task.directBufferTier || undefined,
             duration: playInfo.dash.duration || task.duration || 0,
             downloadType,
         },

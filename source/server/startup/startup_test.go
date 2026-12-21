@@ -169,3 +169,95 @@ func TestLaunchAgentAdapterLifecycleAndRollback(t *testing.T) {
 		t.Fatalf("other copy plist must remain intact: %v", err)
 	}
 }
+
+func TestWindowsCommandInheritsPortAndUnicodeDataDir(t *testing.T) {
+	prev := GetLaunchOptions()
+	defer SetLaunchOptions(prev)
+
+	opts := LaunchOptions{
+		Port:     18626,
+		DataDir:  `C:\用户目录\测试 数据 目录`,
+		Headless: true,
+	}
+	SetLaunchOptions(opts)
+	exe := `C:\Program Files\kamiyadown\kamiyadown.exe`
+	cmd, err := commandForWithOptions(exe, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := `"C:\Program Files\kamiyadown\kamiyadown.exe" --background --headless --port 18626 --data-dir "C:\用户目录\测试 数据 目录"`
+	if cmd != want {
+		t.Fatalf("got %q, want %q", cmd, want)
+	}
+
+	store := &memoryStore{}
+	st, err := updateRegistration(store, cmd, true)
+	if err != nil || !st.Enabled || st.Port != 18626 || st.DataDir != opts.DataDir {
+		t.Fatalf("unexpected enabled status: %+v err=%v", st, err)
+	}
+
+	// Changing port must be detected as drift (OtherCopy), not silently reported Enabled.
+	driftOpts := LaunchOptions{Port: 18630, DataDir: opts.DataDir, Headless: true}
+	SetLaunchOptions(driftOpts)
+	driftCmd, _ := commandForWithOptions(exe, driftOpts)
+	st, err = registrationStatus(store, driftCmd)
+	if err != nil || st.Enabled || !st.OtherCopy {
+		t.Fatalf("expected port drift to set OtherCopy=true: %+v err=%v", st, err)
+	}
+
+	// Re-enabling updates stored command to new port.
+	st, err = updateRegistration(store, driftCmd, true)
+	if err != nil || !st.Enabled || !strings.Contains(store.value, "--port 18630") {
+		t.Fatalf("re-enable did not update port: %+v val=%q err=%v", st, store.value, err)
+	}
+}
+
+func TestLaunchAgentInheritsPortAndUnicodeDataDir(t *testing.T) {
+	dir := t.TempDir()
+	plistPath := filepath.Join(dir, "Library", "LaunchAgents", DefaultMacLaunchAgentLabel+".plist")
+	runner := &mockLaunchctl{}
+	exe := "/Applications/kamiyadown.app/Contents/MacOS/kamiyadown"
+	dataDir := filepath.Join(dir, "Application Support", "测试 & 数据 目录")
+
+	adapter := LaunchAgentAdapter{
+		PlistPath: plistPath,
+		Label:     DefaultMacLaunchAgentLabel,
+		DataDir:   dataDir,
+		Port:      18626,
+		Headless:  true,
+		Runner:    runner,
+	}
+
+	st, err := adapter.Set(exe, true)
+	if err != nil || !st.Enabled || st.Port != 18626 || st.DataDir != dataDir {
+		t.Fatalf("enable failed: %+v err=%v", st, err)
+	}
+	raw, err := os.ReadFile(plistPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plist := string(raw)
+	for _, want := range []string{"<string>--background</string>", "<string>--headless</string>", "<string>--port</string>", "<string>18626</string>", "<string>--data-dir</string>", xmlEscape(dataDir)} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("plist missing %q:\n%s", want, plist)
+		}
+	}
+
+	// Drift in port or dataDir must show OtherCopy=true instead of Enabled=true.
+	drifted := adapter
+	drifted.Port = 18699
+	st, err = drifted.Status(exe)
+	if err != nil || st.Enabled || !st.OtherCopy {
+		t.Fatalf("expected LaunchAgent drift detected: %+v err=%v", st, err)
+	}
+
+	// Updating rewrites plist cleanly.
+	st, err = drifted.Set(exe, true)
+	if err != nil || !st.Enabled || st.Port != 18699 {
+		t.Fatalf("expected LaunchAgent updated cleanly: %+v err=%v", st, err)
+	}
+	st, err = drifted.Set(exe, false)
+	if err != nil || st.Enabled {
+		t.Fatalf("expected LaunchAgent disabled cleanly: %+v err=%v", st, err)
+	}
+}

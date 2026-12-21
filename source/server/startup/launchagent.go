@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -31,14 +32,33 @@ func xmlEscape(s string) string {
 // BuildLaunchAgentPlist builds a user-level macOS LaunchAgent plist running in background mode.
 // It uses KeepAlive.SuccessfulExit=false for crash recovery without installing a root LaunchDaemon.
 func BuildLaunchAgentPlist(label, executable, dataDir string) (string, error) {
+	return BuildLaunchAgentPlistWithOptions(label, executable, LaunchOptions{DataDir: dataDir})
+}
+
+// BuildLaunchAgentPlistWithOptions builds a user-level macOS LaunchAgent plist inheriting
+// the active service port, data directory (with XML escaping for spaces/Unicode), and headless flag.
+func BuildLaunchAgentPlistWithOptions(label, executable string, opts LaunchOptions) (string, error) {
 	if label == "" || strings.ContainsAny(label, "\r\n\x00/\\") {
 		return "", errors.New("无效的 LaunchAgent 标签")
 	}
 	if executable == "" || strings.ContainsAny(executable, "\r\n\x00") {
 		return "", errors.New("无法确定应用程序路径")
 	}
+	if opts.Port < 0 || opts.Port > 65535 {
+		return "", errors.New("自启服务端口超出有效范围")
+	}
+	dataDir := strings.TrimSpace(opts.DataDir)
+	if dataDir != "" && strings.ContainsAny(dataDir, "\r\n\x00") {
+		return "", errors.New("数据目录路径包含不支持的控制字符")
+	}
 	args := []string{executable, "--background"}
-	if strings.TrimSpace(dataDir) != "" {
+	if opts.Headless {
+		args = append(args, "--headless")
+	}
+	if opts.Port > 0 && opts.Port != DefaultServicePort {
+		args = append(args, "--port", strconv.Itoa(opts.Port))
+	}
+	if dataDir != "" {
 		args = append(args, "--data-dir", dataDir)
 	}
 	var argXML strings.Builder
@@ -74,7 +94,17 @@ type LaunchAgentAdapter struct {
 	PlistPath string
 	Label     string
 	DataDir   string
+	Port      int
+	Headless  bool
 	Runner    LaunchctlRunner
+}
+
+func (a LaunchAgentAdapter) launchOptions() LaunchOptions {
+	return LaunchOptions{
+		Port:     a.Port,
+		DataDir:  strings.TrimSpace(a.DataDir),
+		Headless: a.Headless,
+	}
 }
 
 func (a LaunchAgentAdapter) runner() LaunchctlRunner {
@@ -92,11 +122,14 @@ func (a LaunchAgentAdapter) label() string {
 }
 
 func (a LaunchAgentAdapter) Status(executable string) (Status, error) {
+	opts := a.launchOptions()
 	st := Status{
 		Supported: true,
 		Scope:     "user-login",
 		Mechanism: "macOS LaunchAgent (~/Library/LaunchAgents)",
 		ScopeNote: MacUserLoginScopeNote,
+		Port:      effectivePort(opts.Port),
+		DataDir:   opts.DataDir,
 	}
 	data, err := os.ReadFile(a.PlistPath)
 	if os.IsNotExist(err) {
@@ -105,20 +138,24 @@ func (a LaunchAgentAdapter) Status(executable string) (Status, error) {
 	if err != nil {
 		return st, err
 	}
-	content := string(data)
-	needle := "<string>" + xmlEscape(executable) + "</string>"
-	st.Enabled = strings.Contains(content, needle)
-	st.OtherCopy = !st.Enabled && strings.Contains(content, "<string>")
+	expected, perr := BuildLaunchAgentPlistWithOptions(a.label(), executable, opts)
+	if perr != nil {
+		return st, perr
+	}
+	content := strings.TrimSpace(string(data))
+	st.Enabled = content == strings.TrimSpace(expected)
+	st.OtherCopy = !st.Enabled && content != ""
 	if st.OtherCopy {
-		st.Message = "另一位置的 kamiyadown 已设置登录自启。开启后将改为当前版本。"
+		st.Message = "另一位置或不同端口/数据目录的 kamiyadown 已设置登录自启。开启后将更新为当前配置。"
 	}
 	return st, nil
 }
 
 func (a LaunchAgentAdapter) Set(executable string, enabled bool) (Status, error) {
+	opts := a.launchOptions()
 	cur, err := a.Status(executable)
 	if err != nil {
-		return Status{Supported: true, Scope: "user-login", Mechanism: "macOS LaunchAgent (~/Library/LaunchAgents)", ScopeNote: MacUserLoginScopeNote}, err
+		return Status{Supported: true, Scope: "user-login", Mechanism: "macOS LaunchAgent (~/Library/LaunchAgents)", ScopeNote: MacUserLoginScopeNote, Port: effectivePort(opts.Port), DataDir: opts.DataDir}, err
 	}
 	if enabled {
 		if cur.Enabled {
@@ -126,7 +163,7 @@ func (a LaunchAgentAdapter) Set(executable string, enabled bool) (Status, error)
 		}
 		prevData, readErr := os.ReadFile(a.PlistPath)
 		hadPrev := readErr == nil
-		plist, perr := BuildLaunchAgentPlist(a.label(), executable, a.DataDir)
+		plist, perr := BuildLaunchAgentPlistWithOptions(a.label(), executable, opts)
 		if perr != nil {
 			return cur, perr
 		}

@@ -218,3 +218,164 @@ func TestLANWorkbenchFacadeSecurityAndIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestLANTaskRecoveryCredentialFlowAndSecurity(t *testing.T) {
+	lanRouterFixture(t)
+	db := util.MustGetDB()
+
+	_, _ = db.Exec(`ALTER TABLE task ADD COLUMN owner_session TEXT NOT NULL DEFAULT ''`)
+	for _, ddl := range []string{
+		`CREATE TABLE IF NOT EXISTS lan_session(
+			id TEXT PRIMARY KEY NOT NULL, token_hash TEXT NOT NULL, csrf_token TEXT NOT NULL,
+			remote_ip TEXT NOT NULL, label TEXT NOT NULL DEFAULT '', expires_at TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, last_seen TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE TABLE IF NOT EXISTS lan_task_recovery(
+			task_id INTEGER PRIMARY KEY NOT NULL, token_hash TEXT NOT NULL DEFAULT '', hint TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, last_used_at TEXT NOT NULL DEFAULT '', revoked_at TEXT NOT NULL DEFAULT ''
+		)`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	staticDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<!doctype html>"), 0644)
+	lan.GlobalManager.SetWorkbenchHandlers(LANWorkbenchAPI(), staticDir)
+	cfgRes := loopbackRequestJSON(t, "/lan/config", lan.Config{
+		Enabled: true, BindIP: "127.0.0.1", Port: 18995, StageTTLHours: 24, StageMaxMB: 512, ClaimTTLMinutes: 30,
+	})
+	if !decoded(t, cfgRes).Success {
+		t.Fatalf("enable LAN failed: %s", cfgRes.Body.String())
+	}
+	handler := lan.GlobalManager.RoutesForTest("127.0.0.1:18995")
+
+	req := func(method, path, remoteIP string, body any, cookie *http.Cookie, csrf string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		if body != nil {
+			_ = json.NewEncoder(&buf).Encode(body)
+		}
+		r := httptest.NewRequest(method, "http://127.0.0.1:18995"+path, &buf)
+		r.Host = "127.0.0.1:18995"
+		r.RemoteAddr = remoteIP + ":51000"
+		if body != nil {
+			r.Header.Set("Content-Type", "application/json")
+		}
+		if cookie != nil {
+			r.AddCookie(cookie)
+		}
+		if csrf != "" {
+			r.Header.Set("X-Kamiya-CSRF", csrf)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		return rec
+	}
+
+	consent := func(ip, label string) (*http.Cookie, string, string) {
+		rec := req(http.MethodPost, "/api/workbench/session/consent", ip, map[string]any{"consent": true, "label": label}, nil, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("consent failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var ck *http.Cookie
+		for _, c := range rec.Result().Cookies() {
+			if c.Name == lan.LANSessionCookieName {
+				ck = c
+			}
+		}
+		var p struct {
+			Data struct {
+				SessionID string `json:"sessionId"`
+				CSRFToken string `json:"csrfToken"`
+			} `json:"data"`
+		}
+		_ = json.Unmarshal(rec.Body.Bytes(), &p)
+		return ck, p.Data.SessionID, p.Data.CSRFToken
+	}
+
+	ckA, sessA, csrfA := consent("192.168.10.30", "Session A")
+	ckB, _, csrfB := consent("192.168.10.31", "Session B")
+
+	dlDir, _ := util.GetCurrentFolder(db)
+	mkTask := func(cid int, title, owner string) *task.Task {
+		tk := &task.Task{TaskInDB: task.TaskInDB{TaskInitOption: task.TaskInitOption{
+			Bvid: "BV1KX4y1V7sA", Cid: cid, Format: 80, Title: title, Owner: "up", Cover: "https://example.com/c.jpg",
+			Status: "done", Folder: dlDir, Duration: 10, DownloadType: "merge", OutputExt: ".mp4",
+			DeliveryMode: "staged", StageStatus: "ready", OwnerSession: owner,
+		}}}
+		if err := tk.Create(db); err != nil {
+			t.Fatal(err)
+		}
+		return tk
+	}
+	tkA1 := mkTask(101, "overnight-a1", sessA)
+	tkA2 := mkTask(102, "private-a2", sessA)
+	_ = mkTask(103, "host-only", "")
+
+	// Session B cannot create/revoke recovery credential for A's task.
+	if rec := req(http.MethodPost, "/api/workbench/task/recovery/create", "192.168.10.31", map[string]any{"taskId": tkA1.ID}, ckB, csrfB); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cross-session recovery create, got %d", rec.Code)
+	}
+
+	// Session A creates recovery credential ONLY for tkA1.
+	createRec := req(http.MethodPost, "/api/workbench/task/recovery/create", "192.168.10.30", map[string]any{"taskId": tkA1.ID}, ckA, csrfA)
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("create recovery failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	if createRec.Header().Get("Cache-Control") != "no-store" || createRec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("missing no-store/no-referrer headers: cc=%q ref=%q", createRec.Header().Get("Cache-Control"), createRec.Header().Get("Referrer-Policy"))
+	}
+	var issueResp struct {
+		Data lan.TaskRecoveryIssue `json:"data"`
+	}
+	_ = json.Unmarshal(createRec.Body.Bytes(), &issueResp)
+	code := issueResp.Data.Code
+	if !strings.HasPrefix(code, "KMR-") {
+		t.Fatalf("unexpected recovery code format: %q", code)
+	}
+
+	// Status endpoint exposes hint only, never raw secret.
+	statusRec := req(http.MethodGet, "/api/workbench/task/recovery/status", "192.168.10.30", nil, ckA, "")
+	if strings.Contains(statusRec.Body.String(), code) || !strings.Contains(statusRec.Body.String(), issueResp.Data.Hint) {
+		t.Fatalf("recovery status must expose hint only, never code: %s", statusRec.Body.String())
+	}
+
+	// Simulate Session A expiring overnight; open brand-new Session C.
+	_ = lan.GlobalManager.DeleteLANSession(db, sessA)
+	ckC, _, csrfC := consent("192.168.10.32", "Session C")
+
+	// Session C initially sees 0 tasks.
+	preList := req(http.MethodGet, "/api/getTaskList", "192.168.10.32", nil, ckC, "")
+	if strings.Contains(preList.Body.String(), "overnight-a1") || strings.Contains(preList.Body.String(), "private-a2") {
+		t.Fatalf("new session C must start empty: %s", preList.Body.String())
+	}
+
+	// Recover ONLY tkA1 into Session C.
+	recRes := req(http.MethodPost, "/api/workbench/task/recover", "192.168.10.32", map[string]any{"recoveryCode": code}, ckC, csrfC)
+	if recRes.Code != http.StatusOK {
+		t.Fatalf("recover failed: %d %s", recRes.Code, recRes.Body.String())
+	}
+	recBody := recRes.Body.String()
+	if !strings.Contains(recBody, "overnight-a1") || strings.Contains(recBody, "private-a2") || strings.Contains(recBody, "host-only") || strings.Contains(recBody, dlDir) || strings.Contains(recBody, code) {
+		t.Fatalf("unexpected recover response leakage/scope: %s", recBody)
+	}
+
+	// List confirms Session C sees ONLY tkA1.
+	postList := req(http.MethodGet, "/api/getTaskList", "192.168.10.32", nil, ckC, "")
+	if !strings.Contains(postList.Body.String(), "overnight-a1") || strings.Contains(postList.Body.String(), "private-a2") || strings.Contains(postList.Body.String(), "host-only") {
+		t.Fatalf("post-recover list scope wrong: %s", postList.Body.String())
+	}
+
+	// Revoke credential from Session C -> Session D must be rejected with 403.
+	revRes := req(http.MethodPost, "/api/workbench/task/recovery/revoke", "192.168.10.32", map[string]any{"taskId": tkA1.ID}, ckC, csrfC)
+	if revRes.Code != http.StatusOK {
+		t.Fatalf("revoke failed: %d %s", revRes.Code, revRes.Body.String())
+	}
+	ckD, _, csrfD := consent("192.168.10.33", "Session D")
+	badRec := req(http.MethodPost, "/api/workbench/task/recover", "192.168.10.33", map[string]any{"recoveryCode": code}, ckD, csrfD)
+	if badRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for revoked recovery code, got %d: %s", badRec.Code, badRec.Body.String())
+	}
+	_ = tkA2
+}

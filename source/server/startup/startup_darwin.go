@@ -24,9 +24,13 @@ func darwinAdapter() (LaunchAgentAdapter, error) {
 	if err != nil {
 		return LaunchAgentAdapter{}, err
 	}
+	opts := GetLaunchOptions()
 	return LaunchAgentAdapter{
 		PlistPath: filepath.Join(home, "Library", "LaunchAgents", DefaultMacLaunchAgentLabel+".plist"),
 		Label:     DefaultMacLaunchAgentLabel,
+		DataDir:   opts.DataDir,
+		Port:      opts.Port,
+		Headless:  opts.Headless,
 		Runner:    darwinLaunchctlRunner{},
 	}, nil
 }

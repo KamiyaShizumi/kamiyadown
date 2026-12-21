@@ -231,8 +231,19 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 			return
 		}
 		retryCreateMu.Unlock()
-		for _, item := range deduped {
-			go item.Start()
+		claims := startPreparedTasks(db, deduped)
+		if len(claims) > 0 {
+			util.Res{
+				Success: true,
+				Message: fmt.Sprintf("已重试 %d 项任务", len(deduped)),
+				Data: map[string]any{
+					"created":          len(deduped),
+					"skippedDuplicate": skippedDuplicate,
+					"skippedNonError":  skippedNonError,
+					"claims":           claims,
+				},
+			}.Write(w)
+			return
 		}
 		util.Res{
 			Success: true,
@@ -249,10 +260,19 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		util.Res{Message: "无法保存下载任务"}.Write(w)
 		return
 	}
+	claims := startPreparedTasks(db, prepared)
+	if len(claims) > 0 {
+		util.Res{Success: true, Message: "创建成功", Data: map[string]any{"claims": claims}}.Write(w)
+		return
+	}
+	util.Res{Success: true, Message: "创建成功"}.Write(w)
+}
+
+func startPreparedTasks(db *sql.DB, items []*task.Task) []*lan.Claim {
 	var claims []*lan.Claim
 	cfg := lan.GlobalManager.Config()
 	baseURL := lan.GlobalManager.ClaimBaseURL()
-	for _, item := range prepared {
+	for _, item := range items {
 		if item.DeliveryMode == "direct" {
 			srcURL := item.Audio
 			backups := item.AudioBackupURLs
@@ -261,15 +281,7 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 			if ext == ".flac" {
 				contentType = "audio/flac"
 			}
-			if item.DownloadType == "video" {
-				srcURL = item.Video
-				backups = item.VideoBackupURLs
-				if ext == ".mkv" {
-					contentType = "video/x-matroska"
-				} else {
-					contentType = "video/mp4"
-				}
-			} else if item.DownloadType == "merge" {
+			if item.DownloadType == "video" || item.DownloadType == "merge" {
 				srcURL = item.Video
 				backups = item.VideoBackupURLs
 				if ext == ".mkv" {
@@ -309,11 +321,7 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		}
 		go item.Start()
 	}
-	if len(claims) > 0 {
-		util.Res{Success: true, Message: "创建成功", Data: map[string]any{"claims": claims}}.Write(w)
-		return
-	}
-	util.Res{Success: true, Message: "创建成功"}.Write(w)
+	return claims
 }
 
 func getActiveTask(w http.ResponseWriter, r *http.Request) {
@@ -438,6 +446,7 @@ func deleteTask(w http.ResponseWriter, r *http.Request) {
 	lan.GlobalManager.CancelStreamsByTask(int64(taskID))
 	lan.GlobalManager.RemoveDirectSource(int64(taskID))
 	_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', download_token = '' WHERE task_id = ? AND status IN ('active', 'confirmed')`, taskID)
+	_ = lan.DeleteTaskRecovery(db, int64(taskID))
 	filePath := _task.FilePath()
 	err = os.Remove(filePath)
 	if err != nil && !os.IsNotExist(err) {
