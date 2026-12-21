@@ -18,17 +18,33 @@ import (
 )
 
 const progressInterval = 200 * time.Millisecond
-const downloadIdleTimeout = 45 * time.Second
+var downloadIdleTimeout = 45 * time.Second
 const probeChunkBytes int64 = 256 * 1024
 
-// idleResetter throttles time.Timer.Reset calls across concurrent workers to at most once per second.
+// idleResetter throttles time.Timer.Reset calls across concurrent workers.
 type idleResetter struct {
-	timer     *time.Timer
-	lastNanos atomic.Int64
+	timer       *time.Timer
+	timeout     time.Duration
+	minInterval int64
+	lastNanos   atomic.Int64
 }
 
-func newIdleResetter(t *time.Timer) *idleResetter {
-	r := &idleResetter{timer: t}
+func newIdleResetter(t *time.Timer, timeout time.Duration) *idleResetter {
+	if timeout <= 0 {
+		timeout = downloadIdleTimeout
+	}
+	minInterval := time.Second
+	if quarter := timeout / 4; quarter < minInterval {
+		minInterval = quarter
+	}
+	if minInterval < time.Millisecond {
+		minInterval = time.Millisecond
+	}
+	r := &idleResetter{
+		timer:       t,
+		timeout:     timeout,
+		minInterval: int64(minInterval),
+	}
 	r.lastNanos.Store(time.Now().UnixNano())
 	return r
 }
@@ -39,8 +55,8 @@ func (r *idleResetter) Touch() {
 	}
 	now := time.Now().UnixNano()
 	prev := r.lastNanos.Load()
-	if now-prev >= int64(time.Second) && r.lastNanos.CompareAndSwap(prev, now) {
-		r.timer.Reset(downloadIdleTimeout)
+	if now-prev >= r.minInterval && r.lastNanos.CompareAndSwap(prev, now) {
+		r.timer.Reset(r.timeout)
 	}
 }
 
@@ -180,9 +196,10 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	t.setPhase(media)
 	ctx, cancel := context.WithCancel(t.context())
 	defer cancel()
-	idle := time.AfterFunc(downloadIdleTimeout, cancel)
+	timeout := downloadIdleTimeout
+	idle := time.AfterFunc(timeout, cancel)
 	defer idle.Stop()
-	idleGuard := newIdleResetter(idle)
+	idleGuard := newIdleResetter(idle, timeout)
 
 	useRange := threads > 1
 	var usedURL string
@@ -236,8 +253,7 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	// Write the already-received probe chunk [0, end] directly at offset 0.
 	firstChunkBytes, err := writeResponseAt(file, response.Body, 0, func(n int64) {
 		downloaded.Add(n)
-		idleGuard.Touch()
-	})
+	}, idleGuard.Touch)
 	response.Body.Close()
 	if err != nil {
 		return err
@@ -426,8 +442,7 @@ func downloadChunkWithRetry(
 		remaining := end - reqStart + 1
 		n, writeErr := writeResponseAt(file, io.LimitReader(resp.Body, remaining), reqStart, func(delta int64) {
 			downloaded.Add(delta)
-			idleGuard.Touch()
-		})
+		}, idleGuard.Touch)
 		resp.Body.Close()
 		writtenForChunk += n
 		if writeErr == nil && writtenForChunk == expected {
@@ -445,7 +460,8 @@ func downloadChunkWithRetry(
 }
 
 // writeResponseAt coalesces small TCP/HTTP2 reads into the pooled 256 KiB buffer before issuing WriteAt.
-func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress func(int64)) (int64, error) {
+// onActivity is invoked on every non-empty read so idle-timeout liveness is decoupled from disk flushes.
+func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress func(int64), onActivity func()) (int64, error) {
 	bufPtr := copyBuffers.Get().(*[]byte)
 	defer copyBuffers.Put(bufPtr)
 	buf := *bufPtr
@@ -474,6 +490,9 @@ func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress fun
 	for {
 		n, readErr := body.Read(buf[buffered:])
 		if n > 0 {
+			if onActivity != nil {
+				onActivity()
+			}
 			buffered += n
 			if buffered >= len(buf) {
 				if err := flush(); err != nil {
@@ -482,7 +501,8 @@ func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress fun
 			}
 		}
 		if readErr == io.EOF {
-			return total, flush()
+			err := flush()
+			return total, err
 		}
 		if readErr != nil {
 			if ferr := flush(); ferr != nil {
