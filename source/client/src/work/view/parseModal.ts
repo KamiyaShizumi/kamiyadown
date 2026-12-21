@@ -82,6 +82,7 @@ export class ParseModalComp implements VanComponent {
     /** 直传主机纯内存缓冲档位：small 4 MiB | medium 16 MiB（默认） | large 48 MiB */
     directBufferTier = van.state<DirectBufferTier>('medium')
     lanRunning = van.state(false)
+    private deliveryModeTouched = false
     directEligibility = van.derive(() => {
         const wantDanmaku = this.downloadType.val !== 'audio' && this.includeDanmaku.val
         return checkDirectModeEligibility(this.downloadType.val, this.containerMode.val, wantDanmaku)
@@ -137,13 +138,16 @@ export class ParseModalComp implements VanComponent {
         this.finishCount.val = 0
         this.errorList.val = []
         this.downloadError.val = ''
+        this.deliveryModeTouched = false
         if (isLANMode()) {
             this.lanRunning.val = true
             this.deliveryMode.val = 'staged'
         } else {
             getLANStatus().then(st => {
+                if (version !== this.parseGeneration) return
                 const running = Boolean(st?.running)
                 this.lanRunning.val = running
+                if (this.deliveryModeTouched) return
                 if (running) {
                     this.deliveryMode.val = 'staged'
                 } else {
@@ -194,7 +198,9 @@ export class ParseModalComp implements VanComponent {
     }
 
     async download() {
+        if (this.downloadBtnDisabled.val) return
         const selectedPlayInfos = this.allPlayInfo.val.filter(info => info.selected.val)
+        if (!selectedPlayInfos.length) return
         const workRoute = this.option.workRoute
         this.downloadBtnDisabled.val = true
         this.downloadError.val = ''
@@ -473,11 +479,14 @@ export class ParseModalComp implements VanComponent {
                     id: 'delivery-mode',
                     class: 'form-select',
                     value: this.deliveryMode,
-                    onchange: event => { this.deliveryMode.val = (event.target as HTMLSelectElement).value as DeliveryMode },
+                    onchange: event => {
+                        this.deliveryModeTouched = true
+                        this.deliveryMode.val = (event.target as HTMLSelectElement).value as DeliveryMode
+                    },
                 },
-                    option({ value: 'staged' }, '下载到当前设备（LAN 默认 · 主机先下/合并后保存，支持断点续传）'),
-                    option({ value: 'direct' }, '直传到当前设备（可选 4/16/48 MiB 缓冲 · 池总 96 MiB · 不留主机副本）'),
-                    option({ value: 'local' }, () => isLANMode() ? '保留在主机预设目录（不传到当前设备）' : '仅本机保存（不生成局域网领取）'),
+                    option({ value: 'staged' }, '主机暂存后保存到当前设备（默认·可续传）'),
+                    option({ value: 'direct' }, '直传到当前设备（4/16/48 MiB 缓冲·不留副本）'),
+                    option({ value: 'local' }, () => isLANMode() ? '仅保留在主机预设目录' : '仅本机保存（不开启局域网领取）'),
                 ),
                 () => {
                     if (this.deliveryMode.val === 'direct') {
@@ -494,7 +503,10 @@ export class ParseModalComp implements VanComponent {
                                     button({
                                         type: 'button',
                                         class: 'btn btn-secondary btn-sm switch-to-staged-btn',
-                                        onclick: () => { this.deliveryMode.val = 'staged' },
+                                        onclick: () => {
+                                            this.deliveryModeTouched = true
+                                            this.deliveryMode.val = 'staged'
+                                        },
                                     }, '改选「主机暂存」'),
                                 ),
                             )
@@ -540,7 +552,14 @@ export class ParseModalComp implements VanComponent {
         return div({ class: 'modal-footer' },
             span({ class: 'selection-count', role: 'status' }, () => {
                 const est = totalEstimatedBytes.val
-                return `已选择 ${selected.val} / ${this.allPlayInfo.val.length} 项${est > 0 ? ` · 预计共 ${formatBytes(est)}` : ''}`
+                const modeLabel = !this.lanRunning.val
+                    ? ''
+                    : this.deliveryMode.val === 'direct'
+                        ? ' · 直传'
+                        : this.deliveryMode.val === 'staged'
+                            ? ' · 主机暂存'
+                            : ' · 主机预设目录'
+                return `已选择 ${selected.val} / ${this.allPlayInfo.val.length} 项${modeLabel}${est > 0 ? ` · 预计共 ${formatBytes(est)}` : ''}`
             }),
             div({ class: 'modal-footer-actions' },
                 button({

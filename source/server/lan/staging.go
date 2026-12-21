@@ -115,6 +115,7 @@ func copyWithBackpressure(ctx context.Context, w http.ResponseWriter, src io.Rea
 	var lastFlush time.Time
 	var lastDeadline time.Time
 	flushedFirst := false
+	chunksSinceCheck := 0
 
 	for {
 		if ctx.Err() != nil {
@@ -122,12 +123,18 @@ func copyWithBackpressure(ctx context.Context, w http.ResponseWriter, src io.Rea
 		}
 		n, rerr := src.Read(buf)
 		if n > 0 {
-			now := time.Now()
-			if lastDeadline.IsZero() || now.Sub(lastDeadline) >= directDeadlineInterval {
-				if directWriteTimeout > 0 {
-					_ = rc.SetWriteDeadline(now.Add(directWriteTimeout))
+			chunksSinceCheck++
+			checkClock := !flushedFirst || chunksSinceCheck >= 4 || n < len(buf)
+			var now time.Time
+			if checkClock {
+				now = time.Now()
+				chunksSinceCheck = 0
+				if lastDeadline.IsZero() || now.Sub(lastDeadline) >= directDeadlineInterval {
+					if directWriteTimeout > 0 {
+						_ = rc.SetWriteDeadline(now.Add(directWriteTimeout))
+					}
+					lastDeadline = now
 				}
-				lastDeadline = now
 			}
 			wn, werr := w.Write(buf[:n])
 			if wn > 0 {
@@ -142,7 +149,7 @@ func copyWithBackpressure(ctx context.Context, w http.ResponseWriter, src io.Rea
 			if wn != n {
 				return written, io.ErrShortWrite
 			}
-			if canFlush && (!flushedFirst || now.Sub(lastFlush) >= directFlushInterval) {
+			if canFlush && (!flushedFirst || (checkClock && now.Sub(lastFlush) >= directFlushInterval)) {
 				flusher.Flush()
 				flushedFirst = true
 				lastFlush = now
@@ -238,7 +245,22 @@ func ServeStagedFile(w http.ResponseWriter, r *http.Request, record *task.TaskIn
 	end := size - 1
 	statusCode := http.StatusOK
 	if rangeHdr != "" && ifRangeMatches(r.Header.Get("If-Range"), etag, modTime) {
-		_, rStart, rEnd, rErr := parseSingleByteRange(rangeHdr)
+		var rStart, rEnd int64
+		var rErr error
+		if strings.HasPrefix(strings.ToLower(rangeHdr), "bytes=-") {
+			suffix, serr := strconv.ParseInt(strings.TrimSpace(rangeHdr[len("bytes=-"):]), 10, 64)
+			if serr != nil || suffix <= 0 || size == 0 {
+				rErr = errors.New("invalid suffix range")
+			} else {
+				if suffix > size {
+					suffix = size
+				}
+				rStart = size - suffix
+				rEnd = size - 1
+			}
+		} else {
+			_, rStart, rEnd, rErr = parseSingleByteRange(rangeHdr)
+		}
 		if rErr != nil || rStart >= size {
 			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
 			http.Error(w, "请求字节范围超出文件大小", http.StatusRequestedRangeNotSatisfiable)

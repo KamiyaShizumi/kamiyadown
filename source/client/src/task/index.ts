@@ -17,6 +17,7 @@ import {
     RetryReport,
     RetrySkippedDuplicateItem,
     RetryUnretryableItem,
+    validateRetrySource,
 } from './retry'
 import {
     formatBitrate,
@@ -87,6 +88,7 @@ export class TaskRoute {
     handoffFeedback = van.state<Record<number, string>>({})
     openClaimTaskId = van.state<number | null>(null)
     lanActionBusy = van.state(false)
+    savingTaskIds = van.state<Record<number, boolean>>({})
     recoveryStatuses = van.state<Record<number, TaskRecoveryStatus>>({})
     issuedRecoveryCodes = van.state<Record<number, string>>({})
     recoverInput = van.state('')
@@ -506,6 +508,36 @@ export class TaskRoute {
         }
     }
 
+    private async retrySingleTask(task: ViewTask, overrideDeliveryMode?: 'staged' | 'direct' | 'local') {
+        if (task.busy.val || this.retriedSourceIds.has(task.id)) return
+        const issues = validateRetrySource(task)
+        if (issues.length > 0) {
+            this.error.val = `无法重试“${task.title}”：${issues.join('、')}`
+            return
+        }
+        task.busy.val = true
+        this.error.val = ''
+        const controller = new AbortController()
+        this.retryControllers.push(controller)
+        try {
+            const playInfo = await getPlayInfo(task.bvid, task.cid, controller, task.epid || 0)
+            const built = buildRetryTaskInit(task, playInfo, overrideDeliveryMode)
+            if (!built.ok) {
+                this.error.val = `无法重试“${task.title}”：${built.reason}`
+                return
+            }
+            await createTask([built.init])
+            this.retriedSourceIds.add(task.id)
+            notify(overrideDeliveryMode === 'staged' ? '已改选「主机暂存」重新加入队列' : '已重新加入下载队列')
+            await this.load()
+        } catch (err) {
+            this.error.val = err instanceof Error ? err.message : '重试失败，请稍后重试'
+        } finally {
+            task.busy.val = false
+            this.retryControllers = this.retryControllers.filter(c => c !== controller)
+        }
+    }
+
     RetryReportBanner() {
         return () => {
             const report = this.retryReport.val
@@ -812,30 +844,108 @@ export class TaskRoute {
                     span(task.owner),
                     span({ class: 'task-stream-tag', hidden: () => !task.streamSummary.val }, task.streamSummary),
                     task.deliveryMode === 'direct' || task.deliveryMode === 'staged'
-                        ? span({ class: `lan-badge is-${task.deliveryMode}` }, () => {
+                        ? span({
+                            class: () => {
+                                const st = task.stageStatusState.val
+                                const state = task.state.val
+                                const mod = task.deliveryMode === 'staged' && state === 'done' && st === 'ready'
+                                    ? 'is-ready'
+                                    : state === 'error' || st === 'interrupted' || st === 'expired' || st === 'cleaned' || st === 'error'
+                                        ? 'is-interrupted'
+                                        : 'is-working'
+                                return `lan-badge is-${task.deliveryMode} ${mod}`
+                            },
+                        }, () => {
                             const st = task.stageStatusState.val
-                            const labelMap: Record<string, string> = {
+                            const state = task.state.val
+                            if (task.deliveryMode === 'staged') {
+                                if (state === 'waiting' || state === 'running' || st === 'staging') return '主机暂存 · 源站拉取/混流中'
+                                if (state === 'done' && st === 'ready') return '主机暂存 · 已就绪'
+                                const stagedLabels: Record<string, string> = {
+                                    cleaned: '已清理',
+                                    expired: '已过期',
+                                    revoked: '已撤销',
+                                    canceled: '已取消',
+                                    interrupted: '已中断',
+                                    error: '失败',
+                                }
+                                return `主机暂存 · ${stagedLabels[st] || st || '待处理'}`
+                            }
+                            const directLabels: Record<string, string> = {
                                 awaiting_claim: '等待领取',
                                 streaming: '直传中',
                                 completed: '直传完成',
-                                interrupted: '直传中断',
-                                staging: '暂存中',
-                                ready: '暂存就绪',
-                                cleaned: '已清理',
+                                interrupted: '中断无副本',
                                 expired: '已过期',
                                 revoked: '已撤销',
                                 canceled: '已取消',
                                 error: '失败',
                             }
-                            const modeTitle = task.deliveryMode === 'direct' ? '直传' : '主机暂存'
-                            return `${modeTitle} · ${labelMap[st] || st || '处理中'}`
+                            return `直传 · ${directLabels[st] || st || '处理中'}`
                         })
                         : '',
                 ),
+                () => {
+                    if (task.deliveryMode === 'staged' && ['waiting', 'running'].includes(task.state.val)) {
+                        return p({ class: 'task-stage-hint' }, '主机正在从源站拉取并混流，完成后可直接保存到本设备。')
+                    }
+                    if (task.deliveryMode === 'staged' && task.state.val === 'done' && task.stageStatusState.val === 'ready') {
+                        return p({ class: 'task-stage-hint' }, '主机暂存已就绪，可直接保存到本设备（支持断点续传，不重复拉取源站）。')
+                    }
+                    if (task.deliveryMode === 'direct' && ['awaiting_claim', 'streaming'].includes(task.stageStatusState.val) && task.state.val !== 'error') {
+                        return p({ class: 'task-stage-hint' }, '确认后由主机有界内存缓冲直传到设备，不在主机保留完整副本。')
+                    }
+                    return ''
+                },
                 p({ class: 'task-path', hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', title: task.folder }, task.folder),
-                () => isLANMode() && task.state.val === 'error' && task.errorText.val
-                    ? p({ class: 'lan-task-notice', role: 'alert' }, task.errorText.val)
-                    : '',
+                () => {
+                    const st = task.stageStatusState.val
+                    const state = task.state.val
+                    if (task.deliveryMode === 'direct' && (state === 'error' || st === 'interrupted')) {
+                        return div({ class: 'task-next-step', role: 'alert' },
+                            p(task.errorText.val || '直传中断且主机未保留副本，无法直接续传。'),
+                            p({ class: 'task-next-step-hint' }, '下一步：可改选「主机暂存」下载一次后再保存，或显式重试直传。'),
+                            div({ class: 'task-next-step-actions' },
+                                button({
+                                    class: 'btn btn-primary btn-sm task-switch-staged-btn',
+                                    type: 'button',
+                                    disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                    onclick: () => this.retrySingleTask(task, 'staged'),
+                                }, '改选主机暂存重新下载'),
+                                button({
+                                    class: 'btn btn-secondary btn-sm task-retry-one-btn',
+                                    type: 'button',
+                                    disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                    onclick: () => this.retrySingleTask(task, 'direct'),
+                                }, '重试直传'),
+                            ),
+                        )
+                    }
+                    if (task.deliveryMode === 'staged' && (st === 'expired' || st === 'cleaned')) {
+                        return div({ class: 'task-next-step', role: 'status' },
+                            p(task.errorText.val || '主机暂存文件已过期或已清理，无法继续从暂存保存。'),
+                            p({ class: 'task-next-step-hint' }, '下一步：如需再次获取，请重新解析并下载该视频。'),
+                            div({ class: 'task-next-step-actions' },
+                                a({ class: 'btn btn-secondary btn-sm', href: `#/work/bv/${task.bvid}` }, '重新解析并下载'),
+                            ),
+                        )
+                    }
+                    if (state === 'error') {
+                        return div({ class: 'task-next-step', role: 'alert' },
+                            p(task.errorText.val || '源站下载或混流失败。'),
+                            p({ class: 'task-next-step-hint' }, '下一步：确认网络正常后点击「重试此项」，或使用顶部「仅重试失败项」。'),
+                            div({ class: 'task-next-step-actions' },
+                                button({
+                                    class: 'btn btn-secondary btn-sm task-retry-one-btn',
+                                    type: 'button',
+                                    disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                    onclick: () => this.retrySingleTask(task),
+                                }, '重试此项'),
+                            ),
+                        )
+                    }
+                    return ''
+                },
                 () => {
                     if (task.deliveryMode !== 'direct' && task.deliveryMode !== 'staged') return ''
                     const claimList = this.lanClaims.val[task.id] || []
@@ -844,15 +954,34 @@ export class TaskRoute {
                     return div({ class: 'lan-task-panel' },
                         div({ class: 'lan-task-actions' },
                             task.deliveryMode === 'staged' && task.state.val === 'done' && task.stageStatusState.val === 'ready'
-                                ? a({ class: 'btn btn-primary btn-sm lan-save-local-btn', href: `/api/saveStaged?id=${task.id}`, download: '' }, isLANMode() ? '保存到当前设备' : '保存到本机')
+                                ? a({
+                                    class: () => `btn btn-primary btn-sm lan-save-local-btn ${this.savingTaskIds.val[task.id] ? 'is-saving' : ''}`,
+                                    href: `/api/saveStaged?id=${task.id}`,
+                                    download: '',
+                                    'aria-disabled': () => String(Boolean(this.savingTaskIds.val[task.id])),
+                                    onclick: (event: MouseEvent) => {
+                                        if (this.savingTaskIds.val[task.id]) {
+                                            event.preventDefault()
+                                            return
+                                        }
+                                        this.savingTaskIds.val = { ...this.savingTaskIds.val, [task.id]: true }
+                                        setTimeout(() => {
+                                            const next = { ...this.savingTaskIds.val }
+                                            delete next[task.id]
+                                            this.savingTaskIds.val = next
+                                        }, 1500)
+                                    },
+                                }, () => this.savingTaskIds.val[task.id] ? '正在发起保存…' : (isLANMode() ? '保存到当前设备' : '保存到本机'))
                                 : '',
                             task.deliveryMode === 'direct' && activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) && activeClaim.canDownload && isLANMode()
                                 ? button({
                                     class: 'btn btn-primary btn-sm lan-direct-save-btn',
                                     type: 'button',
-                                    disabled: this.lanActionBusy,
+                                    disabled: () => this.lanActionBusy.val || task.busy.val,
                                     onclick: async () => {
+                                        if (this.lanActionBusy.val || task.busy.val) return
                                         this.lanActionBusy.val = true
+                                        task.busy.val = true
                                         try {
                                             const res = await fetch('/claim/api/confirm', {
                                                 method: 'POST',
@@ -873,6 +1002,7 @@ export class TaskRoute {
                                         } catch (err) {
                                             this.error.val = err instanceof Error ? err.message : '直传请求失败'
                                         } finally {
+                                            task.busy.val = false
                                             this.lanActionBusy.val = false
                                         }
                                     },

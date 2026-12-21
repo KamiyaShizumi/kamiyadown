@@ -166,6 +166,7 @@ export function planFailedTaskRetries(tasks: RetryCandidateTask[], retriedSource
 export function buildRetryTaskInit(
     task: RetryCandidateTask,
     playInfo: PlayInfo,
+    overrideDeliveryMode?: 'local' | 'staged' | 'direct',
 ): { ok: true; init: TaskInitData } | { ok: false; reason: string } {
     if (!playInfo?.dash) {
         return { ok: false, reason: '未获取到可用的媒体流信息' }
@@ -225,6 +226,7 @@ export function buildRetryTaskInit(
         streamInfo = parts.join(' · ')
     }
 
+    const deliveryMode = overrideDeliveryMode ?? (task.deliveryMode || undefined)
     return {
         ok: true,
         init: {
@@ -251,8 +253,8 @@ export function buildRetryTaskInit(
             videoHeight: videoInfo.height,
             epid: task.epid || 0,
             retryOf: task.id,
-            deliveryMode: task.deliveryMode || undefined,
-            directBufferTier: task.directBufferTier || undefined,
+            deliveryMode,
+            directBufferTier: deliveryMode === 'direct' ? (task.directBufferTier || 'medium') : undefined,
             duration: playInfo.dash.duration || task.duration || 0,
             downloadType,
         },

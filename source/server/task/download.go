@@ -19,7 +19,30 @@ import (
 
 const progressInterval = 200 * time.Millisecond
 const downloadIdleTimeout = 45 * time.Second
-const probeChunkBytes int64 = 64 * 1024
+const probeChunkBytes int64 = 256 * 1024
+
+// idleResetter throttles time.Timer.Reset calls across concurrent workers to at most once per second.
+type idleResetter struct {
+	timer     *time.Timer
+	lastNanos atomic.Int64
+}
+
+func newIdleResetter(t *time.Timer) *idleResetter {
+	r := &idleResetter{timer: t}
+	r.lastNanos.Store(time.Now().UnixNano())
+	return r
+}
+
+func (r *idleResetter) Touch() {
+	if r == nil || r.timer == nil {
+		return
+	}
+	now := time.Now().UnixNano()
+	prev := r.lastNanos.Load()
+	if now-prev >= int64(time.Second) && r.lastNanos.CompareAndSwap(prev, now) {
+		r.timer.Reset(downloadIdleTimeout)
+	}
+}
 
 var copyBuffers = sync.Pool{New: func() any { buffer := make([]byte, 256*1024); return &buffer }}
 
@@ -159,6 +182,7 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	defer cancel()
 	idle := time.AfterFunc(downloadIdleTimeout, cancel)
 	defer idle.Stop()
+	idleGuard := newIdleResetter(idle)
 
 	useRange := threads > 1
 	var usedURL string
@@ -178,7 +202,7 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 		if response.ContentLength == 0 {
 			return errors.New("下载服务器未返回完整的媒体内容")
 		}
-		return streamSingleResponse(response, usedURL, t, media, idle)
+		return streamSingleResponse(ctx, client, response, usedURL, t, media, idleGuard)
 	}
 
 	if response.StatusCode != http.StatusPartialContent || !useRange {
@@ -212,7 +236,7 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	// Write the already-received probe chunk [0, end] directly at offset 0.
 	firstChunkBytes, err := writeResponseAt(file, response.Body, 0, func(n int64) {
 		downloaded.Add(n)
-		idle.Reset(downloadIdleTimeout)
+		idleGuard.Touch()
 	})
 	response.Body.Close()
 	if err != nil {
@@ -319,7 +343,7 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 					return
 				}
 				c := chunks[idx]
-				chunkErr := downloadChunkWithRetry(ctx, client, urls, workerID, file, c.start, c.end, &downloaded, &retries, idle)
+				chunkErr := downloadChunkWithRetry(ctx, client, urls, workerID, file, c.start, c.end, &downloaded, &retries, idleGuard)
 				if chunkErr != nil {
 					errOnce.Do(func() {
 						firstErr = chunkErr
@@ -362,7 +386,7 @@ func downloadChunkWithRetry(
 	start, end int64,
 	downloaded *atomic.Int64,
 	retries *atomic.Int32,
-	idle *time.Timer,
+	idleGuard *idleResetter,
 ) error {
 	expected := end - start + 1
 	var writtenForChunk int64
@@ -395,9 +419,14 @@ func downloadChunkWithRetry(
 			resp.Body.Close()
 			return errors.New("分段请求未返回 206 Partial Content")
 		}
-		n, writeErr := writeResponseAt(file, resp.Body, reqStart, func(delta int64) {
+		if crStart, _, _, ok := parseContentRange(resp.Header.Get("Content-Range")); ok && crStart != reqStart {
+			resp.Body.Close()
+			return fmt.Errorf("分段起始偏移不匹配：返回 %d，预期 %d", crStart, reqStart)
+		}
+		remaining := end - reqStart + 1
+		n, writeErr := writeResponseAt(file, io.LimitReader(resp.Body, remaining), reqStart, func(delta int64) {
 			downloaded.Add(delta)
-			idle.Reset(downloadIdleTimeout)
+			idleGuard.Touch()
 		})
 		resp.Body.Close()
 		writtenForChunk += n
@@ -415,36 +444,56 @@ func downloadChunkWithRetry(
 	return errors.New("分段下载失败")
 }
 
+// writeResponseAt coalesces small TCP/HTTP2 reads into the pooled 256 KiB buffer before issuing WriteAt.
 func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress func(int64)) (int64, error) {
 	bufPtr := copyBuffers.Get().(*[]byte)
 	defer copyBuffers.Put(bufPtr)
 	buf := *bufPtr
 	var total int64
+	buffered := 0
+
+	flush := func() error {
+		if buffered == 0 {
+			return nil
+		}
+		wn, writeErr := file.WriteAt(buf[:buffered], offset+total)
+		total += int64(wn)
+		if wn > 0 && onProgress != nil {
+			onProgress(int64(wn))
+		}
+		if writeErr != nil {
+			return writeErr
+		}
+		if wn != buffered {
+			return io.ErrShortWrite
+		}
+		buffered = 0
+		return nil
+	}
+
 	for {
-		n, readErr := body.Read(buf)
+		n, readErr := body.Read(buf[buffered:])
 		if n > 0 {
-			wn, writeErr := file.WriteAt(buf[:n], offset+total)
-			total += int64(wn)
-			if wn > 0 && onProgress != nil {
-				onProgress(int64(wn))
-			}
-			if writeErr != nil {
-				return total, writeErr
-			}
-			if wn != n {
-				return total, io.ErrShortWrite
+			buffered += n
+			if buffered >= len(buf) {
+				if err := flush(); err != nil {
+					return total, err
+				}
 			}
 		}
 		if readErr == io.EOF {
-			return total, nil
+			return total, flush()
 		}
 		if readErr != nil {
+			if ferr := flush(); ferr != nil {
+				return total, ferr
+			}
 			return total, readErr
 		}
 	}
 }
 
-func streamSingleResponse(response *http.Response, usedURL string, t *Task, media string, idle *time.Timer) error {
+func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, idleGuard *idleResetter) error {
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
 	file, err := os.CreateTemp(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
 	if err != nil {
@@ -454,14 +503,25 @@ func streamSingleResponse(response *http.Response, usedURL string, t *Task, medi
 	defer os.Remove(temporary)
 	defer file.Close()
 
+	totalExpected := response.ContentLength
+	acceptRanges := strings.Contains(strings.ToLower(response.Header.Get("Accept-Ranges")), "bytes")
+	etag := strings.TrimSpace(response.Header.Get("ETag"))
+	ifRange := etag
+	if ifRange == "" || strings.HasPrefix(ifRange, "W/") {
+		ifRange = strings.TrimSpace(response.Header.Get("Last-Modified"))
+	}
+
 	lastTime, lastBytes := time.Now(), int64(0)
 	speed := float64(0)
 	host := urlHost(usedURL)
-	t.setTrackMeta(media, host, 1, 0, 1, 0)
-	t.reportDownload(media, 0, response.ContentLength, 0, lastTime)
-	written, err := copyStream(file, response.Body, func(current int64) {
+	retries := 0
+	t.setTrackMeta(media, host, 1, 0, 1, retries)
+	t.reportDownload(media, 0, totalExpected, 0, lastTime)
+
+	report := func(current int64) {
 		now := time.Now()
 		elapsed := now.Sub(lastTime)
+		idleGuard.Touch()
 		if elapsed < progressInterval {
 			return
 		}
@@ -471,15 +531,50 @@ func streamSingleResponse(response *http.Response, usedURL string, t *Task, medi
 		} else {
 			speed = speed*0.65 + instant*0.35
 		}
-		t.reportDownload(media, current, response.ContentLength, speed, now)
+		t.reportDownload(media, current, totalExpected, speed, now)
 		lastTime, lastBytes = now, current
-		idle.Reset(downloadIdleTimeout)
-	})
+	}
+
+	written, err := copyStream(file, response.Body, report)
+	// Transparently resume dropped single-stream downloads using Range + If-Range when supported (0 duplicate bytes).
+	for err != nil && ctx.Err() == nil && acceptRanges && ifRange != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
+		retries++
+		t.setTrackMeta(media, host, 1, 0, 1, retries)
+		resumeResp, rerr := client.StreamRequest(ctx, usedURL, fmt.Sprintf("bytes=%d-", written), ifRange)
+		if rerr != nil {
+			err = rerr
+			continue
+		}
+		if resumeResp.StatusCode != http.StatusPartialContent {
+			resumeResp.Body.Close()
+			err = errors.New("单流续传未返回 206 Partial Content")
+			break
+		}
+		crStart, _, crTotal, ok := parseContentRange(resumeResp.Header.Get("Content-Range"))
+		if !ok || crStart != written || (crTotal > 0 && crTotal != totalExpected) {
+			resumeResp.Body.Close()
+			err = errors.New("单流续传 Content-Range 不匹配")
+			break
+		}
+		resumeETag := strings.TrimSpace(resumeResp.Header.Get("ETag"))
+		if etag != "" && !strings.HasPrefix(etag, "W/") && resumeETag != "" && !strings.HasPrefix(resumeETag, "W/") && resumeETag != etag {
+			resumeResp.Body.Close()
+			err = errors.New("上游媒体已变更，无法安全单流续传")
+			break
+		}
+		baseWritten := written
+		more, cerr := copyStream(file, resumeResp.Body, func(cur int64) {
+			report(baseWritten + cur)
+		})
+		resumeResp.Body.Close()
+		written += more
+		err = cerr
+	}
 	if err != nil {
 		return err
 	}
-	if response.ContentLength >= 0 && written != response.ContentLength {
-		return fmt.Errorf("下载内容不完整：收到 %d 字节，预期 %d 字节", written, response.ContentLength)
+	if totalExpected >= 0 && written != totalExpected {
+		return fmt.Errorf("下载内容不完整：收到 %d 字节，预期 %d 字节", written, totalExpected)
 	}
 	if written == 0 {
 		return errors.New("下载内容为空")
@@ -490,8 +585,8 @@ func streamSingleResponse(response *http.Response, usedURL string, t *Task, medi
 	if err = os.Rename(temporary, fragment); err != nil {
 		return err
 	}
-	t.setTrackMeta(media, host, 0, 1, 1, 0)
-	t.reportDownload(media, written, response.ContentLength, 0, time.Now())
+	t.setTrackMeta(media, host, 0, 1, 1, retries)
+	t.reportDownload(media, written, totalExpected, 0, time.Now())
 	t.completeDownload(media)
 	return nil
 }

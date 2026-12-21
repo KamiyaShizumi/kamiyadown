@@ -112,7 +112,7 @@ test('LAN 根路径完整工作台：同意接入、移动/桌面视口、权限
         await expect(ipadPage).toHaveURL(/#\/task/)
 
         const firstTask = ipadPage.locator('.task-item').first()
-        await expect(firstTask).toContainText('暂存就绪', { timeout: 15000 })
+        await expect(firstTask).toContainText('主机暂存 · 已就绪', { timeout: 15000 })
         const dlPromise = ipadPage.waitForEvent('download')
         await firstTask.locator('.lan-save-local-btn').click()
         const dl = await dlPromise

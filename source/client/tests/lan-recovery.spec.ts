@@ -82,7 +82,7 @@ test('LAN 单任务恢复凭证：过期/新会话隔离找回、撤销失效与
         await expect(dlDialog.locator('#delivery-mode')).toHaveValue('staged')
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(pageA).toHaveURL(/#\/task/)
-        await expect(pageA.locator('.task-item').first()).toContainText('暂存就绪', { timeout: 15000 })
+        await expect(pageA.locator('.task-item').first()).toContainText('主机暂存 · 已就绪', { timeout: 15000 })
 
         // Create second task on a fresh page load (same Session A cookie) so WorkRoute starts clean.
         const pageA2 = await ctxA.newPage()
@@ -97,7 +97,7 @@ test('LAN 单任务恢复凭证：过期/新会话隔离找回、撤销失效与
         await dlDialog2.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(pageA2).toHaveURL(/#\/task/)
         await expect(pageA2.locator('.task-item')).toHaveCount(2)
-        await expect(pageA2.locator('.task-item', { hasText: '不应泄露的第二任务' })).toContainText('暂存就绪', { timeout: 15000 })
+        await expect(pageA2.locator('.task-item', { hasText: '不应泄露的第二任务' })).toContainText('主机暂存 · 已就绪', { timeout: 15000 })
         await pageA2.close()
         await pageA.reload()
         await expect(pageA.locator('.task-item')).toHaveCount(2)
