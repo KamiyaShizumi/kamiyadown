@@ -10,32 +10,54 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kamiyadown/bilibili"
-	"kamiyadown/task"
 	"kamiyadown/util"
 )
 
+const (
+	defaultMaxConcurrentTransfers = 6
+	statusCacheTTL                = 3 * time.Second
+	maxRateLimitEntries           = 1024
+	canceledTaskTTL               = time.Hour
+)
+
 type Status struct {
-	Config         Config            `json:"config"`
-	Running        bool              `json:"running"`
-	BoundAddr      string            `json:"boundAddr,omitempty"`
-	ClaimBaseURL   string            `json:"claimBaseUrl,omitempty"`
-	TLSFingerprint string            `json:"tlsFingerprint,omitempty"`
-	LastError      string            `json:"lastError,omitempty"`
-	Interfaces     []InterfaceOption `json:"interfaces"`
-	StagingBytes   int64             `json:"stagingBytes"`
-	StagingFiles   int               `json:"stagingFiles"`
+	Config                 Config            `json:"config"`
+	Running                bool              `json:"running"`
+	BoundAddr              string            `json:"boundAddr,omitempty"`
+	ClaimBaseURL           string            `json:"claimBaseUrl,omitempty"`
+	TLSFingerprint         string            `json:"tlsFingerprint,omitempty"`
+	LastError              string            `json:"lastError,omitempty"`
+	Interfaces             []InterfaceOption `json:"interfaces"`
+	ActiveInterface        *InterfaceOption  `json:"activeInterface,omitempty"`
+	StagingBytes           int64             `json:"stagingBytes"`
+	StagingFiles           int               `json:"stagingFiles"`
+	ActiveConnections      int               `json:"activeConnections"`
+	ActiveTransfers        int               `json:"activeTransfers"`
+	ActiveDirect           int               `json:"activeDirect"`
+	ActiveStaged           int               `json:"activeStaged"`
+	MaxConcurrentTransfers int               `json:"maxConcurrentTransfers"`
+	TransferStatus         string            `json:"transferStatus"`
+	UpdatedAt              string            `json:"updatedAt"`
 }
 
 type rateEntry struct {
 	fails       int
 	windowStart time.Time
+}
+
+type activeTransfer struct {
+	id        uint64
+	code      string
+	taskID    int64
+	mode      string // direct | staged
+	cancel    context.CancelFunc
+	bytesSent atomic.Int64
 }
 
 type Manager struct {
@@ -50,20 +72,34 @@ type Manager struct {
 	lastError      string
 	ln             net.Listener
 	srv            *http.Server
+	srvCancel      context.CancelFunc
 	cleanupStop    chan struct{}
 
-	directSources map[int64]DirectSource
-	activeStreams map[string]context.CancelFunc // key: code or task:<id>
-	canceledTasks map[int64]bool
-	failLimits    map[string]*rateEntry
+	directSources   map[int64]DirectSource
+	nextTransferID  uint64
+	activeTransfers map[uint64]*activeTransfer
+	canceledTasks   map[int64]time.Time
+	failLimits      map[string]*rateEntry
+
+	// Short-TTL caches to avoid hammering OS NIC queries & disk WalkDir on frequent status polls.
+	cachedIfaces   []InterfaceOption
+	ifacesCachedAt time.Time
+	cachedStageDir string
+	cachedStageB   int64
+	cachedStageN   int
+	stageCachedAt  time.Time
+
+	transferSem *util.Semaphore
+	activeConns atomic.Int64
 }
 
 var GlobalManager = &Manager{
-	cfg:           DefaultConfig(),
-	directSources: make(map[int64]DirectSource),
-	activeStreams: make(map[string]context.CancelFunc),
-	canceledTasks: make(map[int64]bool),
-	failLimits:    make(map[string]*rateEntry),
+	cfg:             DefaultConfig(),
+	directSources:   make(map[int64]DirectSource),
+	activeTransfers: make(map[uint64]*activeTransfer),
+	canceledTasks:   make(map[int64]time.Time),
+	failLimits:      make(map[string]*rateEntry),
+	transferSem:     util.NewSemaphore(defaultMaxConcurrentTransfers),
 }
 
 func (m *Manager) InitFromDB(db *sql.DB, mainPort int) error {
@@ -98,6 +134,7 @@ func (m *Manager) startCleanupLoop() {
 		for {
 			select {
 			case <-ticker.C:
+				m.sweepMaps()
 				m.mu.RLock()
 				db := m.db
 				m.mu.RUnlock()
@@ -109,6 +146,35 @@ func (m *Manager) startCleanupLoop() {
 			}
 		}
 	}()
+}
+
+func (m *Manager) sweepMaps() {
+	now := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for host, entry := range m.failLimits {
+		if now.Sub(entry.windowStart) > time.Minute {
+			delete(m.failLimits, host)
+		}
+	}
+	for id, ts := range m.canceledTasks {
+		if now.Sub(ts) > canceledTaskTTL {
+			delete(m.canceledTasks, id)
+		}
+	}
+}
+
+func (m *Manager) SetMaxConcurrentTransfers(n int) {
+	if n < 1 {
+		n = 1
+	}
+	m.transferSem.SetLimit(n)
+}
+
+func (m *Manager) InvalidateStagingCache() {
+	m.mu.Lock()
+	m.stageCachedAt = time.Time{}
+	m.mu.Unlock()
 }
 
 func (m *Manager) ApplyConfig(db *sql.DB, cfg Config) error {
@@ -136,7 +202,8 @@ func (m *Manager) ApplyConfig(db *sql.DB, cfg Config) error {
 	}
 
 	addr := net.JoinHostPort(cfg.BindIP, strconv.Itoa(cfg.Port))
-	ln, err := net.Listen("tcp", addr)
+	lc := net.ListenConfig{KeepAlive: 30 * time.Second}
+	ln, err := lc.Listen(context.Background(), "tcp", addr)
 	if err != nil {
 		m.mu.Lock()
 		m.lastError = fmt.Sprintf("无法监听 %s：%v", addr, err)
@@ -157,17 +224,33 @@ func (m *Manager) ApplyConfig(db *sql.DB, cfg Config) error {
 		scheme = "https"
 	}
 
+	srvCtx, srvCancel := context.WithCancel(context.Background())
 	baseURL := fmt.Sprintf("%s://%s", scheme, addr)
 	handler := m.protectLAN(addr, m.routes())
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+		BaseContext: func(net.Listener) context.Context {
+			return srvCtx
+		},
+		ConnState: func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				m.activeConns.Add(1)
+			case http.StateClosed, http.StateHijacked:
+				if m.activeConns.Add(-1) < 0 {
+					m.activeConns.Store(0)
+				}
+			}
+		},
 	}
 
 	m.mu.Lock()
 	m.ln = ln
 	m.srv = srv
+	m.srvCancel = srvCancel
 	m.running = true
 	m.boundAddr = addr
 	m.claimBaseURL = baseURL
@@ -190,13 +273,20 @@ func (m *Manager) stopListener() {
 	m.mu.Lock()
 	srv := m.srv
 	ln := m.ln
+	srvCancel := m.srvCancel
 	m.srv = nil
 	m.ln = nil
+	m.srvCancel = nil
 	m.running = false
 	m.boundAddr = ""
 	m.claimBaseURL = ""
 	m.tlsFingerprint = ""
 	m.mu.Unlock()
+
+	if srvCancel != nil {
+		srvCancel()
+	}
+	m.CancelAllStreams()
 
 	if srv != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -205,6 +295,7 @@ func (m *Manager) stopListener() {
 	} else if ln != nil {
 		_ = ln.Close()
 	}
+	m.activeConns.Store(0)
 }
 
 func (m *Manager) Shutdown(ctx context.Context) {
@@ -215,7 +306,6 @@ func (m *Manager) Shutdown(ctx context.Context) {
 	if stopCh != nil {
 		close(stopCh)
 	}
-	m.CancelAllStreams()
 	m.stopListener()
 }
 
@@ -237,23 +327,103 @@ func (m *Manager) Config() Config {
 	return m.cfg
 }
 
-func (m *Manager) Status(db *sql.DB) Status {
+func (m *Manager) getInterfacesCached(forceRefresh bool) []InterfaceOption {
 	m.mu.RLock()
-	st := Status{
-		Config:         m.cfg,
-		Running:        m.running,
-		BoundAddr:      m.boundAddr,
-		ClaimBaseURL:   m.claimBaseURL,
-		TLSFingerprint: m.tlsFingerprint,
-		LastError:      m.lastError,
+	if !forceRefresh && len(m.cachedIfaces) > 0 && time.Since(m.ifacesCachedAt) < statusCacheTTL {
+		out := make([]InterfaceOption, len(m.cachedIfaces))
+		copy(out, m.cachedIfaces)
+		m.mu.RUnlock()
+		return out
 	}
 	m.mu.RUnlock()
 
 	ifaces, _ := ListPrivateInterfaces()
+	m.mu.Lock()
+	m.cachedIfaces = make([]InterfaceOption, len(ifaces))
+	copy(m.cachedIfaces, ifaces)
+	m.ifacesCachedAt = time.Now()
+	m.mu.Unlock()
+	return ifaces
+}
+
+func (m *Manager) getStagingUsageCached(folder string, forceRefresh bool) (int64, int) {
+	m.mu.RLock()
+	if !forceRefresh && m.cachedStageDir == folder && !m.stageCachedAt.IsZero() && time.Since(m.stageCachedAt) < statusCacheTTL {
+		used, cnt := m.cachedStageB, m.cachedStageN
+		m.mu.RUnlock()
+		return used, cnt
+	}
+	m.mu.RUnlock()
+
+	used, cnt, _ := StagingUsage(folder)
+	m.mu.Lock()
+	m.cachedStageDir = folder
+	m.cachedStageB = used
+	m.cachedStageN = cnt
+	m.stageCachedAt = time.Now()
+	m.mu.Unlock()
+	return used, cnt
+}
+
+func (m *Manager) Status(db *sql.DB) Status {
+	return m.StatusWithOptions(db, false)
+}
+
+func (m *Manager) StatusWithOptions(db *sql.DB, forceRefresh bool) Status {
+	m.mu.RLock()
+	st := Status{
+		Config:                 m.cfg,
+		Running:                m.running,
+		BoundAddr:              m.boundAddr,
+		ClaimBaseURL:           m.claimBaseURL,
+		TLSFingerprint:         m.tlsFingerprint,
+		LastError:              m.lastError,
+		MaxConcurrentTransfers: m.transferSem.Limit(),
+		UpdatedAt:              time.Now().UTC().Format(time.RFC3339),
+	}
+	for _, tr := range m.activeTransfers {
+		st.ActiveTransfers++
+		if tr.mode == "direct" {
+			st.ActiveDirect++
+		} else {
+			st.ActiveStaged++
+		}
+	}
+	m.mu.RUnlock()
+
+	st.ActiveConnections = int(m.activeConns.Load())
+	switch {
+	case !st.Running:
+		st.TransferStatus = "未启用"
+	case st.ActiveTransfers > 0:
+		st.TransferStatus = fmt.Sprintf("传输中（直传 %d / 暂存 %d）", st.ActiveDirect, st.ActiveStaged)
+	default:
+		st.TransferStatus = "空闲"
+	}
+
+	ifaces := m.getInterfacesCached(forceRefresh)
 	st.Interfaces = ifaces
+	targetIP := st.Config.BindIP
+	if st.Running && st.BoundAddr != "" {
+		if host, _, err := net.SplitHostPort(st.BoundAddr); err == nil {
+			targetIP = host
+		}
+	}
+	for i := range ifaces {
+		if ifaces[i].IP == targetIP {
+			cp := ifaces[i]
+			st.ActiveInterface = &cp
+			break
+		}
+	}
+	if st.ActiveInterface == nil && len(ifaces) > 0 {
+		cp := ifaces[0]
+		st.ActiveInterface = &cp
+	}
+
 	if db != nil {
 		if folder, err := util.GetCurrentFolder(db); err == nil {
-			used, cnt, _ := StagingUsage(folder)
+			used, cnt := m.getStagingUsageCached(folder, forceRefresh)
 			st.StagingBytes = used
 			st.StagingFiles = cnt
 		}
@@ -265,6 +435,27 @@ func (m *Manager) RegisterDirectSource(taskID int64, src DirectSource) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	delete(m.canceledTasks, taskID)
+	m.directSources[taskID] = src
+}
+
+func (m *Manager) UpdateDirectSourceMeta(taskID int64, etag, lastMod string, totalBytes int64, resumable bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	src, ok := m.directSources[taskID]
+	if !ok {
+		return
+	}
+	if etag != "" {
+		src.ETag = etag
+	}
+	if lastMod != "" {
+		src.LastModified = lastMod
+	}
+	if totalBytes > 0 {
+		src.TotalBytes = totalBytes
+	}
+	r := resumable
+	src.KnownResumable = &r
 	m.directSources[taskID] = src
 }
 
@@ -288,60 +479,115 @@ func (m *Manager) RemoveDirectSource(taskID int64) {
 	delete(m.directSources, taskID)
 }
 
-func (m *Manager) RegisterActiveStream(code string, taskID int64, cancel context.CancelFunc) {
+func (m *Manager) registerActiveTransfer(code string, taskID int64, mode string, cancel context.CancelFunc, rejectDuplicateCode bool) (*activeTransfer, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.activeStreams[code] = cancel
-	m.activeStreams[fmt.Sprintf("task:%d", taskID)] = cancel
+	if rejectDuplicateCode {
+		for _, tr := range m.activeTransfers {
+			if tr.code == code && tr.mode == "direct" {
+				return nil, false
+			}
+		}
+	}
+	m.nextTransferID++
+	tr := &activeTransfer{
+		id:     m.nextTransferID,
+		code:   code,
+		taskID: taskID,
+		mode:   mode,
+		cancel: cancel,
+	}
+	m.activeTransfers[tr.id] = tr
+	return tr, true
 }
 
-func (m *Manager) UnregisterActiveStream(code string, taskID int64) {
+func (m *Manager) unregisterActiveTransfer(id uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	delete(m.activeStreams, code)
-	delete(m.activeStreams, fmt.Sprintf("task:%d", taskID))
+	delete(m.activeTransfers, id)
+}
+
+func (m *Manager) ActiveTransferBytes(code string) (int64, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	var best int64
+	found := false
+	for _, tr := range m.activeTransfers {
+		if tr.code == code {
+			found = true
+			if v := tr.bytesSent.Load(); v > best {
+				best = v
+			}
+		}
+	}
+	return best, found
 }
 
 func (m *Manager) CancelStreamByCode(code string) {
 	m.mu.Lock()
-	cancel := m.activeStreams[code]
+	var cancels []context.CancelFunc
+	for _, tr := range m.activeTransfers {
+		if tr.code == code && tr.cancel != nil {
+			cancels = append(cancels, tr.cancel)
+		}
+	}
 	m.mu.Unlock()
-	if cancel != nil {
-		cancel()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func (m *Manager) CancelStreamsByTask(taskID int64) {
+	m.mu.Lock()
+	var cancels []context.CancelFunc
+	for _, tr := range m.activeTransfers {
+		if tr.taskID == taskID && tr.cancel != nil {
+			cancels = append(cancels, tr.cancel)
+		}
+	}
+	m.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
 	}
 }
 
 func (m *Manager) CancelDirectTask(db *sql.DB, taskID int64) bool {
-	tk, err := task.GetTask(db, int(taskID))
-	if err != nil || tk.EffectiveDeliveryMode() != "direct" {
+	var deliveryMode string
+	if err := db.QueryRow(`SELECT COALESCE(delivery_mode,'') FROM task WHERE id = ?`, taskID).Scan(&deliveryMode); err != nil || deliveryMode != "direct" {
 		return false
 	}
 	m.mu.Lock()
-	m.canceledTasks[taskID] = true
-	cancel := m.activeStreams[fmt.Sprintf("task:%d", taskID)]
+	m.canceledTasks[taskID] = time.Now()
+	var cancels []context.CancelFunc
+	for _, tr := range m.activeTransfers {
+		if tr.taskID == taskID && tr.cancel != nil {
+			cancels = append(cancels, tr.cancel)
+		}
+	}
 	delete(m.directSources, taskID)
 	m.mu.Unlock()
 
-	if cancel != nil {
-		cancel()
+	for _, fn := range cancels {
+		fn()
 	}
 	_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', download_token = '' WHERE task_id = ? AND status IN ('active', 'confirmed', 'streaming', 'interrupted')`, taskID)
-	_ = task.UpdateTaskStatusAndStage(db, taskID, "canceled", "revoked", 0, "任务已取消")
+	_, _ = db.Exec(`UPDATE task SET status = 'canceled', stage_status = 'revoked', stage_bytes = 0, error_message = '任务已取消' WHERE id = ?`, taskID)
 	return true
 }
 
 func (m *Manager) WasTaskCanceled(taskID int64) bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	return m.canceledTasks[taskID]
+	_, ok := m.canceledTasks[taskID]
+	return ok
 }
 
 func (m *Manager) CancelAllStreams() {
 	m.mu.Lock()
-	cancels := make([]context.CancelFunc, 0, len(m.activeStreams))
-	for _, fn := range m.activeStreams {
-		if fn != nil {
-			cancels = append(cancels, fn)
+	cancels := make([]context.CancelFunc, 0, len(m.activeTransfers))
+	for _, tr := range m.activeTransfers {
+		if tr.cancel != nil {
+			cancels = append(cancels, tr.cancel)
 		}
 	}
 	m.mu.Unlock()
@@ -373,11 +619,22 @@ func (m *Manager) recordFailure(remoteAddr string) {
 	if err != nil {
 		host = remoteAddr
 	}
+	now := time.Now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	entry, ok := m.failLimits[host]
-	if !ok || time.Since(entry.windowStart) > time.Minute {
-		m.failLimits[host] = &rateEntry{fails: 1, windowStart: time.Now()}
+	if !ok || now.Sub(entry.windowStart) > time.Minute {
+		if len(m.failLimits) >= maxRateLimitEntries {
+			for k, v := range m.failLimits {
+				if now.Sub(v.windowStart) > time.Minute {
+					delete(m.failLimits, k)
+				}
+			}
+			if len(m.failLimits) >= maxRateLimitEntries {
+				return
+			}
+		}
+		m.failLimits[host] = &rateEntry{fails: 1, windowStart: now}
 		return
 	}
 	entry.fails++
@@ -537,7 +794,7 @@ func (m *Manager) handleClaimDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	code := r.URL.Query().Get("code")
 	token := r.URL.Query().Get("token")
-	c, err := GetClaimByCode(db, code, "")
+	c, tk, err := getClaimWithTask(db, code, "")
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return
@@ -550,43 +807,75 @@ func (m *Manager) handleClaimDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, c.StatusReason, http.StatusConflict)
 		return
 	}
-
-	tk, gerr := task.GetTask(db, int(c.TaskID))
-	if gerr != nil {
+	if tk == nil {
 		http.Error(w, "关联任务不存在", http.StatusNotFound)
 		return
 	}
 
+	// Enforce bounded concurrency / backpressure across active LAN transfers.
+	waitCtx, waitCancel := context.WithTimeout(r.Context(), 2*time.Second)
+	if serr := m.transferSem.AcquireContext(waitCtx); serr != nil {
+		waitCancel()
+		if r.Context().Err() != nil {
+			return
+		}
+		w.Header().Set("Retry-After", "3")
+		http.Error(w, "当前局域网并发传输已满，请稍后重试", http.StatusServiceUnavailable)
+		return
+	}
+	waitCancel()
+	defer m.transferSem.Release()
+
+	reqCtx, reqCancel := context.WithCancel(r.Context())
+	defer reqCancel()
+	tr, ok := m.registerActiveTransfer(c.Code, tk.ID, c.Mode, reqCancel, c.Mode == "direct" && r.Method == http.MethodGet)
+	if !ok {
+		http.Error(w, "该直传领取码正在传输中，请勿重复并发拉取", http.StatusConflict)
+		return
+	}
+	defer m.unregisterActiveTransfer(tr.id)
+
 	if c.Mode == "staged" {
-		path, perr := CheckedStagedFilePath(tk)
-		if perr != nil {
-			http.Error(w, perr.Error(), http.StatusNotFound)
+		if r.Method == http.MethodGet {
+			UpdateClaimTransfer(db, c.Code, "streaming", 0, tk.StageBytes, true, "")
+		}
+		res := ServeStagedFile(w, r.WithContext(reqCtx), tk, StagedServeOptions{
+			OnBytes: func(n int64) {
+				tr.bytesSent.Store(n)
+			},
+		})
+		if r.Method != http.MethodGet || res.StatusCode == http.StatusNotFound || res.StatusCode == http.StatusInternalServerError || res.StatusCode == http.StatusRequestedRangeNotSatisfiable {
 			return
 		}
-		f, oerr := os.Open(path)
-		if oerr != nil {
-			http.Error(w, "无法读取暂存文件", http.StatusNotFound)
+		transferred := res.Start + res.Written
+		if res.Err == nil && res.CompletedFile {
+			UpdateClaimTransfer(db, c.Code, "completed", res.Total, res.Total, true, "")
 			return
 		}
-		defer f.Close()
-		info, serr := f.Stat()
-		if serr != nil {
-			http.Error(w, "无法读取文件信息", http.StatusInternalServerError)
+		if res.Err == nil && res.StatusCode == http.StatusPartialContent {
+			// Clean intermediate range chunk: keep confirmed/resumable for subsequent chunks.
+			UpdateClaimTransfer(db, c.Code, "confirmed", transferred, res.Total, true, "")
 			return
 		}
-		safeName := util.FilterFileName(tk.Title) + tk.EffectiveOutputExt()
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(safeName)))
-		http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
+		if isClaimOrTaskRevoked(db, c.Code, tk.ID) {
+			UpdateClaimTransfer(db, c.Code, "revoked", transferred, res.Total, false, "领取码已撤销，暂存传输已中止")
+			return
+		}
+		errMsg := "连接已断开"
+		if res.Err != nil {
+			errMsg = res.Err.Error()
+		}
+		UpdateClaimTransfer(db, c.Code, "interrupted", transferred, res.Total, true, fmt.Sprintf("暂存传输中断（已发送 %d 字节，支持 Range 断点续传）：%s", transferred, errMsg))
 		return
 	}
 
-	// Direct mode: stream bounded from upstream without touching disk.
+	// Direct mode: stream bounded from upstream (with optional FFmpeg streaming mux) without touching host disk.
 	src, ok := m.GetDirectSource(tk.ID)
 	if !ok {
 		http.Error(w, "直传源地址已失效", http.StatusGone)
 		return
 	}
 	sessdata, _ := bilibili.GetSessdata(db)
-	client := &bilibili.BiliClient{SESSDATA: sessdata, Context: r.Context()}
-	StreamDirect(w, r, client, db, tk.ID, c.Code, src)
+	client := &bilibili.BiliClient{SESSDATA: sessdata, Context: reqCtx}
+	StreamDirect(w, r.WithContext(reqCtx), client, db, tk.ID, c.Code, src, &tr.bytesSent)
 }

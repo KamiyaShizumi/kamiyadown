@@ -5,9 +5,6 @@ import (
 	"fmt"
 	"net"
 	"net/http"
-	"net/url"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +32,8 @@ func lanStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	db := util.MustGetDB()
-	util.Res{Success: true, Data: lan.GlobalManager.Status(db)}.Write(w)
+	forceRefresh := r.URL.Query().Get("refresh") == "1"
+	util.Res{Success: true, Data: lan.GlobalManager.StatusWithOptions(db, forceRefresh)}.Write(w)
 }
 
 func lanSaveConfig(w http.ResponseWriter, r *http.Request) {
@@ -182,23 +180,5 @@ func saveStaged(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "任务不存在", http.StatusNotFound)
 		return
 	}
-	path, perr := lan.CheckedStagedFilePath(record)
-	if perr != nil {
-		http.Error(w, perr.Error(), http.StatusNotFound)
-		return
-	}
-	f, oerr := os.Open(path)
-	if oerr != nil {
-		http.Error(w, "暂存文件不存在", http.StatusNotFound)
-		return
-	}
-	defer f.Close()
-	info, serr := f.Stat()
-	if serr != nil {
-		http.Error(w, "无法读取文件信息", http.StatusInternalServerError)
-		return
-	}
-	safeName := util.FilterFileName(record.Title) + record.EffectiveOutputExt()
-	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(safeName)))
-	http.ServeContent(w, r, filepath.Base(path), info.ModTime(), f)
+	_ = lan.ServeStagedFile(w, r, record, lan.StagedServeOptions{})
 }

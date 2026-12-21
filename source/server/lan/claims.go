@@ -28,6 +28,9 @@ type Claim struct {
 	TransferredBytes int64  `json:"transferredBytes"`
 	TotalBytes       int64  `json:"totalBytes"`
 	Resumable        bool   `json:"resumable"`
+	Recoverable      bool   `json:"recoverable"`
+	RecoveryHint     string `json:"recoveryHint,omitempty"`
+	StreamingMux     bool   `json:"streamingMux,omitempty"`
 	DownloadToken    string `json:"-"`
 
 	// Enriched view fields
@@ -41,6 +44,15 @@ type Claim struct {
 	CanDownload  bool   `json:"canDownload"`
 	StatusReason string `json:"statusReason,omitempty"`
 }
+
+const claimWithTaskSelect = `SELECT
+	c.code, c.task_id, c.mode, c.status, c.expires_at, c.created_at,
+	c.confirmed_at, c.last_error, c.transferred_bytes, c.total_bytes, c.resumable, c.download_token,
+	t.id, t.title, t.status, t.folder, t.download_type,
+	COALESCE(t.output_ext,''), COALESCE(t.stream_info,''),
+	COALESCE(t.include_danmaku,0),
+	COALESCE(t.delivery_mode,''), COALESCE(t.stage_status,''), COALESCE(t.stage_expires_at,''), COALESCE(t.stage_bytes,0)
+FROM lan_claim c LEFT JOIN task t ON c.task_id = t.id`
 
 func GenerateCode() (string, error) {
 	raw := make([]byte, 16)
@@ -86,82 +98,6 @@ func TokensEqual(a, b string) bool {
 	return subtle.ConstantTimeCompare([]byte(a), []byte(b)) == 1
 }
 
-func enrichClaim(db *sql.DB, c *Claim, baseURL string) {
-	if baseURL != "" {
-		c.ClaimURL = strings.TrimRight(baseURL, "/") + "/claim?code=" + c.Code
-	}
-	tk, err := task.GetTask(db, int(c.TaskID))
-	if err != nil {
-		c.CanDownload = false
-		c.StatusReason = "关联任务不存在或已被删除"
-		return
-	}
-	c.Title = tk.Title
-	c.OutputExt = tk.EffectiveOutputExt()
-	c.StreamInfo = tk.StreamInfo
-	c.StageStatus = tk.StageStatus
-	c.TaskStatus = string(tk.Status)
-	c.StageBytes = tk.StageBytes
-
-	if c.Status == "revoked" {
-		c.CanDownload = false
-		c.StatusReason = "该领取码已被主机撤销"
-		return
-	}
-	if c.Status == "expired" || isExpired(c.ExpiresAt, time.Now().UTC()) {
-		c.Status = "expired"
-		c.CanDownload = false
-		c.StatusReason = "该领取码已过期"
-		return
-	}
-	if c.Mode == "staged" {
-		switch tk.StageStatus {
-		case "ready":
-			c.CanDownload = true
-			c.StatusReason = "主机已暂存完成，确认后即可下载（支持断点续传）"
-		case "staging":
-			c.CanDownload = false
-			c.StatusReason = "主机正在后台下载并封装成品，请稍后刷新状态"
-		case "cleaned":
-			c.CanDownload = false
-			c.StatusReason = "主机已清理该暂存文件"
-		case "expired":
-			c.CanDownload = false
-			c.StatusReason = "主机暂存已过期并清理"
-		case "canceled":
-			c.CanDownload = false
-			c.StatusReason = "主机已取消该任务"
-		default:
-			c.CanDownload = false
-			c.StatusReason = "暂存任务尚未就绪"
-		}
-		return
-	}
-
-	// direct mode
-	if tk.Status == "canceled" || tk.StageStatus == "revoked" || tk.StageStatus == "canceled" {
-		c.CanDownload = false
-		c.StatusReason = "主机已取消该直传任务"
-		return
-	}
-	if !GlobalManager.HasDirectSource(c.TaskID) {
-		c.CanDownload = false
-		c.StatusReason = "直传源地址已过期或主机已重启，请重新创建任务"
-		return
-	}
-	if c.Status == "interrupted" {
-		c.CanDownload = true
-		if c.Resumable {
-			c.StatusReason = fmt.Sprintf("上次直传中断（已发送 %d 字节，主机不留副本），来源支持 Range 续传", c.TransferredBytes)
-		} else {
-			c.StatusReason = fmt.Sprintf("上次直传中断（已发送 %d 字节，主机不留副本），来源不支持续传，需从头重传", c.TransferredBytes)
-		}
-		return
-	}
-	c.CanDownload = true
-	c.StatusReason = "确认领取后主机将边下载边传输，不在主机保留完整副本"
-}
-
 func isExpired(expiresAt string, now time.Time) bool {
 	if strings.TrimSpace(expiresAt) == "" {
 		return false
@@ -171,6 +107,178 @@ func isExpired(expiresAt string, now time.Time) bool {
 		return false
 	}
 	return !now.Before(t)
+}
+
+func scanClaimWithTask(row interface{ Scan(...any) error }) (*Claim, *task.TaskInDB, error) {
+	var c Claim
+	var resInt int
+	var taskID sql.NullInt64
+	var title, status, folder, downloadType, outputExt, streamInfo sql.NullString
+	var incDanmaku sql.NullInt64
+	var deliveryMode, stageStatus, stageExpiresAt sql.NullString
+	var stageBytes sql.NullInt64
+
+	err := row.Scan(
+		&c.Code, &c.TaskID, &c.Mode, &c.Status, &c.ExpiresAt, &c.CreatedAt,
+		&c.ConfirmedAt, &c.LastError, &c.TransferredBytes, &c.TotalBytes, &resInt, &c.DownloadToken,
+		&taskID, &title, &status, &folder, &downloadType,
+		&outputExt, &streamInfo,
+		&incDanmaku,
+		&deliveryMode, &stageStatus, &stageExpiresAt, &stageBytes,
+	)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.Resumable = resInt != 0
+	if !taskID.Valid {
+		return &c, nil, nil
+	}
+	tk := &task.TaskInDB{
+		ID: taskID.Int64,
+		TaskInitOption: task.TaskInitOption{
+			Title:          title.String,
+			Status:         task.TaskStatus(status.String),
+			Folder:         folder.String,
+			DownloadType:   downloadType.String,
+			OutputExt:      outputExt.String,
+			StreamInfo:     streamInfo.String,
+			IncludeDanmaku: incDanmaku.Int64 != 0,
+			DeliveryMode:   deliveryMode.String,
+			StageStatus:    stageStatus.String,
+			StageExpiresAt: stageExpiresAt.String,
+			StageBytes:     stageBytes.Int64,
+		},
+	}
+	return &c, tk, nil
+}
+
+func enrichClaimFromTask(c *Claim, tk *task.TaskInDB, baseURL string, now time.Time) {
+	if baseURL != "" {
+		c.ClaimURL = strings.TrimRight(baseURL, "/") + "/claim?code=" + c.Code
+	}
+	if tk == nil {
+		c.CanDownload = false
+		c.Recoverable = false
+		c.StatusReason = "关联任务不存在或已被删除"
+		c.RecoveryHint = "无法恢复，请重新创建任务"
+		return
+	}
+	c.Title = tk.Title
+	c.OutputExt = tk.EffectiveOutputExt()
+	c.StreamInfo = tk.StreamInfo
+	c.StageStatus = tk.StageStatus
+	c.TaskStatus = string(tk.Status)
+	c.StageBytes = tk.StageBytes
+	if c.Mode == "direct" {
+		c.StreamingMux = DirectNeedsMux(tk.DownloadType, c.OutputExt, tk.IncludeDanmaku)
+		if c.StreamingMux {
+			c.Resumable = false
+		}
+	}
+
+	if c.Status == "streaming" {
+		if live, ok := GlobalManager.ActiveTransferBytes(c.Code); ok && live > c.TransferredBytes {
+			c.TransferredBytes = live
+		}
+	}
+
+	if c.Status == "revoked" {
+		c.CanDownload = false
+		c.Recoverable = false
+		c.StatusReason = "该领取码已被主机撤销"
+		c.RecoveryHint = "无法恢复，如需下载请由主机重新生成领取码"
+		return
+	}
+	if c.Status == "expired" || isExpired(c.ExpiresAt, now) {
+		c.Status = "expired"
+		c.CanDownload = false
+		c.Recoverable = false
+		c.StatusReason = "该领取码已过期"
+		c.RecoveryHint = "无法恢复，请由主机重新生成领取码或重新创建任务"
+		return
+	}
+
+	if c.Mode == "staged" {
+		switch tk.StageStatus {
+		case "ready":
+			c.CanDownload = true
+			c.Recoverable = true
+			c.Resumable = true
+			c.StatusReason = "主机已暂存完成，确认后即可下载（支持断点续传）"
+			c.RecoveryHint = "主机暂存成品完好，支持 Range 断点续传与重试"
+		case "staging":
+			c.CanDownload = false
+			c.Recoverable = false
+			c.StatusReason = "主机正在后台下载并封装成品，请稍后刷新状态"
+			c.RecoveryHint = "请等待主机暂存完成后领取"
+		case "cleaned":
+			c.CanDownload = false
+			c.Recoverable = false
+			c.StatusReason = "主机已清理该暂存文件"
+			c.RecoveryHint = "无法恢复，请重新创建任务"
+		case "expired":
+			c.CanDownload = false
+			c.Recoverable = false
+			c.StatusReason = "主机暂存已过期并清理"
+			c.RecoveryHint = "无法恢复，请重新创建任务"
+		case "canceled":
+			c.CanDownload = false
+			c.Recoverable = false
+			c.StatusReason = "主机已取消该任务"
+			c.RecoveryHint = "无法恢复，请重新创建任务"
+		default:
+			c.CanDownload = false
+			c.Recoverable = false
+			c.StatusReason = "暂存任务尚未就绪"
+			c.RecoveryHint = "无法直接领取，请在主机检查任务状态"
+		}
+		return
+	}
+
+	// direct mode
+	if tk.Status == "canceled" || tk.StageStatus == "revoked" || tk.StageStatus == "canceled" {
+		c.CanDownload = false
+		c.Recoverable = false
+		c.StatusReason = "主机已取消该直传任务"
+		c.RecoveryHint = "无法恢复，请重新创建任务"
+		return
+	}
+	if !GlobalManager.HasDirectSource(c.TaskID) {
+		c.CanDownload = false
+		c.Recoverable = false
+		c.StatusReason = "直传源地址已过期、被拒绝或主机已重启，请重新创建任务"
+		c.RecoveryHint = "上游授权链接已失效或主机已重启，不可恢复，请重新解析并创建任务"
+		return
+	}
+	if c.StreamingMux {
+		c.CanDownload = true
+		c.Recoverable = true
+		c.Resumable = false
+		if c.Status == "interrupted" {
+			c.StatusReason = fmt.Sprintf("上次流式封装直传中断（已发送 %d 字节，主机不留副本），不支持字节断点续传", c.TransferredBytes)
+			c.RecoveryHint = "流式封装（fMP4/MKV）不支持断点续传；可重新确认从头传输，或改选「主机暂存」"
+			return
+		}
+		c.StatusReason = "确认领取后主机将使用 FFmpeg 有界缓冲流式封装并直传，不在主机保留完整副本（不支持断点续传）"
+		c.RecoveryHint = "流式封装不支持字节断点续传；如需稳定续传请在主机改选「主机暂存」"
+		return
+	}
+	if c.Status == "interrupted" {
+		c.CanDownload = true
+		c.Recoverable = true
+		if c.Resumable {
+			c.StatusReason = fmt.Sprintf("上次直传中断（已发送 %d 字节，主机不留副本），来源支持 Range 续传", c.TransferredBytes)
+			c.RecoveryHint = "连接短暂中断，来源支持 Range 断点续传，可直接重试续传（主机不留副本）"
+		} else {
+			c.StatusReason = fmt.Sprintf("上次直传中断（已发送 %d 字节，主机不留副本），来源不支持续传，需从头重传", c.TransferredBytes)
+			c.RecoveryHint = "连接中断，上游不支持断点续传，可重新确认从头下载（主机不留副本）"
+		}
+		return
+	}
+	c.CanDownload = true
+	c.Recoverable = true
+	c.StatusReason = "确认领取后主机将边下载边传输，不在主机保留完整副本"
+	c.RecoveryHint = "上游支持 Range 时可断点续传（主机不留副本）"
 }
 
 func CreateClaim(db *sql.DB, tk *task.TaskInDB, ttlMinutes int, baseURL string) (*Claim, error) {
@@ -215,64 +323,70 @@ func CreateClaim(db *sql.DB, tk *task.TaskInDB, ttlMinutes int, baseURL string) 
 	if err != nil {
 		return nil, err
 	}
-	return GetClaimByCode(db, code, baseURL)
-}
-
-func scanClaim(row interface{ Scan(...any) error }) (*Claim, error) {
-	var c Claim
-	var resInt int
-	err := row.Scan(
-		&c.Code, &c.TaskID, &c.Mode, &c.Status, &c.ExpiresAt, &c.CreatedAt,
-		&c.ConfirmedAt, &c.LastError, &c.TransferredBytes, &c.TotalBytes, &resInt, &c.DownloadToken,
-	)
-	if err != nil {
-		return nil, err
+	c := &Claim{
+		Code:      code,
+		TaskID:    tk.ID,
+		Mode:      mode,
+		Status:    "active",
+		ExpiresAt: expStr,
+		CreatedAt: createdStr,
 	}
-	c.Resumable = resInt != 0
-	return &c, nil
-}
-
-func GetClaimByCode(db *sql.DB, rawCode string, baseURL string) (*Claim, error) {
-	code := NormalizeCode(rawCode)
-	if code == "" {
-		return nil, errors.New("领取码格式无效")
-	}
-	row := db.QueryRow(`SELECT code, task_id, mode, status, expires_at, created_at, confirmed_at, last_error, transferred_bytes, total_bytes, resumable, download_token FROM lan_claim WHERE code = ?`, code)
-	c, err := scanClaim(row)
-	if err == sql.ErrNoRows {
-		return nil, errors.New("领取码不存在")
-	}
-	if err != nil {
-		return nil, err
-	}
-	if (c.Status == "active" || c.Status == "confirmed") && isExpired(c.ExpiresAt, time.Now().UTC()) {
-		c.Status = "expired"
-		_, _ = db.Exec(`UPDATE lan_claim SET status = 'expired' WHERE code = ?`, c.Code)
-	}
-	enrichClaim(db, c, baseURL)
+	enrichClaimFromTask(c, tk, baseURL, now)
 	return c, nil
 }
 
+func getClaimWithTask(db *sql.DB, rawCode string, baseURL string) (*Claim, *task.TaskInDB, error) {
+	code := NormalizeCode(rawCode)
+	if code == "" {
+		return nil, nil, errors.New("领取码格式无效")
+	}
+	row := db.QueryRow(claimWithTaskSelect+` WHERE c.code = ?`, code)
+	c, tk, err := scanClaimWithTask(row)
+	if err == sql.ErrNoRows {
+		return nil, nil, errors.New("领取码不存在")
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	now := time.Now().UTC()
+	if (c.Status == "active" || c.Status == "confirmed") && isExpired(c.ExpiresAt, now) {
+		c.Status = "expired"
+		_, _ = db.Exec(`UPDATE lan_claim SET status = 'expired' WHERE code = ?`, c.Code)
+	}
+	enrichClaimFromTask(c, tk, baseURL, now)
+	return c, tk, nil
+}
+
+func GetClaimByCode(db *sql.DB, rawCode string, baseURL string) (*Claim, error) {
+	c, _, err := getClaimWithTask(db, rawCode, baseURL)
+	return c, err
+}
+
 func ListClaims(db *sql.DB, taskID int64, baseURL string) ([]Claim, error) {
-	query := `SELECT code, task_id, mode, status, expires_at, created_at, confirmed_at, last_error, transferred_bytes, total_bytes, resumable, download_token FROM lan_claim`
+	query := claimWithTaskSelect
 	var args []any
 	if taskID > 0 {
-		query += ` WHERE task_id = ?`
+		query += ` WHERE c.task_id = ?`
 		args = append(args, taskID)
 	}
-	query += ` ORDER BY created_at DESC LIMIT 200`
+	query += ` ORDER BY c.created_at DESC LIMIT 200`
 	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Claim{}
+
+	type rowPair struct {
+		claim Claim
+		task  *task.TaskInDB
+	}
+	pairs := make([]rowPair, 0, 32)
 	for rows.Next() {
-		c, serr := scanClaim(rows)
+		c, tk, serr := scanClaimWithTask(rows)
 		if serr != nil {
 			return nil, serr
 		}
-		out = append(out, *c)
+		pairs = append(pairs, rowPair{claim: *c, task: tk})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -280,18 +394,29 @@ func ListClaims(db *sql.DB, taskID int64, baseURL string) ([]Claim, error) {
 	_ = rows.Close()
 
 	now := time.Now().UTC()
-	for i := range out {
-		if (out[i].Status == "active" || out[i].Status == "confirmed") && isExpired(out[i].ExpiresAt, now) {
-			out[i].Status = "expired"
-			_, _ = db.Exec(`UPDATE lan_claim SET status = 'expired' WHERE code = ?`, out[i].Code)
+	var expiredCodes []any
+	out := make([]Claim, len(pairs))
+	for i := range pairs {
+		c := pairs[i].claim
+		if (c.Status == "active" || c.Status == "confirmed") && isExpired(c.ExpiresAt, now) {
+			c.Status = "expired"
+			expiredCodes = append(expiredCodes, c.Code)
 		}
-		enrichClaim(db, &out[i], baseURL)
+		enrichClaimFromTask(&c, pairs[i].task, baseURL, now)
+		out[i] = c
+	}
+	if len(expiredCodes) > 0 {
+		placeholders := make([]string, len(expiredCodes))
+		for i := range expiredCodes {
+			placeholders[i] = "?"
+		}
+		_, _ = db.Exec(`UPDATE lan_claim SET status = 'expired' WHERE code IN (`+strings.Join(placeholders, ",")+`)`, expiredCodes...)
 	}
 	return out, nil
 }
 
 func ConfirmClaim(db *sql.DB, rawCode string, baseURL string) (*Claim, error) {
-	c, err := GetClaimByCode(db, rawCode, baseURL)
+	c, tk, err := getClaimWithTask(db, rawCode, baseURL)
 	if err != nil {
 		return nil, err
 	}
@@ -302,14 +427,20 @@ func ConfirmClaim(db *sql.DB, rawCode string, baseURL string) (*Claim, error) {
 	if err != nil {
 		return nil, err
 	}
-	nowStr := time.Now().UTC().Format(time.RFC3339)
-	_, err = db.Exec(`UPDATE lan_claim SET status = 'confirmed', confirmed_at = ?, download_token = ?, last_error = '' WHERE code = ?`,
+	now := time.Now().UTC()
+	nowStr := now.Format(time.RFC3339)
+	_, err = db.Exec(`UPDATE lan_claim SET status = 'confirmed', confirmed_at = ?, download_token = ?, last_error = '' WHERE code = ? AND status != 'revoked'`,
 		nowStr, token, c.Code,
 	)
 	if err != nil {
 		return nil, err
 	}
-	return GetClaimByCode(db, c.Code, baseURL)
+	c.Status = "confirmed"
+	c.ConfirmedAt = nowStr
+	c.DownloadToken = token
+	c.LastError = ""
+	enrichClaimFromTask(c, tk, baseURL, now)
+	return c, nil
 }
 
 func RevokeClaim(db *sql.DB, rawCode string) error {
@@ -336,7 +467,13 @@ func UpdateClaimTransfer(db *sql.DB, code string, status string, transferred, to
 	if resumable {
 		resInt = 1
 	}
-	_, _ = db.Exec(`UPDATE lan_claim SET status = ?, transferred_bytes = ?, total_bytes = ?, resumable = ?, last_error = ? WHERE code = ?`,
+	if status == "revoked" {
+		_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', transferred_bytes = ?, total_bytes = ?, resumable = 0, last_error = ?, download_token = '' WHERE code = ?`,
+			transferred, total, lastErr, code,
+		)
+		return
+	}
+	_, _ = db.Exec(`UPDATE lan_claim SET status = ?, transferred_bytes = ?, total_bytes = ?, resumable = ?, last_error = ? WHERE code = ? AND status != 'revoked'`,
 		status, transferred, total, resInt, lastErr, code,
 	)
 }

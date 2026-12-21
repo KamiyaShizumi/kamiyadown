@@ -193,14 +193,46 @@ func GetAudioURL(dash *bilibili.Dash) string {
 	return audioURL
 }
 
-func scanTaskRow(rows *sql.Rows, schemaVersion int) (TaskInDB, error) {
+func taskSelectColumns(schemaVersion int) string {
+	switch schemaVersion {
+	case 4:
+		return `id, bvid, cid, format, title,
+		owner, cover, status, folder, duration, download_type,
+		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+		COALESCE(video_width,0), COALESCE(video_height,0),
+		COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
+		COALESCE(delivery_mode,''), COALESCE(stage_status,''), COALESCE(stage_expires_at,''), COALESCE(stage_bytes,0),
+		create_at`
+	case 3:
+		return `id, bvid, cid, format, title,
+		owner, cover, status, folder, duration, download_type,
+		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+		COALESCE(video_width,0), COALESCE(video_height,0),
+		COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
+		create_at`
+	case 2:
+		return `id, bvid, cid, format, title,
+		owner, cover, status, folder, duration, download_type,
+		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+		COALESCE(video_width,0), COALESCE(video_height,0),
+		create_at`
+	default:
+		return `"id", "bvid", "cid", "format", "title",
+		"owner", "cover", "status", "folder", "duration", "download_type", "create_at"`
+	}
+}
+
+func scanTaskScanner(row interface{ Scan(...any) error }, schemaVersion int) (TaskInDB, error) {
 	task := TaskInDB{}
 	createAt := ""
 	var inc int
 	var err error
 	switch schemaVersion {
 	case 4:
-		err = rows.Scan(
+		err = row.Scan(
 			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
 			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
 			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
@@ -211,7 +243,7 @@ func scanTaskRow(rows *sql.Rows, schemaVersion int) (TaskInDB, error) {
 		)
 		task.IncludeDanmaku = inc != 0
 	case 3:
-		err = rows.Scan(
+		err = row.Scan(
 			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
 			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
 			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
@@ -221,7 +253,7 @@ func scanTaskRow(rows *sql.Rows, schemaVersion int) (TaskInDB, error) {
 		)
 		task.IncludeDanmaku = inc != 0
 	case 2:
-		err = rows.Scan(
+		err = row.Scan(
 			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
 			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
 			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
@@ -230,7 +262,7 @@ func scanTaskRow(rows *sql.Rows, schemaVersion int) (TaskInDB, error) {
 		)
 		task.IncludeDanmaku = inc != 0
 	default:
-		err = rows.Scan(
+		err = row.Scan(
 			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
 			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType, &createAt,
 		)
@@ -244,53 +276,16 @@ func scanTaskRow(rows *sql.Rows, schemaVersion int) (TaskInDB, error) {
 
 func GetTaskList(db *sql.DB, page int, pageSize int) ([]TaskInDB, error) {
 	tasks := []TaskInDB{}
+	var rows *sql.Rows
+	var err error
 	schemaVersion := 4
-	rows, err := db.Query(`SELECT
-		id, bvid, cid, format, title,
-		owner, cover, status, folder, duration, download_type,
-		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
-		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
-		COALESCE(video_width,0), COALESCE(video_height,0),
-		COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
-		COALESCE(delivery_mode,''), COALESCE(stage_status,''), COALESCE(stage_expires_at,''), COALESCE(stage_bytes,0),
-		create_at
-	FROM task ORDER BY id DESC LIMIT ?, ?`,
-		page*pageSize, pageSize,
-	)
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		schemaVersion = 3
-		rows, err = db.Query(`SELECT
-			id, bvid, cid, format, title,
-			owner, cover, status, folder, duration, download_type,
-			COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
-			COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
-			COALESCE(video_width,0), COALESCE(video_height,0),
-			COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
-			create_at
-		FROM task ORDER BY id DESC LIMIT ?, ?`,
+	for schemaVersion = 4; schemaVersion >= 1; schemaVersion-- {
+		rows, err = db.Query(`SELECT `+taskSelectColumns(schemaVersion)+` FROM task ORDER BY id DESC LIMIT ?, ?`,
 			page*pageSize, pageSize,
 		)
-	}
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		schemaVersion = 2
-		rows, err = db.Query(`SELECT
-			id, bvid, cid, format, title,
-			owner, cover, status, folder, duration, download_type,
-			COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
-			COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
-			COALESCE(video_width,0), COALESCE(video_height,0), create_at
-		FROM task ORDER BY id DESC LIMIT ?, ?`,
-			page*pageSize, pageSize,
-		)
-	}
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		schemaVersion = 1
-		rows, err = db.Query(`SELECT
-			"id", "bvid", "cid", "format", "title",
-			"owner", "cover", "status", "folder", "duration", "download_type", "create_at"
-		FROM "task" ORDER BY "id" DESC LIMIT ?, ?`,
-			page*pageSize, pageSize,
-		)
+		if err == nil || !strings.Contains(err.Error(), "no such column") {
+			break
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -298,7 +293,7 @@ func GetTaskList(db *sql.DB, page int, pageSize int) ([]TaskInDB, error) {
 	defer rows.Close()
 
 	for rows.Next() {
-		task, scanErr := scanTaskRow(rows, schemaVersion)
+		task, scanErr := scanTaskScanner(rows, schemaVersion)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -313,88 +308,18 @@ func DeleteTask(db *sql.DB, taskID int) error {
 }
 
 func GetTask(db *sql.DB, taskID int) (*TaskInDB, error) {
-	task := TaskInDB{}
-	createAt := ""
-	var inc int
-	err := db.QueryRow(`SELECT
-		id, bvid, cid, format, title,
-		owner, cover, status, folder, duration, download_type,
-		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
-		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
-		COALESCE(video_width,0), COALESCE(video_height,0),
-		COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
-		COALESCE(delivery_mode,''), COALESCE(stage_status,''), COALESCE(stage_expires_at,''), COALESCE(stage_bytes,0),
-		create_at
-	FROM task WHERE id = ?`,
-		taskID,
-	).Scan(
-		&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
-		&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
-		&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
-		&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
-		&task.Epid, &task.VideoCodec, &task.AudioCodec, &task.RetryOf,
-		&task.DeliveryMode, &task.StageStatus, &task.StageExpiresAt, &task.StageBytes,
-		&createAt,
-	)
-	task.IncludeDanmaku = inc != 0
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		err = db.QueryRow(`SELECT
-			id, bvid, cid, format, title,
-			owner, cover, status, folder, duration, download_type,
-			COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
-			COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
-			COALESCE(video_width,0), COALESCE(video_height,0),
-			COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
-			create_at
-		FROM task WHERE id = ?`,
-			taskID,
-		).Scan(
-			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
-			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
-			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
-			&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
-			&task.Epid, &task.VideoCodec, &task.AudioCodec, &task.RetryOf,
-			&createAt,
-		)
-		task.IncludeDanmaku = inc != 0
+	var lastErr error
+	for schemaVersion := 4; schemaVersion >= 1; schemaVersion-- {
+		task, err := scanTaskScanner(db.QueryRow(`SELECT `+taskSelectColumns(schemaVersion)+` FROM task WHERE id = ?`, taskID), schemaVersion)
+		if err == nil {
+			return &task, nil
+		}
+		lastErr = err
+		if !strings.Contains(err.Error(), "no such column") {
+			return nil, err
+		}
 	}
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		err = db.QueryRow(`SELECT
-			id, bvid, cid, format, title,
-			owner, cover, status, folder, duration, download_type,
-			COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
-			COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
-			COALESCE(video_width,0), COALESCE(video_height,0), create_at
-		FROM task WHERE id = ?`,
-			taskID,
-		).Scan(
-			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
-			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
-			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
-			&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
-			&createAt,
-		)
-		task.IncludeDanmaku = inc != 0
-	}
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		err = db.QueryRow(`SELECT
-			"id", "bvid", "cid", "format", "title",
-			"owner", "cover", "status", "folder", "duration", "download_type", "create_at"
-		FROM "task" WHERE "id" = ?`,
-			taskID,
-		).Scan(
-			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
-			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType, &createAt,
-		)
-	}
-	if err != nil {
-		return nil, err
-	}
-	task.CreateAt, err = time.Parse("2006-01-02 15:04:05", createAt)
-	if err != nil {
-		return nil, err
-	}
-	return &task, nil
+	return nil, lastErr
 }
 
 type RetryCheckResult int

@@ -54,7 +54,10 @@ func checkRedirect(request *http.Request, via []*http.Request) error {
 	return nil
 }
 
-type HTTPStatusError struct{ Code int }
+type HTTPStatusError struct {
+	Code         int
+	ContentRange string
+}
 
 func (err *HTTPStatusError) Error() string {
 	return fmt.Sprintf("下载服务器返回 HTTP %d", err.Code)

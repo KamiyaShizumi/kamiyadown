@@ -621,6 +621,14 @@ func ValidateASSFileQuick(path string) error {
 	return err
 }
 
+// ValidateASSBytes performs strict in-memory validation of an ASS subtitle document.
+func ValidateASSBytes(data []byte) (int, error) {
+	if len(data) == 0 {
+		return 0, errors.New("弹幕字幕文件为空（0 字节）；如需无字幕导出，请取消勾选「包含弹幕」")
+	}
+	return validateASSReader(bytes.NewReader(data), false)
+}
+
 func validateASSFile(path string, stopOnFirst bool) (int, error) {
 	if strings.TrimSpace(path) == "" {
 		return 0, errors.New("弹幕字幕路径为空；如需无字幕导出，请取消勾选「包含弹幕」")
@@ -645,10 +653,14 @@ func validateASSFile(path string, stopOnFirst bool) (int, error) {
 	}
 	defer f.Close()
 
+	return validateASSReader(f, stopOnFirst)
+}
+
+func validateASSReader(r io.Reader, stopOnFirst bool) (int, error) {
 	bufPtr := validateBufPool.Get().(*[]byte)
 	defer validateBufPool.Put(bufPtr)
 
-	scanner := bufio.NewScanner(f)
+	scanner := bufio.NewScanner(r)
 	scanner.Buffer(*bufPtr, 4*1024*1024)
 	hasScriptInfo := false
 	hasEvents := false

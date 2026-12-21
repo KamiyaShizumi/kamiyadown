@@ -117,23 +117,40 @@ func SaveConfig(db *sql.DB, cfg Config) error {
 	})
 }
 
-// ValidateDirectMode rejects formats that require host-side FFmpeg muxing or subtitle packaging.
+// DirectNeedsMux reports whether a direct-mode transfer requires FFmpeg streaming muxing.
+func DirectNeedsMux(downloadType, outputExt string, includeDanmaku bool) bool {
+	dt := strings.ToLower(strings.TrimSpace(downloadType))
+	if dt == "" {
+		dt = "merge"
+	}
+	ext := strings.ToLower(strings.TrimSpace(outputExt))
+	return dt == "merge" || includeDanmaku || ext == ".mkv"
+}
+
+// ValidateDirectMode allows single-stream byte proxy and FFmpeg streaming mux (fMP4 / MKV),
+// while explicitly rejecting MP4 + danmaku (requires dual sidecar files) and audio-only MKV.
 func ValidateDirectMode(downloadType, outputExt string, includeDanmaku bool) error {
 	dt := strings.ToLower(strings.TrimSpace(downloadType))
 	if dt == "" {
 		dt = "merge"
 	}
-	if dt == "merge" {
-		return errors.New("音视频合并需要完整文件经 FFmpeg 混流封装，不支持直传；请改选「主机暂存」。")
-	}
-	if dt != "audio" && dt != "video" {
+	ext := strings.ToLower(strings.TrimSpace(outputExt))
+	if dt != "audio" && dt != "video" && dt != "merge" {
 		return errors.New("当前下载方式不支持直传；请改选「主机暂存」。")
 	}
-	if includeDanmaku {
-		return errors.New("包含弹幕需要本地生成并封装字幕，不支持直传；请改选「主机暂存」。")
+	if dt == "audio" && includeDanmaku {
+		return errors.New("仅音频模式不支持内嵌弹幕；请取消「包含弹幕」或改选「主机暂存」。")
 	}
-	if strings.EqualFold(strings.TrimSpace(outputExt), ".mkv") {
-		return errors.New("MKV 封装需要本地混流处理，不支持直传；请改选「主机暂存」。")
+	if dt == "audio" && ext == ".mkv" {
+		return errors.New("仅音频不支持 MKV 直传；请改选自动/M4A/FLAC 或改选「主机暂存」。")
 	}
-	return nil
+	if includeDanmaku && (ext == "" || ext == ".mp4") {
+		return errors.New("MP4 容器无法在单流直传中无损保留 ASS 弹幕（外挂 .ass 需双文件输出）；请改选「MKV 容器」以流式无损内嵌 danmaku 轨，或改选「主机暂存」。")
+	}
+	switch ext {
+	case "", ".mp4", ".mkv", ".m4a", ".flac":
+		return nil
+	default:
+		return errors.New("当前输出容器不支持直传；请改选 MP4/MKV 或改选「主机暂存」。")
+	}
 }

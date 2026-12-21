@@ -22,11 +22,11 @@ func (client *BiliClient) SimpleGET(rawURL string, params map[string]string) (*h
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return client.get(ctx, rawURL, params, false, "")
+	return client.get(ctx, rawURL, params, false, "", "")
 }
 
 func (client *BiliClient) StreamGET(ctx context.Context, rawURL string) (*http.Response, error) {
-	return client.get(ctx, rawURL, nil, true, "")
+	return client.get(ctx, rawURL, nil, true, "", "")
 }
 
 // StreamRangeGET fetches a byte range [start, end] (or [start, EOF) when end < 0).
@@ -39,10 +39,15 @@ func (client *BiliClient) StreamRangeGET(ctx context.Context, rawURL string, sta
 			rangeHeader = fmt.Sprintf("bytes=%d-", start)
 		}
 	}
-	return client.get(ctx, rawURL, nil, true, rangeHeader)
+	return client.get(ctx, rawURL, nil, true, rangeHeader, "")
 }
 
-func (client *BiliClient) get(ctx context.Context, rawURL string, params map[string]string, stream bool, rangeHeader string) (*http.Response, error) {
+// StreamRequest performs a streaming GET with optional Range and If-Range headers.
+func (client *BiliClient) StreamRequest(ctx context.Context, rawURL, rangeHeader, ifRangeHeader string) (*http.Response, error) {
+	return client.get(ctx, rawURL, nil, true, rangeHeader, ifRangeHeader)
+}
+
+func (client *BiliClient) get(ctx context.Context, rawURL string, params map[string]string, stream bool, rangeHeader, ifRangeHeader string) (*http.Response, error) {
 	target, err := url.Parse(rawURL)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil {
 		return nil, errors.New("下载链接必须为有效的 HTTP 或 HTTPS 地址")
@@ -61,6 +66,9 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 	request.Header = client.MakeHeader()
 	if rangeHeader != "" {
 		request.Header.Set("Range", rangeHeader)
+		if ifRangeHeader != "" {
+			request.Header.Set("If-Range", ifRangeHeader)
+		}
 	}
 	if !cookieHost(target.Hostname()) {
 		request.Header.Del("Cookie")
@@ -77,8 +85,9 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 		return nil, err
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		contentRange := response.Header.Get("Content-Range")
 		response.Body.Close()
-		return nil, &HTTPStatusError{Code: response.StatusCode}
+		return nil, &HTTPStatusError{Code: response.StatusCode, ContentRange: contentRange}
 	}
 	return response, nil
 }

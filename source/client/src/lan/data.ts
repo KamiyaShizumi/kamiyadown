@@ -7,6 +7,13 @@ export type LANInterface = {
     ip: string
     prefix: string
     loopback: boolean
+    macAddress?: string
+    networkName?: string
+    description?: string
+    connectionType?: 'wired' | 'wifi' | 'loopback' | 'virtual' | 'unknown'
+    rxLinkSpeedMbps?: number
+    txLinkSpeedMbps?: number
+    linkSpeedDisplay?: string
 }
 
 export type LANConfig = {
@@ -27,8 +34,16 @@ export type LANStatus = {
     tlsFingerprint?: string
     lastError?: string
     interfaces: LANInterface[]
+    activeInterface?: LANInterface
     stagingBytes: number
     stagingFiles: number
+    activeConnections: number
+    activeTransfers: number
+    activeDirect: number
+    activeStaged: number
+    maxConcurrentTransfers: number
+    transferStatus: string
+    updatedAt: string
 }
 
 export type LANClaim = {
@@ -43,6 +58,9 @@ export type LANClaim = {
     transferredBytes: number
     totalBytes: number
     resumable: boolean
+    recoverable: boolean
+    recoveryHint?: string
+    streamingMux?: boolean
     claimUrl?: string
     title?: string
     outputExt?: string
@@ -54,27 +72,63 @@ export type LANClaim = {
     statusReason?: string
 }
 
+export type DirectEligibility = {
+    ok: boolean
+    reason: string
+    streamingMux: boolean
+    suggestMkv?: boolean
+    notice?: string
+}
+
 export function checkDirectModeEligibility(
     downloadType: 'audio' | 'video' | 'merge',
     containerMode: string,
     includeDanmaku: boolean,
     outputExt?: string,
-): { ok: boolean; reason: string } {
-    if (downloadType === 'merge') {
-        return { ok: false, reason: '音视频合并需要完整文件经 FFmpeg 混流封装，不支持直传；请改选「主机暂存」。' }
+): DirectEligibility {
+    const ext = (outputExt || '').toLowerCase()
+    if (downloadType === 'audio' && includeDanmaku) {
+        return {
+            ok: false,
+            streamingMux: false,
+            reason: '仅音频模式不支持内嵌弹幕；请取消「包含弹幕」或改选「主机暂存」。',
+        }
     }
-    if (includeDanmaku) {
-        return { ok: false, reason: '包含弹幕需要本地生成并封装字幕，不支持直传；请改选「主机暂存」。' }
+    if (downloadType === 'audio' && (containerMode === 'mkv' || ext === '.mkv')) {
+        return {
+            ok: false,
+            streamingMux: false,
+            reason: '仅音频不支持 MKV 直传；请改选自动/MP4 容器，或改选「主机暂存」。',
+        }
     }
-    if (containerMode === 'mkv' || (outputExt || '').toLowerCase() === '.mkv') {
-        return { ok: false, reason: 'MKV 封装需要本地混流处理，不支持直传；请改选「主机暂存」。' }
+    if (includeDanmaku && (containerMode === 'mp4' || ext === '.mp4')) {
+        return {
+            ok: false,
+            streamingMux: true,
+            suggestMkv: true,
+            reason: 'MP4 容器无法在单流直传中无损保留 ASS 弹幕（外挂 .ass 需双文件输出）；请改选「MKV 容器」以流式无损内嵌 danmaku 轨，或改选「主机暂存」。',
+        }
     }
-    return { ok: true, reason: '' }
+    if (downloadType === 'merge' || includeDanmaku || containerMode === 'mkv' || ext === '.mkv') {
+        return {
+            ok: true,
+            streamingMux: true,
+            reason: '',
+            notice: '将使用 FFmpeg 有界缓冲流式封装（fMP4 / MKV）直传且不在主机留副本；流式封装不支持字节断点续传，中断后需从头重试或改选「主机暂存」。',
+        }
+    }
+    return {
+        ok: true,
+        streamingMux: false,
+        reason: '',
+        notice: '目标设备确认领取后主机才开始边下边传，不在主机留副本；上游支持 Range 时可安全断点续传。',
+    }
 }
 
-export async function getLANStatus(): Promise<LANStatus | null> {
+export async function getLANStatus(refresh = false): Promise<LANStatus | null> {
     try {
-        const res = await fetch('/api/lan/status', { signal: AbortSignal.timeout(5000) }).then(r => r.json()) as ResJSON<LANStatus>
+        const qs = refresh ? '?refresh=1' : ''
+        const res = await fetch(`/api/lan/status${qs}`, { signal: AbortSignal.timeout(5000) }).then(r => r.json()) as ResJSON<LANStatus>
         if (!res.success || !res.data || !res.data.config) return null
         return res.data
     } catch {

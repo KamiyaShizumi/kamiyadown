@@ -197,6 +197,9 @@ func mustInitTables() {
 	)`); err != nil {
 		log.Fatalln("create table lan_claim:", err)
 	}
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_task_id ON lan_claim(task_id)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_status_expires ON lan_claim(status, expires_at)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_delivery_stage ON task(delivery_mode, stage_status)`)
 
 	if _, err := util.GetCurrentFolder(db); err != nil {
 		log.Fatalln("util.GetCurrentFolder:", err)

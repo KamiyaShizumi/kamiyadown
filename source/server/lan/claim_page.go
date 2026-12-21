@@ -46,6 +46,7 @@ const claimPageHTML = `<!DOCTYPE html>
     <strong id="file-title"></strong>
     <p id="file-meta" class="meta"></p>
     <p id="status-reason" class="meta"></p>
+    <p id="recovery-hint" class="meta" hidden></p>
     <div class="row">
       <button id="confirm-btn" type="button" class="primary">确认领取并下载</button>
       <button id="refresh-btn" type="button">刷新状态</button>
@@ -63,11 +64,13 @@ const claimPageHTML = `<!DOCTYPE html>
   const fileTitle = document.getElementById('file-title');
   const fileMeta = document.getElementById('file-meta');
   const statusReason = document.getElementById('status-reason');
+  const recoveryHint = document.getElementById('recovery-hint');
   const confirmBtn = document.getElementById('confirm-btn');
   const refreshBtn = document.getElementById('refresh-btn');
   const transferBox = document.getElementById('transfer-box');
   let currentCode = '';
   let pollTimer = null;
+  let pollFailures = 0;
 
   function showErr(msg) {
     errBox.textContent = msg;
@@ -85,12 +88,30 @@ const claimPageHTML = `<!DOCTYPE html>
     currentCode = c.code;
     input.value = c.code;
     infoCard.hidden = false;
-    modeBadge.textContent = c.mode === 'direct' ? '直传模式（主机不留副本）' : '主机暂存模式（支持断点续传）';
+    if (c.mode === 'direct') {
+      modeBadge.textContent = c.streamingMux
+        ? '直传流式封装（主机不留副本 · 不支持断点续传）'
+        : '直传模式（主机不留副本）';
+    } else {
+      modeBadge.textContent = '主机暂存模式（支持断点续传）';
+    }
     fileTitle.textContent = c.title || ('任务 #' + c.taskId);
-    const parts = [c.outputExt ? c.outputExt.toUpperCase() : '', c.streamInfo || '', c.stageBytes > 0 ? formatSize(c.stageBytes) : '', '有效期至 ' + (c.expiresAt || '-')].filter(Boolean);
+    const parts = [
+      c.outputExt ? c.outputExt.toUpperCase() : '',
+      c.streamInfo || '',
+      c.stageBytes > 0 ? formatSize(c.stageBytes) : (c.totalBytes > 0 ? formatSize(c.totalBytes) : ''),
+      '有效期至 ' + (c.expiresAt || '-')
+    ].filter(Boolean);
     fileMeta.textContent = parts.join(' · ');
     statusReason.textContent = c.statusReason || '';
+    if (c.recoveryHint) {
+      recoveryHint.textContent = c.recoveryHint;
+      recoveryHint.hidden = false;
+    } else {
+      recoveryHint.hidden = true;
+    }
     confirmBtn.disabled = !c.canDownload;
+    confirmBtn.textContent = (c.status === 'interrupted' && c.recoverable) ? '重试下载' : '确认领取并下载';
     if (c.status === 'interrupted' || c.status === 'revoked' || c.status === 'expired') {
       showErr(c.lastError || c.statusReason || '领取状态已变更');
     } else {
@@ -101,6 +122,8 @@ const claimPageHTML = `<!DOCTYPE html>
   async function loadInfo(code) {
     if (!code) return;
     clearInterval(pollTimer);
+    pollTimer = null;
+    pollFailures = 0;
     transferBox.hidden = true;
     showErr('');
     try {
@@ -118,27 +141,48 @@ const claimPageHTML = `<!DOCTYPE html>
   }
 
   async function pollStatus() {
-    if (!currentCode) return;
+    if (!currentCode || document.hidden) return;
     try {
       const res = await fetch('/claim/api/status?code=' + encodeURIComponent(currentCode));
       const json = await res.json();
       if (!json.success || !json.data) return;
+      pollFailures = 0;
       const c = json.data;
       if (c.status === 'completed') {
         transferBox.hidden = false;
-        transferBox.textContent = '传输完成（共 ' + formatSize(c.transferredBytes || c.stageBytes) + '）。';
+        transferBox.textContent = '传输完成（共 ' + formatSize(c.transferredBytes || c.stageBytes || c.totalBytes) + '）。';
         clearInterval(pollTimer);
+        pollTimer = null;
       } else if (c.status === 'interrupted' || c.status === 'revoked' || c.status === 'expired') {
         transferBox.hidden = true;
         showErr(c.lastError || c.statusReason || '传输已中断');
         renderInfo(c);
         clearInterval(pollTimer);
+        pollTimer = null;
       } else if (c.status === 'streaming') {
         transferBox.hidden = false;
-        transferBox.textContent = '正在传输…';
+        const progress = c.totalBytes > 0
+          ? formatSize(c.transferredBytes) + ' / ' + formatSize(c.totalBytes)
+          : formatSize(c.transferredBytes);
+        transferBox.textContent = c.transferredBytes > 0 ? ('正在传输…（已发送 ' + progress + '）') : '正在传输…';
       }
-    } catch {}
+    } catch {
+      pollFailures++;
+      if (pollFailures >= 5) {
+        transferBox.hidden = true;
+        showErr('与主机连接多次中断，请点击「刷新状态」确认是否可恢复。');
+        clearInterval(pollTimer);
+        pollTimer = null;
+      } else {
+        transferBox.hidden = false;
+        transferBox.textContent = '与主机连接暂时波动，正在重试检查状态…（' + pollFailures + '/5）';
+      }
+    }
   }
+
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && currentCode && pollTimer) pollStatus();
+  });
 
   document.getElementById('lookup-form').addEventListener('submit', e => {
     e.preventDefault();
@@ -175,6 +219,8 @@ const claimPageHTML = `<!DOCTYPE html>
       document.body.appendChild(a);
       a.click();
       a.remove();
+      clearInterval(pollTimer);
+      pollFailures = 0;
       pollTimer = setInterval(pollStatus, 1000);
     } catch {
       showErr('确认请求失败，请重试');

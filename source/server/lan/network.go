@@ -3,16 +3,73 @@ package lan
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sort"
 	"strings"
 )
 
 type InterfaceOption struct {
-	Name     string `json:"name"`
-	IP       string `json:"ip"`
-	Prefix   string `json:"prefix"`
-	Loopback bool   `json:"loopback"`
+	Name             string  `json:"name"`
+	IP               string  `json:"ip"`
+	Prefix           string  `json:"prefix"`
+	Loopback         bool    `json:"loopback"`
+	MACAddress       string  `json:"macAddress"`
+	NetworkName      string  `json:"networkName"`
+	Description      string  `json:"description,omitempty"`
+	ConnectionType   string  `json:"connectionType"` // wired | wifi | loopback | virtual | unknown
+	RxLinkSpeedMbps  float64 `json:"rxLinkSpeedMbps,omitempty"`
+	TxLinkSpeedMbps  float64 `json:"txLinkSpeedMbps,omitempty"`
+	LinkSpeedDisplay string  `json:"linkSpeedDisplay"`
+}
+
+type interfaceMetadata struct {
+	NetworkName     string
+	Description     string
+	ConnectionType  string
+	RxLinkSpeedMbps float64
+	TxLinkSpeedMbps float64
+}
+
+// FormatMAC formats a hardware address as uppercase XX:XX:XX:XX:XX:XX, or "未知" when unavailable.
+func FormatMAC(hw net.HardwareAddr) string {
+	if len(hw) == 0 {
+		return "未知"
+	}
+	parts := make([]string, len(hw))
+	for i, b := range hw {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	return strings.Join(parts, ":")
+}
+
+func formatMbps(v float64) string {
+	if math.Abs(v-math.Round(v)) < 0.05 {
+		return fmt.Sprintf("%.0f Mbps", math.Round(v))
+	}
+	return fmt.Sprintf("%.1f Mbps", v)
+}
+
+// FormatLinkSpeed formats ONLY the actual negotiated physical link speed in Mbps.
+// Asymmetric Wi-Fi Rx/Tx link speeds are shown separately when they differ.
+func FormatLinkSpeed(rxMbps, txMbps float64) string {
+	if rxMbps < 0 {
+		rxMbps = 0
+	}
+	if txMbps < 0 {
+		txMbps = 0
+	}
+	if rxMbps > 0 && txMbps > 0 && math.Abs(rxMbps-txMbps) >= 0.5 {
+		return fmt.Sprintf("接收 %s / 发送 %s", formatMbps(rxMbps), formatMbps(txMbps))
+	}
+	v := rxMbps
+	if txMbps > v {
+		v = txMbps
+	}
+	if v <= 0 {
+		return "未知"
+	}
+	return formatMbps(v)
 }
 
 // IsRFC1918 returns true only for IPv4 private addresses (10/8, 172.16/12, 192.168/16).
@@ -49,6 +106,8 @@ func ListPrivateInterfaces() ([]InterfaceOption, error) {
 		if addrErr != nil {
 			continue
 		}
+		var meta interfaceMetadata
+		metaLoaded := false
 		for _, a := range addrs {
 			ipNet, ok := a.(*net.IPNet)
 			if !ok {
@@ -66,21 +125,57 @@ func ListPrivateInterfaces() ([]InterfaceOption, error) {
 				continue
 			}
 			seen[ipStr] = true
+			if !metaLoaded {
+				meta = inspectInterfaceMetadata(iface)
+				metaLoaded = true
+			}
+			connType := meta.ConnectionType
+			if connType == "" {
+				if v4.IsLoopback() {
+					connType = "loopback"
+				} else {
+					connType = "unknown"
+				}
+			}
+			netName := strings.TrimSpace(meta.NetworkName)
+			if netName == "" {
+				if v4.IsLoopback() {
+					netName = "本机回环"
+				} else {
+					netName = "未知"
+				}
+			}
+			rx := meta.RxLinkSpeedMbps
+			tx := meta.TxLinkSpeedMbps
+			if v4.IsLoopback() || connType == "loopback" {
+				rx, tx = 0, 0
+			}
 			ones, _ := ipNet.Mask.Size()
 			out = append(out, InterfaceOption{
-				Name:     iface.Name,
-				IP:       ipStr,
-				Prefix:   fmt.Sprintf("%s/%d", ipStr, ones),
-				Loopback: v4.IsLoopback(),
+				Name:             iface.Name,
+				IP:               ipStr,
+				Prefix:           fmt.Sprintf("%s/%d", ipStr, ones),
+				Loopback:         v4.IsLoopback(),
+				MACAddress:       FormatMAC(iface.HardwareAddr),
+				NetworkName:      netName,
+				Description:      strings.TrimSpace(meta.Description),
+				ConnectionType:   connType,
+				RxLinkSpeedMbps:  rx,
+				TxLinkSpeedMbps:  tx,
+				LinkSpeedDisplay: FormatLinkSpeed(rx, tx),
 			})
 		}
 	}
 	if !seen["127.0.0.1"] {
 		out = append(out, InterfaceOption{
-			Name:     "Loopback",
-			IP:       "127.0.0.1",
-			Prefix:   "127.0.0.1/8",
-			Loopback: true,
+			Name:             "Loopback",
+			IP:               "127.0.0.1",
+			Prefix:           "127.0.0.1/8",
+			Loopback:         true,
+			MACAddress:       "未知",
+			NetworkName:      "本机回环",
+			ConnectionType:   "loopback",
+			LinkSpeedDisplay: "未知",
 		})
 	}
 	sort.Slice(out, func(i, j int) bool {

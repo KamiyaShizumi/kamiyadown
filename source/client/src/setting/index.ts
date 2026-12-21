@@ -5,10 +5,10 @@ import { getFields, saveFields, getStartup, setStartup, StartupStatus } from './
 import { appearance, setAppearance, Appearance } from '../theme'
 import { Icon, IconName } from '../icons'
 import { PageHeading, confirmAction } from '../view'
-import { cleanLANStage, getLANStatus, LANInterface, saveLANConfig } from '../lan/data'
+import { cleanLANStage, getLANStatus, LANInterface, LANStatus, saveLANConfig } from '../lan/data'
 import { formatBytes } from '../task/transfer'
 
-const { a, button, div, fieldset, h2, input, label, legend, p, span, form, select, option } = van.tags
+const { a, button, dd, div, dl, dt, fieldset, h2, input, label, legend, p, span, form, select, option } = van.tags
 
 export type Fields = {
     download_folder: string
@@ -49,6 +49,8 @@ export class SettingRoute {
     lanClaimBaseUrl = van.state('')
     lanTlsFingerprint = van.state('')
     lanInterfaces = van.state<LANInterface[]>([])
+    lanStatus = van.state<LANStatus | null>(null)
+    lanRefreshing = van.state(false)
     lanStagingBytes = van.state(0)
     lanStagingFiles = van.state(0)
     lanBusy = van.state(false)
@@ -105,23 +107,34 @@ export class SettingRoute {
         ])
     }
 
-    async loadLAN() {
-        const st = await getLANStatus()
-        if (!st) return
-        this.lanEnabled.val = st.config.enabled
+    private applyLANStatus(st: LANStatus, updateForm = true) {
+        this.lanStatus.val = st
         this.lanInterfaces.val = st.interfaces || []
-        this.lanBindIp.val = st.config.bindIp || (st.interfaces?.[0]?.ip || '127.0.0.1')
-        this.lanPort.val = String(st.config.port || 8099)
-        this.lanUseTls.val = Boolean(st.config.useTls)
-        this.lanStageTtlHours.val = String(st.config.stageTtlHours || 24)
-        this.lanStageMaxMb.val = String(st.config.stageMaxMb || 2048)
-        this.lanClaimTtlMinutes.val = String(st.config.claimTtlMinutes || 30)
         this.lanRunning.val = st.running
         this.lanClaimBaseUrl.val = st.claimBaseUrl || ''
         this.lanTlsFingerprint.val = st.tlsFingerprint || ''
         this.lanStagingBytes.val = st.stagingBytes || 0
         this.lanStagingFiles.val = st.stagingFiles || 0
+        if (updateForm) {
+            this.lanEnabled.val = st.config.enabled
+            this.lanBindIp.val = st.config.bindIp || this.lanBindIp.val || (st.interfaces?.[0]?.ip || '127.0.0.1')
+            this.lanPort.val = String(st.config.port || 8099)
+            this.lanUseTls.val = Boolean(st.config.useTls)
+            this.lanStageTtlHours.val = String(st.config.stageTtlHours || 24)
+            this.lanStageMaxMb.val = String(st.config.stageMaxMb || 2048)
+            this.lanClaimTtlMinutes.val = String(st.config.claimTtlMinutes || 30)
+        }
         if (st.lastError) this.lanError.val = st.lastError
+    }
+
+    async loadLAN(refresh = false) {
+        if (refresh) this.lanRefreshing.val = true
+        try {
+            const st = await getLANStatus(refresh)
+            if (st) this.applyLANStatus(st, !refresh)
+        } finally {
+            if (refresh) this.lanRefreshing.val = false
+        }
     }
 
     async loadStartup() {
@@ -296,22 +309,82 @@ export class SettingRoute {
         )
     }
 
-    LANSection() {
-        const applyStatus = (st: NonNullable<Awaited<ReturnType<typeof getLANStatus>>>) => {
-            this.lanEnabled.val = st.config.enabled
-            this.lanBindIp.val = st.config.bindIp || this.lanBindIp.val
-            this.lanPort.val = String(st.config.port || 8099)
-            this.lanUseTls.val = Boolean(st.config.useTls)
-            this.lanStageTtlHours.val = String(st.config.stageTtlHours || 24)
-            this.lanStageMaxMb.val = String(st.config.stageMaxMb || 2048)
-            this.lanClaimTtlMinutes.val = String(st.config.claimTtlMinutes || 30)
-            this.lanInterfaces.val = st.interfaces || this.lanInterfaces.val
-            this.lanRunning.val = st.running
-            this.lanClaimBaseUrl.val = st.claimBaseUrl || ''
-            this.lanTlsFingerprint.val = st.tlsFingerprint || ''
-            this.lanStagingBytes.val = st.stagingBytes || 0
-            this.lanStagingFiles.val = st.stagingFiles || 0
+    private formatUpdatedAt(iso?: string): string {
+        if (!iso) return '未读取'
+        const d = new Date(iso)
+        if (Number.isNaN(d.getTime())) return iso
+        return d.toLocaleTimeString('zh-CN', { hour12: false })
+    }
+
+    private formatInterfaceName(iface?: LANInterface): string {
+        if (!iface) return '未知'
+        if (iface.connectionType === 'loopback' || iface.loopback) return '本机回环'
+        if (iface.connectionType === 'wifi') {
+            return iface.networkName && iface.networkName !== '未知'
+                ? `${iface.networkName}（${iface.name}）`
+                : `未知（${iface.name}）`
         }
+        const label = iface.networkName && iface.networkName !== '未知' ? iface.networkName : iface.name
+        if (iface.description && iface.description !== label) {
+            return `${label}（${iface.description}）`
+        }
+        return label || '未知'
+    }
+
+    private LANInfoPanel() {
+        const infoRow = (key: string, value: () => string, mono = false) =>
+            div({ class: 'lan-info-item' },
+                dt({ class: 'lan-info-label' }, key),
+                dd({ class: mono ? 'lan-info-value is-mono' : 'lan-info-value' }, value),
+            )
+        const activeIface = (): LANInterface | undefined => {
+            const st = this.lanStatus.val
+            if (!st) return undefined
+            const targetIp = st.running && st.boundAddr ? st.boundAddr.split(':')[0] : this.lanBindIp.val
+            return st.interfaces?.find(i => i.ip === targetIp) || st.activeInterface || st.interfaces?.[0]
+        }
+        return div({ class: 'lan-info-panel', 'aria-label': '本机局域网信息' },
+            div({ class: 'lan-info-head' },
+                div(
+                    span({ class: 'setting-label' }, '本机局域网信息'),
+                    p({ class: 'lan-info-meta' }, () => `仅本机管理页可见 · 最后更新：${this.formatUpdatedAt(this.lanStatus.val?.updatedAt)}`),
+                ),
+                button({
+                    type: 'button',
+                    class: 'btn btn-secondary btn-sm lan-refresh-btn',
+                    disabled: this.lanRefreshing,
+                    onclick: () => this.loadLAN(true),
+                }, () => this.lanRefreshing.val ? '刷新中…' : '刷新状态'),
+            ),
+            dl({ class: 'lan-info-grid' },
+                infoRow('监听状态', () => {
+                    const st = this.lanStatus.val
+                    if (!st) return '未读取'
+                    if (st.running) return `已启用（运行中）`
+                    return st.lastError ? `已关闭（${st.lastError}）` : '已关闭'
+                }),
+                infoRow('网卡 / 网络名称', () => this.formatInterfaceName(activeIface())),
+                infoRow('MAC 地址', () => activeIface()?.macAddress || '未知', true),
+                infoRow('本机 IPv4', () => activeIface()?.prefix || activeIface()?.ip || this.lanBindIp.val || '未知', true),
+                infoRow('监听端口与连接地址', () => {
+                    const st = this.lanStatus.val
+                    if (st?.running && st.claimBaseUrl) {
+                        return `端口 ${st.config.port} · ${st.claimBaseUrl}/claim`
+                    }
+                    return '未监听'
+                }, true),
+                infoRow('协商链路速率 (Link Speed)', () => activeIface()?.linkSpeedDisplay || '未知', true),
+                infoRow('连接数与传输状态', () => {
+                    const st = this.lanStatus.val
+                    if (!st) return '未知'
+                    return `连接 ${st.activeConnections ?? 0} · 传输 ${st.activeTransfers ?? 0}/${st.maxConcurrentTransfers ?? 6} · ${st.transferStatus || '未启用'}`
+                }),
+                infoRow('主机暂存空间', () => `${formatBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`),
+            ),
+        )
+    }
+
+    LANSection() {
         return div({ class: 'settings-section' }, h2('局域网托管'),
             form({ class: 'setting-panel', onsubmit: async event => {
                 event.preventDefault()
@@ -329,7 +402,7 @@ export class SettingRoute {
                         stageMaxMb: Number(this.lanStageMaxMb.val) || 2048,
                         claimTtlMinutes: Number(this.lanClaimTtlMinutes.val) || 30,
                     })
-                    applyStatus(st)
+                    this.applyLANStatus(st)
                     this.lanMessage.val = st.running
                         ? `局域网托管已开启：${st.claimBaseUrl}`
                         : '局域网托管已关闭，未监听任何局域网端口。'
@@ -428,7 +501,7 @@ export class SettingRoute {
                             this.lanError.val = ''
                             try {
                                 const res = await cleanLANStage(0)
-                                if (res.status) applyStatus(res.status)
+                                if (res.status) this.applyLANStatus(res.status)
                                 this.lanMessage.val = res.message
                             } catch (err) {
                                 this.lanError.val = err instanceof Error ? err.message : '清理失败'
@@ -438,6 +511,7 @@ export class SettingRoute {
                         },
                     }, '清理过期暂存'),
                 ),
+                this.LANInfoPanel(),
                 p({ class: 'setting-description lan-status-summary', role: 'status' }, () => {
                     const base = this.lanRunning.val
                         ? `运行中：${this.lanClaimBaseUrl.val}${this.lanTlsFingerprint.val ? ` · TLS 指纹 ${this.lanTlsFingerprint.val.slice(0, 23)}…` : ''}`

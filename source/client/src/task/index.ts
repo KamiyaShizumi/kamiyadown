@@ -84,6 +84,7 @@ export class TaskRoute {
     lanClaims = van.state<Record<number, LANClaim[]>>({})
     openClaimTaskId = van.state<number | null>(null)
     lanActionBusy = van.state(false)
+    private lastClaimPollAt = 0
     failedCount = van.derive(() => this.tasks.val.filter(t => t.state.val === 'error').length)
     filtered = van.derive(() => this.tasks.val.filter(task => {
         const matchesStatus = this.filter.val === 'all' || (this.filter.val === 'active' ? ['waiting', 'running'].includes(task.state.val) : task.state.val === this.filter.val)
@@ -328,6 +329,14 @@ export class TaskRoute {
             if (additions.length) this.tasks.val = additions.reverse().concat(this.tasks.val)
             this.totalSpeed.val = totalSpeed
             this.downloadCount.val = count
+            const hasActiveLAN = this.lanRunning.val && this.tasks.val.some(t =>
+                (t.deliveryMode === 'direct' || t.deliveryMode === 'staged') &&
+                ['waiting', 'running'].includes(t.state.val),
+            )
+            if (hasActiveLAN && Date.now() - this.lastClaimPollAt >= 2000) {
+                this.lastClaimPollAt = Date.now()
+                listLANClaims(0).then(c => { if (version === this.generation && this.active()) this.syncClaims(c) })
+            }
         } catch {
             if (version === this.generation) {
                 this.pollError.val = '进度暂时无法更新，请检查应用是否仍在运行。'

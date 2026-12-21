@@ -129,7 +129,9 @@ export class ParseModalComp implements VanComponent {
         getLANStatus().then(st => {
             const running = Boolean(st?.running)
             this.lanRunning.val = running
-            if (!running && this.deliveryMode.val !== 'local') {
+            if (running) {
+                this.deliveryMode.val = 'staged'
+            } else {
                 this.deliveryMode.val = 'local'
             }
         })
@@ -456,9 +458,9 @@ export class ParseModalComp implements VanComponent {
                     value: this.deliveryMode,
                     onchange: event => { this.deliveryMode.val = (event.target as HTMLSelectElement).value as DeliveryMode },
                 },
-                    option({ value: 'local' }, '本机保存（默认）'),
-                    option({ value: 'staged' }, '主机暂存（下载一次 · 支持续传与局域网领取）'),
-                    option({ value: 'direct' }, '直传（确认领取后边下边传 · 主机不留副本）'),
+                    option({ value: 'staged' }, '主机暂存（LAN 默认 · 下载合并完成后传输，支持断点续传）'),
+                    option({ value: 'direct' }, '直传（确认领取后边下边传 · 支持流式封装，主机不留副本）'),
+                    option({ value: 'local' }, '仅本机保存（不生成局域网领取）'),
                 ),
                 () => {
                     if (this.deliveryMode.val === 'direct') {
@@ -466,17 +468,24 @@ export class ParseModalComp implements VanComponent {
                         if (!chk.ok) {
                             return div({ class: 'direct-mode-blocker', role: 'alert' },
                                 p(chk.reason),
-                                button({
-                                    type: 'button',
-                                    class: 'btn btn-secondary btn-sm switch-to-staged-btn',
-                                    onclick: () => { this.deliveryMode.val = 'staged' },
-                                }, '改选「主机暂存」'),
+                                div({ class: 'direct-mode-actions' },
+                                    chk.suggestMkv ? button({
+                                        type: 'button',
+                                        class: 'btn btn-secondary btn-sm switch-to-mkv-btn',
+                                        onclick: () => { this.containerMode.val = 'mkv' },
+                                    }, '改选「MKV 容器」') : '',
+                                    button({
+                                        type: 'button',
+                                        class: 'btn btn-secondary btn-sm switch-to-staged-btn',
+                                        onclick: () => { this.deliveryMode.val = 'staged' },
+                                    }, '改选「主机暂存」'),
+                                ),
                             )
                         }
-                        return p({ class: 'field-help' }, '目标设备确认领取后主机才开始拉取并边下边传，不在主机保留完整副本。')
+                        return p({ class: 'field-help direct-mode-notice' }, chk.notice || '')
                     }
                     if (this.deliveryMode.val === 'staged') {
-                        return p({ class: 'field-help' }, '队列后台下载一次并保存在主机暂存区，本机保存与局域网领取共享同一成品。')
+                        return p({ class: 'field-help' }, '队列后台下载并合并一次，保存在主机暂存区，本机保存与局域网领取共享同一成品并支持断点续传。')
                     }
                     return ''
                 },

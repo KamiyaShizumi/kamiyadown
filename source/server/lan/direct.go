@@ -11,13 +11,26 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"kamiyadown/bilibili"
+	"kamiyadown/danmaku"
 	"kamiyadown/task"
 )
 
-const DirectBufferBytes = 64 * 1024
+const (
+	// DirectBufferBytes is the bounded per-stream copy buffer size (pooled via sync.Pool).
+	DirectBufferBytes = 256 * 1024
+
+	directFlushInterval    = 100 * time.Millisecond
+	directDeadlineInterval = time.Second
+)
+
+var (
+	directWriteTimeout = 30 * time.Second
+	directRetryBackoff = 150 * time.Millisecond
+)
 
 var directBufferPool = sync.Pool{
 	New: func() any {
@@ -27,11 +40,55 @@ var directBufferPool = sync.Pool{
 }
 
 type DirectSource struct {
-	PrimaryURL   string
-	BackupURLs   []string
-	Filename     string
-	ContentType  string
-	RegisteredAt time.Time
+	PrimaryURL      string
+	BackupURLs      []string
+	VideoURL        string
+	VideoBackupURLs []string
+	AudioURL        string
+	AudioBackupURLs []string
+	DownloadType    string
+	OutputExt       string
+	IncludeDanmaku  bool
+	Bvid            string
+	Cid             int
+	Duration        int
+	VideoWidth      int
+	VideoHeight     int
+	Owner           string
+	Filename        string
+	ContentType     string
+	RegisteredAt    time.Time
+
+	// Observed metadata for single-stream Range / If-Range safety validation.
+	ETag           string
+	LastModified   string
+	TotalBytes     int64
+	KnownResumable *bool
+
+	// Optional hook for deterministic offline danmaku tests (nil in production -> danmaku.FetchAll).
+	DanmakuFetcher func(ctx context.Context, client *bilibili.BiliClient) ([]danmaku.Elem, danmaku.FetchStats, error)
+}
+
+func (s DirectSource) primaryAndBackups() []string {
+	urls := make([]string, 0, 1+len(s.BackupURLs))
+	if u := strings.TrimSpace(s.PrimaryURL); u != "" {
+		urls = append(urls, u)
+	}
+	for _, u := range s.BackupURLs {
+		if t := strings.TrimSpace(u); t != "" {
+			urls = append(urls, t)
+		}
+	}
+	if len(urls) == 0 {
+		if s.DownloadType == "video" && strings.TrimSpace(s.VideoURL) != "" {
+			urls = append(urls, strings.TrimSpace(s.VideoURL))
+			urls = append(urls, s.VideoBackupURLs...)
+		} else if strings.TrimSpace(s.AudioURL) != "" {
+			urls = append(urls, strings.TrimSpace(s.AudioURL))
+			urls = append(urls, s.AudioBackupURLs...)
+		}
+	}
+	return urls
 }
 
 func parseSingleByteRange(header string) (hasRange bool, start, end int64, err error) {
@@ -69,8 +126,191 @@ func parseSingleByteRange(header string) (hasRange bool, start, end int64, err e
 	return true, start, end, nil
 }
 
+func parseContentRange(header string) (start, end, total int64, ok bool) {
+	header = strings.TrimSpace(header)
+	if !strings.HasPrefix(strings.ToLower(header), "bytes ") {
+		return 0, 0, -1, false
+	}
+	rest := strings.TrimSpace(header[6:])
+	slash := strings.IndexByte(rest, '/')
+	if slash < 0 {
+		return 0, 0, -1, false
+	}
+	rangePart := strings.TrimSpace(rest[:slash])
+	totalPart := strings.TrimSpace(rest[slash+1:])
+	if totalPart == "*" {
+		total = -1
+	} else {
+		parsedTotal, err := strconv.ParseInt(totalPart, 10, 64)
+		if err != nil || parsedTotal < 0 {
+			return 0, 0, -1, false
+		}
+		total = parsedTotal
+	}
+	dash := strings.IndexByte(rangePart, '-')
+	if dash < 0 {
+		return 0, 0, -1, false
+	}
+	s, serr := strconv.ParseInt(strings.TrimSpace(rangePart[:dash]), 10, 64)
+	e, eerr := strconv.ParseInt(strings.TrimSpace(rangePart[dash+1:]), 10, 64)
+	if serr != nil || eerr != nil || s < 0 || e < s {
+		return 0, 0, -1, false
+	}
+	return s, e, total, true
+}
+
+func isTerminalAuthStatus(code int) bool {
+	return code == http.StatusUnauthorized || code == http.StatusForbidden || code == http.StatusNotFound || code == http.StatusGone
+}
+
+func isRetryableUpstreamError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var stErr *bilibili.HTTPStatusError
+	if errors.As(err, &stErr) {
+		return stErr.Code >= 500 || stErr.Code == http.StatusTooManyRequests
+	}
+	return true
+}
+
+func openUpstreamWithRetry(ctx context.Context, client *bilibili.BiliClient, urls []string, rangeHeader, ifRangeHeader string) (*http.Response, error) {
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			timer := time.NewTimer(directRetryBackoff)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		retryable := false
+		for _, u := range urls {
+			resp, err := client.StreamRequest(ctx, u, rangeHeader, ifRangeHeader)
+			if err == nil {
+				return resp, nil
+			}
+			lastErr = err
+			var stErr *bilibili.HTTPStatusError
+			if errors.As(err, &stErr) && (stErr.Code == http.StatusRequestedRangeNotSatisfiable || isTerminalAuthStatus(stErr.Code)) {
+				if stErr.Code == http.StatusRequestedRangeNotSatisfiable {
+					return nil, err
+				}
+				// Try backup URLs for 401/403/404/410, but don't sleep-retry if all are terminal.
+				continue
+			}
+			if isRetryableUpstreamError(err) {
+				retryable = true
+			}
+		}
+		if !retryable {
+			break
+		}
+	}
+	return nil, lastErr
+}
+
+func isStrongETag(etag string) bool {
+	etag = strings.TrimSpace(etag)
+	return etag != "" && !strings.HasPrefix(etag, "W/")
+}
+
+func copyWithBackpressure(
+	ctx context.Context,
+	w http.ResponseWriter,
+	src io.Reader,
+	firstChunk []byte,
+	onBytes func(int64),
+) (int64, error) {
+	bufPtr := directBufferPool.Get().(*[]byte)
+	defer directBufferPool.Put(bufPtr)
+	buf := *bufPtr
+
+	rc := http.NewResponseController(w)
+	setDeadline := func() {
+		if directWriteTimeout > 0 {
+			_ = rc.SetWriteDeadline(time.Now().Add(directWriteTimeout))
+		}
+	}
+	clearDeadline := func() {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+	defer clearDeadline()
+
+	flusher, canFlush := w.(http.Flusher)
+	var written int64
+	var lastFlush time.Time
+	var lastDeadline time.Time
+	flushedFirst := false
+
+	writeChunk := func(chunk []byte) error {
+		now := time.Now()
+		if lastDeadline.IsZero() || now.Sub(lastDeadline) >= directDeadlineInterval {
+			setDeadline()
+			lastDeadline = now
+		}
+		wn, werr := w.Write(chunk)
+		if wn > 0 {
+			written += int64(wn)
+			if onBytes != nil {
+				onBytes(written)
+			}
+		}
+		if werr != nil {
+			return werr
+		}
+		if wn != len(chunk) {
+			return io.ErrShortWrite
+		}
+		if canFlush && (!flushedFirst || now.Sub(lastFlush) >= directFlushInterval) {
+			flusher.Flush()
+			flushedFirst = true
+			lastFlush = now
+		}
+		return nil
+	}
+
+	if len(firstChunk) > 0 {
+		if err := writeChunk(firstChunk); err != nil {
+			return written, err
+		}
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return written, ctx.Err()
+		}
+		n, rerr := src.Read(buf)
+		if n > 0 {
+			if werr := writeChunk(buf[:n]); werr != nil {
+				return written, werr
+			}
+		}
+		if rerr != nil {
+			if rerr == io.EOF {
+				return written, nil
+			}
+			return written, rerr
+		}
+	}
+}
+
+func isClaimOrTaskRevoked(db *sql.DB, code string, taskID int64) bool {
+	if GlobalManager.WasTaskCanceled(taskID) {
+		return true
+	}
+	var status string
+	if err := db.QueryRow(`SELECT status FROM lan_claim WHERE code = ?`, code).Scan(&status); err == nil && status == "revoked" {
+		return true
+	}
+	return false
+}
+
 // StreamDirect proxies bytes directly from the authorized upstream source to the claiming peer
-// using a bounded 64 KiB buffer without creating any full file copy on the host disk.
+// using a bounded buffer without creating any full file copy on the host disk.
+// When the task requires merging video+audio and/or embedded ASS danmaku, it delegates to streamDirectMux.
 func StreamDirect(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -79,23 +319,39 @@ func StreamDirect(
 	taskID int64,
 	code string,
 	src DirectSource,
+	counter *atomic.Int64,
 ) {
-	hasRange, reqStart, reqEnd, rErr := parseSingleByteRange(r.Header.Get("Range"))
+	if DirectNeedsMux(src.DownloadType, src.OutputExt, src.IncludeDanmaku) {
+		streamDirectMux(w, r, client, db, taskID, code, src, counter)
+		return
+	}
+
+	if r.Method == http.MethodHead {
+		http.Error(w, "直传模式不支持 HEAD 探测拉流，请使用 GET 下载", http.StatusMethodNotAllowed)
+		return
+	}
+
+	hasRange, reqStart, _, rErr := parseSingleByteRange(r.Header.Get("Range"))
 	if rErr != nil {
 		http.Error(w, "无效的 Range 请求", http.StatusRequestedRangeNotSatisfiable)
 		return
 	}
-
-	upCtx, upCancel := context.WithCancel(r.Context())
-	defer upCancel()
-	GlobalManager.RegisterActiveStream(code, taskID, upCancel)
-	defer GlobalManager.UnregisterActiveStream(code, taskID)
-
-	urls := make([]string, 0, 1+len(src.BackupURLs))
-	if strings.TrimSpace(src.PrimaryURL) != "" {
-		urls = append(urls, src.PrimaryURL)
+	rangeHeader := ""
+	ifRangeHeader := ""
+	if hasRange {
+		rangeHeader = strings.TrimSpace(r.Header.Get("Range"))
+		if reqIfRange := strings.TrimSpace(r.Header.Get("If-Range")); reqIfRange != "" {
+			ifRangeHeader = reqIfRange
+		} else if reqStart > 0 {
+			if isStrongETag(src.ETag) {
+				ifRangeHeader = src.ETag
+			} else if src.LastModified != "" {
+				ifRangeHeader = src.LastModified
+			}
+		}
 	}
-	urls = append(urls, src.BackupURLs...)
+
+	urls := src.primaryAndBackups()
 	if len(urls) == 0 {
 		UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, "直传来源地址为空")
 		_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, "直传来源地址为空")
@@ -103,30 +359,44 @@ func StreamDirect(
 		return
 	}
 
-	var resp *http.Response
-	var lastErr error
-	for _, u := range urls {
-		if hasRange {
-			resp, lastErr = client.StreamRangeGET(upCtx, u, reqStart, reqEnd)
-		} else {
-			resp, lastErr = client.StreamGET(upCtx, u)
-		}
-		if lastErr == nil {
-			break
-		}
-	}
+	upCtx := r.Context()
+	resp, lastErr := openUpstreamWithRetry(upCtx, client, urls, rangeHeader, ifRangeHeader)
 	if lastErr != nil || resp == nil {
+		var stErr *bilibili.HTTPStatusError
+		if errors.As(lastErr, &stErr) {
+			if stErr.Code == http.StatusRequestedRangeNotSatisfiable {
+				if stErr.ContentRange != "" {
+					w.Header().Set("Content-Range", stErr.ContentRange)
+				}
+				http.Error(w, "请求字节范围超出文件大小", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			if isTerminalAuthStatus(stErr.Code) {
+				GlobalManager.RemoveDirectSource(taskID)
+				msg := fmt.Sprintf("上游授权链接已失效（HTTP %d），无法续传，请重新解析并创建任务", stErr.Code)
+				UpdateClaimTransfer(db, code, "interrupted", 0, src.TotalBytes, false, msg)
+				_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
+				if stErr.Code == http.StatusNotFound || stErr.Code == http.StatusGone {
+					http.Error(w, msg, http.StatusGone)
+				} else {
+					http.Error(w, msg, http.StatusBadGateway)
+				}
+				return
+			}
+		}
 		msg := "无法连接上游媒体源"
 		if lastErr != nil {
 			msg = fmt.Sprintf("直传连接上游失败：%v", lastErr)
 		}
-		UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, msg)
+		UpdateClaimTransfer(db, code, "interrupted", 0, src.TotalBytes, src.KnownResumable != nil && *src.KnownResumable, msg)
 		_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
 		http.Error(w, msg, http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
 
+	respETag := strings.TrimSpace(resp.Header.Get("ETag"))
+	respLastMod := strings.TrimSpace(resp.Header.Get("Last-Modified"))
 	acceptRanges := strings.ToLower(resp.Header.Get("Accept-Ranges"))
 	upstreamResumable := strings.Contains(acceptRanges, "bytes") || resp.StatusCode == http.StatusPartialContent
 
@@ -135,16 +405,45 @@ func StreamDirect(
 		expectedBytes = resp.ContentLength
 	}
 	totalBytes := expectedBytes
-	if cr := resp.Header.Get("Content-Range"); cr != "" {
-		if slash := strings.LastIndexByte(cr, '/'); slash >= 0 {
-			if parsedTotal, perr := strconv.ParseInt(strings.TrimSpace(cr[slash+1:]), 10, 64); perr == nil && parsedTotal > 0 {
-				totalBytes = parsedTotal
+	actualStart := int64(0)
+
+	if hasRange && resp.StatusCode == http.StatusPartialContent {
+		s, _, tot, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || s != reqStart {
+			msg := "上游返回了不匹配的 Range 响应，无法安全断点续传，请从头重新下载"
+			UpdateClaimTransfer(db, code, "interrupted", 0, src.TotalBytes, false, msg)
+			http.Error(w, msg, http.StatusPreconditionFailed)
+			return
+		}
+		actualStart = s
+		if tot > 0 {
+			totalBytes = tot
+		}
+		// Detect upstream content mutation before splicing resumed bytes.
+		if reqStart > 0 {
+			etagChanged := isStrongETag(src.ETag) && isStrongETag(respETag) && src.ETag != respETag
+			totalChanged := src.TotalBytes > 0 && totalBytes > 0 && src.TotalBytes != totalBytes
+			if etagChanged || totalChanged {
+				msg := "上游媒体内容已变更，无法安全断点续传，请从头重新下载"
+				GlobalManager.UpdateDirectSourceMeta(taskID, respETag, respLastMod, totalBytes, upstreamResumable)
+				UpdateClaimTransfer(db, code, "interrupted", 0, totalBytes, false, msg)
+				http.Error(w, msg, http.StatusPreconditionFailed)
+				return
 			}
 		}
+	} else if hasRange && reqStart > 0 && resp.StatusCode == http.StatusOK {
+		// Upstream ignored Range and returned the full representation from byte 0.
+		upstreamResumable = false
+		actualStart = 0
 	}
 
+	GlobalManager.UpdateDirectSourceMeta(taskID, respETag, respLastMod, totalBytes, upstreamResumable)
+
 	_ = task.UpdateTaskStatusAndStage(db, taskID, "running", "streaming", 0, "")
-	UpdateClaimTransfer(db, code, "streaming", 0, totalBytes, upstreamResumable, "")
+	UpdateClaimTransfer(db, code, "streaming", actualStart, totalBytes, upstreamResumable, "")
+	if counter != nil {
+		counter.Store(actualStart)
+	}
 
 	contentType := src.ContentType
 	if contentType == "" {
@@ -157,6 +456,12 @@ func StreamDirect(
 	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(src.Filename)))
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Cache-Control", "no-store")
+	if respETag != "" {
+		w.Header().Set("ETag", respETag)
+	}
+	if respLastMod != "" {
+		w.Header().Set("Last-Modified", respLastMod)
+	}
 	if expectedBytes >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(expectedBytes, 10))
 	}
@@ -174,57 +479,34 @@ func StreamDirect(
 		w.WriteHeader(http.StatusOK)
 	}
 
-	bufPtr := directBufferPool.Get().(*[]byte)
-	defer directBufferPool.Put(bufPtr)
-	buf := *bufPtr
-
-	flusher, canFlush := w.(http.Flusher)
-	var written int64
-	var copyErr error
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			wn, werr := w.Write(buf[:n])
-			written += int64(wn)
-			if canFlush {
-				flusher.Flush()
-			}
-			if werr != nil {
-				copyErr = werr
-				break
-			}
-			if wn != n {
-				copyErr = io.ErrShortWrite
-				break
-			}
+	written, copyErr := copyWithBackpressure(upCtx, w, resp.Body, nil, func(n int64) {
+		if counter != nil {
+			counter.Store(actualStart + n)
 		}
-		if rerr != nil {
-			if rerr != io.EOF {
-				copyErr = rerr
-			}
-			break
-		}
-	}
+	})
+	totalTransferred := actualStart + written
 
 	if copyErr == nil && (expectedBytes < 0 || written == expectedBytes) && upCtx.Err() == nil {
-		UpdateClaimTransfer(db, code, "completed", written, totalBytes, upstreamResumable, "")
+		if hasRange && totalBytes > 0 && totalTransferred < totalBytes {
+			// Clean intermediate Range chunk: remain confirmed/resumable for subsequent chunks.
+			UpdateClaimTransfer(db, code, "confirmed", totalTransferred, totalBytes, true, "")
+			return
+		}
+		UpdateClaimTransfer(db, code, "completed", totalTransferred, totalBytes, upstreamResumable, "")
 		_ = task.UpdateTaskStatusAndStage(db, taskID, "done", "completed", 0, "")
 		return
 	}
 
-	// Interrupted / canceled / short write: release upstream immediately (via deferred upCancel & Body.Close).
-	claimRow, _ := GetClaimByCode(db, code, "")
-	wasRevoked := (claimRow != nil && claimRow.Status == "revoked") || GlobalManager.WasTaskCanceled(taskID)
-	if wasRevoked {
-		msg := fmt.Sprintf("直传已取消/撤销（已传输 %d 字节，主机未保留副本，连接与缓冲已释放）", written)
-		UpdateClaimTransfer(db, code, "revoked", written, totalBytes, false, msg)
+	if isClaimOrTaskRevoked(db, code, taskID) {
+		msg := fmt.Sprintf("直传已取消/撤销（已传输 %d 字节，主机未保留副本，连接与缓冲已释放）", totalTransferred)
+		UpdateClaimTransfer(db, code, "revoked", totalTransferred, totalBytes, false, msg)
 		_ = task.UpdateTaskStatusAndStage(db, taskID, "canceled", "revoked", 0, msg)
 		return
 	}
 
 	resumeHint := "来源不支持断点续传，继续下载需从头开始"
 	if upstreamResumable {
-		resumeHint = "来源支持 Range 断点续传，可在有效期内重新确认续传"
+		resumeHint = "来源支持 Range 断点续传，可在有效期内重试续传"
 	}
 	errReason := "连接已断开"
 	if copyErr != nil {
@@ -232,7 +514,7 @@ func StreamDirect(
 	} else if expectedBytes >= 0 && written < expectedBytes {
 		errReason = "传输未完成即中断"
 	}
-	msg := fmt.Sprintf("直传中断（已传输 %d 字节，主机未保留副本，已释放资源；%s）：%s", written, resumeHint, errReason)
-	UpdateClaimTransfer(db, code, "interrupted", written, totalBytes, upstreamResumable, msg)
+	msg := fmt.Sprintf("直传中断（已传输 %d 字节，主机未保留副本，已释放资源；%s）：%s", totalTransferred, resumeHint, errReason)
+	UpdateClaimTransfer(db, code, "interrupted", totalTransferred, totalBytes, upstreamResumable, msg)
 	_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
 }

@@ -4,14 +4,32 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"kamiyadown/task"
+	"kamiyadown/util"
 )
+
+type StagedServeOptions struct {
+	OnBytes func(totalForRequest int64)
+}
+
+type StagedServeResult struct {
+	StatusCode    int
+	Start         int64
+	Written       int64
+	Total         int64
+	CompletedFile bool
+	Err           error
+}
 
 func StageDir(downloadFolder string) string {
 	return filepath.Join(downloadFolder, ".kamiyadown-staging")
@@ -87,6 +105,126 @@ func CheckedStagedFilePath(record *task.TaskInDB) (string, error) {
 	return path, nil
 }
 
+func ifRangeMatches(ifRange, etag string, modTime time.Time) bool {
+	ifRange = strings.TrimSpace(ifRange)
+	if ifRange == "" {
+		return true
+	}
+	if strings.HasPrefix(ifRange, `"`) || strings.HasPrefix(ifRange, `W/"`) {
+		return ifRange == etag
+	}
+	t, err := http.ParseTime(ifRange)
+	if err != nil {
+		return false
+	}
+	return !modTime.Truncate(time.Second).After(t)
+}
+
+func stagedContentType(ext string) string {
+	switch strings.ToLower(ext) {
+	case ".mp4":
+		return "video/mp4"
+	case ".mkv":
+		return "video/x-matroska"
+	case ".m4a":
+		return "audio/mp4"
+	case ".flac":
+		return "audio/flac"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+// ServeStagedFile serves a completed staged file with strong ETag, If-Range validation,
+// Range 206 resume, pooled bounded buffers, write deadline backpressure, and cancellation support.
+func ServeStagedFile(w http.ResponseWriter, r *http.Request, record *task.TaskInDB, opts StagedServeOptions) StagedServeResult {
+	path, perr := CheckedStagedFilePath(record)
+	if perr != nil {
+		http.Error(w, perr.Error(), http.StatusNotFound)
+		return StagedServeResult{StatusCode: http.StatusNotFound, Err: perr}
+	}
+	f, oerr := os.Open(path)
+	if oerr != nil {
+		http.Error(w, "无法读取暂存文件", http.StatusNotFound)
+		return StagedServeResult{StatusCode: http.StatusNotFound, Err: oerr}
+	}
+	defer f.Close()
+	info, serr := f.Stat()
+	if serr != nil {
+		http.Error(w, "无法读取文件信息", http.StatusInternalServerError)
+		return StagedServeResult{StatusCode: http.StatusInternalServerError, Err: serr}
+	}
+
+	size := info.Size()
+	modTime := info.ModTime().UTC()
+	ext := record.EffectiveOutputExt()
+	etag := fmt.Sprintf(`"%d-%d-%d"`, record.ID, size, modTime.UnixNano())
+	safeName := util.FilterFileName(record.Title) + ext
+
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Last-Modified", modTime.Format(http.TimeFormat))
+	w.Header().Set("Accept-Ranges", "bytes")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename*=UTF-8''%s", url.PathEscape(safeName)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+
+	// Delegate HEAD, conditional requests, and multi-range requests to stdlib ServeContent.
+	if r.Method == http.MethodHead ||
+		r.Header.Get("If-None-Match") != "" ||
+		r.Header.Get("If-Modified-Since") != "" ||
+		strings.Contains(r.Header.Get("Range"), ",") {
+		http.ServeContent(w, r, filepath.Base(path), modTime, f)
+		return StagedServeResult{StatusCode: http.StatusOK, Total: size}
+	}
+
+	rangeHdr := strings.TrimSpace(r.Header.Get("Range"))
+	var start int64
+	end := size - 1
+	statusCode := http.StatusOK
+	if rangeHdr != "" && ifRangeMatches(r.Header.Get("If-Range"), etag, modTime) {
+		_, rStart, rEnd, rErr := parseSingleByteRange(rangeHdr)
+		if rErr != nil || rStart >= size {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+			http.Error(w, "请求字节范围超出文件大小", http.StatusRequestedRangeNotSatisfiable)
+			return StagedServeResult{StatusCode: http.StatusRequestedRangeNotSatisfiable, Total: size, Err: rErr}
+		}
+		start = rStart
+		if rEnd >= 0 && rEnd < size {
+			end = rEnd
+		}
+		statusCode = http.StatusPartialContent
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, size))
+	}
+
+	length := end - start + 1
+	if size == 0 {
+		length = 0
+		end = -1
+	}
+	w.Header().Set("Content-Type", stagedContentType(ext))
+	w.Header().Set("Content-Length", strconv.FormatInt(length, 10))
+	w.WriteHeader(statusCode)
+	if length == 0 {
+		return StagedServeResult{StatusCode: statusCode, Start: start, Total: size, CompletedFile: true}
+	}
+
+	reader := io.NewSectionReader(f, start, length)
+	written, copyErr := copyWithBackpressure(r.Context(), w, reader, nil, func(n int64) {
+		if opts.OnBytes != nil {
+			opts.OnBytes(start + n)
+		}
+	})
+	completed := copyErr == nil && written == length && (start+written >= size)
+	return StagedServeResult{
+		StatusCode:    statusCode,
+		Start:         start,
+		Written:       written,
+		Total:         size,
+		CompletedFile: completed,
+		Err:           copyErr,
+	}
+}
+
 func removeTaskFiles(tk *task.TaskInDB) {
 	if tk == nil {
 		return
@@ -115,6 +253,7 @@ func CleanupExpired(db *sql.DB, now time.Time) (int, error) {
 		rows.Close()
 		for _, id := range ids {
 			if tk, gerr := task.GetTask(db, int(id)); gerr == nil {
+				GlobalManager.CancelStreamsByTask(id)
 				removeTaskFiles(tk)
 				_ = task.UpdateStageState(db, id, "expired", 0, "", "暂存文件已超过保留期限并自动清理")
 				_, _ = db.Exec(`UPDATE lan_claim SET status = 'expired' WHERE task_id = ? AND status IN ('active', 'confirmed')`, id)
@@ -142,6 +281,9 @@ func CleanupExpired(db *sql.DB, now time.Time) (int, error) {
 	}
 
 	_, _ = db.Exec(`UPDATE lan_claim SET status = 'expired' WHERE status IN ('active', 'confirmed') AND expires_at != '' AND expires_at <= ?`, nowStr)
+	if cleaned > 0 {
+		GlobalManager.InvalidateStagingCache()
+	}
 	return cleaned, nil
 }
 
@@ -156,10 +298,12 @@ func CleanStagedTask(db *sql.DB, taskID int64) error {
 	if tk.Status == "running" || tk.Status == "waiting" {
 		return errors.New("任务仍在下载或封装中，请先取消后再清理")
 	}
+	GlobalManager.CancelStreamsByTask(taskID)
 	removeTaskFiles(tk)
 	if err := task.UpdateStageState(db, taskID, "cleaned", 0, "", ""); err != nil {
 		return err
 	}
 	_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', download_token = '' WHERE task_id = ? AND status IN ('active', 'confirmed')`, taskID)
+	GlobalManager.InvalidateStagingCache()
 	return nil
 }

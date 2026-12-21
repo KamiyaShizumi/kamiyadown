@@ -106,7 +106,7 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 			cfg := lan.GlobalManager.Config()
 			item.StageStatus = "awaiting_claim"
 			item.StageExpiresAt = time.Now().UTC().Add(time.Duration(cfg.ClaimTTLMinutes) * time.Minute).Format(time.RFC3339)
-		case "staged":
+		case "staged", "lan":
 			item.DeliveryMode = "staged"
 			if !lan.GlobalManager.IsRunning() {
 				util.Res{Message: "请先在「设置 → 局域网托管」中启用局域网托管并选择私网地址"}.Write(w)
@@ -224,26 +224,55 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 		if item.DeliveryMode == "direct" {
 			srcURL := item.Audio
 			backups := item.AudioBackupURLs
+			ext := item.EffectiveOutputExt()
 			contentType := "audio/mp4"
-			if item.EffectiveOutputExt() == ".flac" {
+			if ext == ".flac" {
 				contentType = "audio/flac"
 			}
 			if item.DownloadType == "video" {
 				srcURL = item.Video
 				backups = item.VideoBackupURLs
-				contentType = "video/mp4"
+				if ext == ".mkv" {
+					contentType = "video/x-matroska"
+				} else {
+					contentType = "video/mp4"
+				}
+			} else if item.DownloadType == "merge" {
+				srcURL = item.Video
+				backups = item.VideoBackupURLs
+				if ext == ".mkv" {
+					contentType = "video/x-matroska"
+				} else {
+					contentType = "video/mp4"
+				}
 			}
 			lan.GlobalManager.RegisterDirectSource(item.ID, lan.DirectSource{
-				PrimaryURL:   srcURL,
-				BackupURLs:   backups,
-				Filename:     item.Title + item.EffectiveOutputExt(),
-				ContentType:  contentType,
-				RegisteredAt: time.Now().UTC(),
+				PrimaryURL:      srcURL,
+				BackupURLs:      backups,
+				VideoURL:        item.Video,
+				VideoBackupURLs: item.VideoBackupURLs,
+				AudioURL:        item.Audio,
+				AudioBackupURLs: item.AudioBackupURLs,
+				DownloadType:    item.DownloadType,
+				OutputExt:       ext,
+				IncludeDanmaku:  item.IncludeDanmaku,
+				Bvid:            item.Bvid,
+				Cid:             item.Cid,
+				Duration:        item.Duration,
+				VideoWidth:      item.VideoWidth,
+				VideoHeight:     item.VideoHeight,
+				Owner:           item.Owner,
+				Filename:        item.Title + ext,
+				ContentType:     contentType,
+				RegisteredAt:    time.Now().UTC(),
 			})
 			if c, cerr := lan.CreateClaim(db, &item.TaskInDB, cfg.ClaimTTLMinutes, baseURL); cerr == nil {
 				claims = append(claims, c)
 			}
 			continue
+		}
+		if item.DeliveryMode == "staged" {
+			lan.GlobalManager.InvalidateStagingCache()
 		}
 		go item.Start()
 	}
@@ -268,6 +297,7 @@ func cancelTask(w http.ResponseWriter, r *http.Request) {
 		util.Res{Success: false, Message: "参数错误"}.Write(w)
 		return
 	}
+	lan.GlobalManager.CancelStreamsByTask(int64(taskID))
 	if !task.Cancel(int64(taskID)) {
 		if lan.GlobalManager.CancelDirectTask(util.MustGetDB(), int64(taskID)) {
 			util.Res{Success: true, Message: "已取消直传任务并撤销领取码"}.Write(w)
@@ -372,6 +402,7 @@ func deleteTask(w http.ResponseWriter, r *http.Request) {
 		util.Res{Message: "正在处理的任务暂不能删除"}.Write(w)
 		return
 	}
+	lan.GlobalManager.CancelStreamsByTask(int64(taskID))
 	lan.GlobalManager.RemoveDirectSource(int64(taskID))
 	_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', download_token = '' WHERE task_id = ? AND status IN ('active', 'confirmed')`, taskID)
 	filePath := _task.FilePath()
@@ -381,6 +412,9 @@ func deleteTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = os.Remove(_task.SidecarDanmakuPath())
+	if _task.EffectiveDeliveryMode() == "staged" {
+		lan.GlobalManager.InvalidateStagingCache()
+	}
 
 	err = task.DeleteTask(db, taskID)
 	if err != nil {
