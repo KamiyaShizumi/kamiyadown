@@ -42,8 +42,8 @@ const claimPageHTML = `<!DOCTYPE html>
 <body>
 <main class="wrap">
   <div>
-    <h1>kamiyadown 局域网领取</h1>
-    <p class="sub">仅在您点击「确认领取并下载」后才会开始传输，不会自动写入本机目录。</p>
+    <h1>kamiyadown 跨设备领取</h1>
+    <p class="sub">用于从另一台设备凭领取码或二维码领取任务；若要直接发起下载，请<a href="/" style="color:var(--accent);font-weight:600;text-decoration:none">打开完整工作台</a>。</p>
   </div>
   <section class="presence-card" aria-label="本页在线状态">
     <div class="presence-head">
@@ -118,9 +118,17 @@ const claimPageHTML = `<!DOCTYPE html>
   }
   function inferDevice() {
     const ua = navigator.userAgent || '';
-    if (/iPad/i.test(ua)) return { label: 'iPad 浏览器', deviceType: 'tablet' };
+    const touchPoints = navigator.maxTouchPoints || 0;
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    const minDim = Math.min(window.innerWidth || 0, window.innerHeight || 0);
+    // Prefer viewport & touch capabilities over UA alone (iPadOS Safari reports Macintosh UA).
+    if (/iPad/i.test(ua) || (/Macintosh/i.test(ua) && touchPoints > 1)) return { label: 'iPad 浏览器', deviceType: 'tablet' };
     if (/iPhone/i.test(ua)) return { label: 'iPhone 浏览器', deviceType: 'mobile' };
-    if (/Android/i.test(ua)) return { label: /Mobile/i.test(ua) ? 'Android 手机' : 'Android 平板', deviceType: /Mobile/i.test(ua) ? 'mobile' : 'tablet' };
+    if (/Android/i.test(ua)) return { label: (minDim >= 600 || !/Mobile/i.test(ua)) ? 'Android 平板' : 'Android 手机', deviceType: (minDim >= 600 || !/Mobile/i.test(ua)) ? 'tablet' : 'mobile' };
+    if (coarse || touchPoints > 0) {
+      if (minDim >= 600) return { label: '平板触控浏览器', deviceType: 'tablet' };
+      return { label: '手机触控浏览器', deviceType: 'mobile' };
+    }
     if (/Windows/i.test(ua)) return { label: 'Windows 浏览器', deviceType: 'desktop' };
     if (/Macintosh|Mac OS X/i.test(ua)) return { label: 'macOS 浏览器', deviceType: 'desktop' };
     if (/Linux/i.test(ua)) return { label: 'Linux 浏览器', deviceType: 'desktop' };

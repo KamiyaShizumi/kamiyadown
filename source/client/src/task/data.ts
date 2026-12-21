@@ -1,4 +1,5 @@
 import { ResJSON } from "../mixin"
+import { csrfHeaders } from "../lan/workbench"
 import { TaskInDB, TaskStatus, VideoFormat } from "../work/type"
 
 let getActiveTaskController: AbortController | undefined
@@ -119,11 +120,11 @@ export type ActiveTask = TaskInDB & {
 }
 
 export const deleteTask = async (id: number) => {
-    const res = await fetch(`/api/deleteTask?id=${id}`).then(res => res.json()) as ResJSON
+    const res = await fetch(`/api/deleteTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } }).then(res => res.json()) as ResJSON
     if (!res.success) throw new Error(res.message)
 }
 
 export const cancelTask = async (id: number) => {
-    const res = await fetch(`/api/cancelTask?id=${id}`, { method: 'POST' }).then(res => res.json()) as ResJSON
+    const res = await fetch(`/api/cancelTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } }).then(res => res.json()) as ResJSON
     if (!res.success) throw new Error(res.message)
 }

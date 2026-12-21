@@ -136,33 +136,10 @@ xattr -dr com.apple.quarantine "$DEST_APP" >/dev/null 2>&1 || true
 # 1. Create Desktop shortcut
 ln -sfn "$DEST_APP" "$HOME/Desktop/kamiyadown.app"
 
-# 2. Register LaunchAgent for login autostart
-AGENT_DIR="$HOME/Library/LaunchAgents"
-AGENT_PLIST="$AGENT_DIR/com.kamiyashizumi.kamiyadown.plist"
-mkdir -p "$AGENT_DIR"
-cat > "$AGENT_PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>com.kamiyashizumi.kamiyadown</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>$DEST_APP/Contents/MacOS/kamiyadown</string>
-    <string>--background</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-</dict>
-</plist>
-PLIST
-launchctl unload "$AGENT_PLIST" >/dev/null 2>&1 || true
-launchctl load "$AGENT_PLIST" >/dev/null 2>&1 || true
-
+# 2. Autostart is strictly opt-in (default OFF) — users may enable LaunchAgent inside Settings.
 # 3. Launch kamiyadown
 open "$DEST_APP"
-osascript -e 'display dialog "kamiyadown (KamiyaShizumi) installed successfully.\\n\\nInstalled to Applications, Desktop shortcut created, and launch-at-login enabled." buttons {"OK"} default button "OK"'
+osascript -e 'display dialog "kamiyadown (KamiyaShizumi) installed successfully.\\n\\nInstalled to Applications and Desktop shortcut created.\\nLogin autostart is OFF by default and can be enabled in Settings." buttons {"OK"} default button "OK"'
 """
 
 UNINSTALL_SCRIPT = """#!/bin/bash
@@ -184,8 +161,8 @@ README_TXT_TEMPLATE = """kamiyadown v{version} Setup (macOS Universal) - KamiyaS
 1. Double-click "Install kamiyadown.app" to automatically:
    - Install kamiyadown.app into /Applications (or ~/Applications)
    - Create a Desktop shortcut at ~/Desktop/kamiyadown.app
-   - Enable launch-at-login via LaunchAgent (com.kamiyashizumi.kamiyadown)
    - Launch kamiyadown (http://127.0.0.1:8098)
+   - Note: Login autostart (user-level LaunchAgent) is OFF by default and strictly opt-in in Settings.
 
 2. FFmpeg dependency:
    - If FFmpeg is not installed yet, run: brew install ffmpeg

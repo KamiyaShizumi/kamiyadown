@@ -46,10 +46,11 @@ type TaskInitOption struct {
 	DeliveryMode     string             `json:"deliveryMode,omitempty"` // "" / "local" | "direct" | "staged"
 	DirectBufferTier string             `json:"directBufferTier,omitempty"`
 	StageStatus      string             `json:"stageStatus,omitempty"`
-	StageExpiresAt  string             `json:"stageExpiresAt,omitempty"`
-	StageBytes      int64              `json:"stageBytes,omitempty"`
-	Duration        int                `json:"duration"`
-	DownloadType    string             `json:"downloadType"`
+	StageExpiresAt   string             `json:"stageExpiresAt,omitempty"`
+	StageBytes       int64              `json:"stageBytes,omitempty"`
+	OwnerSession     string             `json:"ownerSession,omitempty"`
+	Duration         int                `json:"duration"`
+	DownloadType     string             `json:"downloadType"`
 }
 
 func (task *TaskInDB) EffectiveDeliveryMode() string {
@@ -107,6 +108,7 @@ func (task *TaskInDB) RetryKey() string {
 // done | waiting | running | error | canceled
 type TaskStatus string
 
+const insertTaskV5SQL = `INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type,output_ext,stream_info,error_message,include_danmaku,danmaku_status,danmaku_count,video_width,video_height,epid,video_codec,audio_codec,retry_of,delivery_mode,stage_status,stage_expires_at,stage_bytes,owner_session) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 const insertTaskV4SQL = `INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type,output_ext,stream_info,error_message,include_danmaku,danmaku_status,danmaku_count,video_width,video_height,epid,video_codec,audio_codec,retry_of,delivery_mode,stage_status,stage_expires_at,stage_bytes) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 const insertTaskV3SQL = `INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type,output_ext,stream_info,error_message,include_danmaku,danmaku_status,danmaku_count,video_width,video_height,epid,video_codec,audio_codec,retry_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
 const insertTaskSQL = `INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type,output_ext,stream_info,error_message,include_danmaku,danmaku_status,danmaku_count,video_width,video_height) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
@@ -121,7 +123,10 @@ func (t *Task) insert(db sqlExecutor) error {
 	if t.IncludeDanmaku {
 		inc = 1
 	}
-	result, err := db.Exec(insertTaskV4SQL, t.Bvid, t.Cid, t.Format, t.Title, t.Owner, t.Cover, t.Status, t.Folder, t.Duration, t.DownloadType, t.OutputExt, t.StreamInfo, t.ErrorMessage, inc, t.DanmakuStatus, t.DanmakuCount, t.VideoWidth, t.VideoHeight, t.Epid, t.VideoCodec, t.AudioCodec, t.RetryOf, t.DeliveryMode, t.StageStatus, t.StageExpiresAt, t.StageBytes)
+	result, err := db.Exec(insertTaskV5SQL, t.Bvid, t.Cid, t.Format, t.Title, t.Owner, t.Cover, t.Status, t.Folder, t.Duration, t.DownloadType, t.OutputExt, t.StreamInfo, t.ErrorMessage, inc, t.DanmakuStatus, t.DanmakuCount, t.VideoWidth, t.VideoHeight, t.Epid, t.VideoCodec, t.AudioCodec, t.RetryOf, t.DeliveryMode, t.StageStatus, t.StageExpiresAt, t.StageBytes, t.OwnerSession)
+	if err != nil && strings.Contains(err.Error(), "no column") {
+		result, err = db.Exec(insertTaskV4SQL, t.Bvid, t.Cid, t.Format, t.Title, t.Owner, t.Cover, t.Status, t.Folder, t.Duration, t.DownloadType, t.OutputExt, t.StreamInfo, t.ErrorMessage, inc, t.DanmakuStatus, t.DanmakuCount, t.VideoWidth, t.VideoHeight, t.Epid, t.VideoCodec, t.AudioCodec, t.RetryOf, t.DeliveryMode, t.StageStatus, t.StageExpiresAt, t.StageBytes)
+	}
 	if err != nil && strings.Contains(err.Error(), "no column") {
 		result, err = db.Exec(insertTaskV3SQL, t.Bvid, t.Cid, t.Format, t.Title, t.Owner, t.Cover, t.Status, t.Folder, t.Duration, t.DownloadType, t.OutputExt, t.StreamInfo, t.ErrorMessage, inc, t.DanmakuStatus, t.DanmakuCount, t.VideoWidth, t.VideoHeight, t.Epid, t.VideoCodec, t.AudioCodec, t.RetryOf)
 	}
@@ -196,6 +201,15 @@ func GetAudioURL(dash *bilibili.Dash) string {
 
 func taskSelectColumns(schemaVersion int) string {
 	switch schemaVersion {
+	case 5:
+		return `id, bvid, cid, format, title,
+		owner, cover, status, folder, duration, download_type,
+		COALESCE(output_ext,''), COALESCE(stream_info,''), COALESCE(error_message,''),
+		COALESCE(include_danmaku,0), COALESCE(danmaku_status,''), COALESCE(danmaku_count,0),
+		COALESCE(video_width,0), COALESCE(video_height,0),
+		COALESCE(epid,0), COALESCE(video_codec,''), COALESCE(audio_codec,''), COALESCE(retry_of,0),
+		COALESCE(delivery_mode,''), COALESCE(stage_status,''), COALESCE(stage_expires_at,''), COALESCE(stage_bytes,0),
+		COALESCE(owner_session,''), create_at`
 	case 4:
 		return `id, bvid, cid, format, title,
 		owner, cover, status, folder, duration, download_type,
@@ -232,6 +246,17 @@ func scanTaskScanner(row interface{ Scan(...any) error }, schemaVersion int) (Ta
 	var inc int
 	var err error
 	switch schemaVersion {
+	case 5:
+		err = row.Scan(
+			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
+			&task.Owner, &task.Cover, &task.Status, &task.Folder, &task.Duration, &task.DownloadType,
+			&task.OutputExt, &task.StreamInfo, &task.ErrorMessage,
+			&inc, &task.DanmakuStatus, &task.DanmakuCount, &task.VideoWidth, &task.VideoHeight,
+			&task.Epid, &task.VideoCodec, &task.AudioCodec, &task.RetryOf,
+			&task.DeliveryMode, &task.StageStatus, &task.StageExpiresAt, &task.StageBytes,
+			&task.OwnerSession, &createAt,
+		)
+		task.IncludeDanmaku = inc != 0
 	case 4:
 		err = row.Scan(
 			&task.ID, &task.Bvid, &task.Cid, &task.Format, &task.Title,
@@ -279,8 +304,8 @@ func GetTaskList(db *sql.DB, page int, pageSize int) ([]TaskInDB, error) {
 	tasks := []TaskInDB{}
 	var rows *sql.Rows
 	var err error
-	schemaVersion := 4
-	for schemaVersion = 4; schemaVersion >= 1; schemaVersion-- {
+	schemaVersion := 5
+	for schemaVersion = 5; schemaVersion >= 1; schemaVersion-- {
 		rows, err = db.Query(`SELECT `+taskSelectColumns(schemaVersion)+` FROM task ORDER BY id DESC LIMIT ?, ?`,
 			page*pageSize, pageSize,
 		)
@@ -303,6 +328,26 @@ func GetTaskList(db *sql.DB, page int, pageSize int) ([]TaskInDB, error) {
 	return tasks, rows.Err()
 }
 
+func GetTaskListByOwner(db *sql.DB, ownerSession string, page int, pageSize int) ([]TaskInDB, error) {
+	tasks := []TaskInDB{}
+	rows, err := db.Query(`SELECT `+taskSelectColumns(5)+` FROM task WHERE COALESCE(owner_session,'') = ? ORDER BY id DESC LIMIT ?, ?`,
+		ownerSession, page*pageSize, pageSize,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		t, scanErr := scanTaskScanner(rows, 5)
+		if scanErr != nil {
+			return nil, scanErr
+		}
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
 func DeleteTask(db *sql.DB, taskID int) error {
 	_, err := db.Exec(`DELETE FROM "task" WHERE "id" = ?`, taskID)
 	return err
@@ -310,7 +355,7 @@ func DeleteTask(db *sql.DB, taskID int) error {
 
 func GetTask(db *sql.DB, taskID int) (*TaskInDB, error) {
 	var lastErr error
-	for schemaVersion := 4; schemaVersion >= 1; schemaVersion-- {
+	for schemaVersion := 5; schemaVersion >= 1; schemaVersion-- {
 		task, err := scanTaskScanner(db.QueryRow(`SELECT `+taskSelectColumns(schemaVersion)+` FROM task WHERE id = ?`, taskID), schemaVersion)
 		if err == nil {
 			return &task, nil

@@ -27,6 +27,7 @@ import {
     DirectBufferTier,
     getLANStatus,
 } from '../../lan/data'
+import { isLANMode, WORKBENCH_CTX } from '../../lan/workbench'
 
 const { button, div, h2, input, select, option, label, p, span, ul, li } = van.tags
 
@@ -136,15 +137,20 @@ export class ParseModalComp implements VanComponent {
         this.finishCount.val = 0
         this.errorList.val = []
         this.downloadError.val = ''
-        getLANStatus().then(st => {
-            const running = Boolean(st?.running)
-            this.lanRunning.val = running
-            if (running) {
-                this.deliveryMode.val = 'staged'
-            } else {
-                this.deliveryMode.val = 'local'
-            }
-        })
+        if (isLANMode()) {
+            this.lanRunning.val = true
+            this.deliveryMode.val = 'staged'
+        } else {
+            getLANStatus().then(st => {
+                const running = Boolean(st?.running)
+                this.lanRunning.val = running
+                if (running) {
+                    this.deliveryMode.val = 'staged'
+                } else {
+                    this.deliveryMode.val = 'local'
+                }
+            })
+        }
         const collected: {
             page: PageInParseResult
             info: PlayInfo | null
@@ -469,9 +475,9 @@ export class ParseModalComp implements VanComponent {
                     value: this.deliveryMode,
                     onchange: event => { this.deliveryMode.val = (event.target as HTMLSelectElement).value as DeliveryMode },
                 },
-                    option({ value: 'staged' }, '主机暂存（LAN 默认 · 下载合并完成后传输，支持断点续传）'),
-                    option({ value: 'direct' }, '直传（确认领取后边下边传 · 支持流式封装，主机不留副本）'),
-                    option({ value: 'local' }, '仅本机保存（不生成局域网领取）'),
+                    option({ value: 'staged' }, '下载到当前设备（LAN 默认 · 主机先下/合并后保存，支持断点续传）'),
+                    option({ value: 'direct' }, '直传到当前设备（可选 4/16/48 MiB 缓冲 · 池总 96 MiB · 不留主机副本）'),
+                    option({ value: 'local' }, () => isLANMode() ? '保留在主机预设目录（不传到当前设备）' : '仅本机保存（不生成局域网领取）'),
                 ),
                 () => {
                     if (this.deliveryMode.val === 'direct') {

@@ -225,16 +225,16 @@ func lanHandoff(w http.ResponseWriter, r *http.Request) {
 	}.Write(w)
 }
 
-func lanQRCode(w http.ResponseWriter, r *http.Request) {
-	if !requireLoopback(w, r) {
-		return
-	}
+func writeQRCodePNG(w http.ResponseWriter, r *http.Request) {
 	if !lan.GlobalManager.IsRunning() {
 		http.Error(w, "局域网托管未启用", http.StatusServiceUnavailable)
 		return
 	}
 	baseURL := strings.TrimRight(lan.GlobalManager.ClaimBaseURL(), "/")
-	targetURL := baseURL + "/claim"
+	targetURL := baseURL + "/"
+	if r.URL.Query().Get("entry") == "claim" {
+		targetURL = baseURL + "/claim"
+	}
 	if rawCode := strings.TrimSpace(r.URL.Query().Get("code")); rawCode != "" {
 		code := lan.NormalizeCode(rawCode)
 		if code == "" {
@@ -252,6 +252,34 @@ func lanQRCode(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_, _ = w.Write(png)
+}
+
+func lanQRCode(w http.ResponseWriter, r *http.Request) {
+	if !requireLoopback(w, r) {
+		return
+	}
+	writeQRCodePNG(w, r)
+}
+
+func lanRevokeAllSessions(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	if !requireLoopback(w, r) {
+		return
+	}
+	db := util.MustGetDB()
+	n, err := lan.GlobalManager.RevokeAllLANSessions(db)
+	if err != nil {
+		util.Res{Success: false, Message: err.Error()}.Write(w)
+		return
+	}
+	util.Res{
+		Success: true,
+		Message: fmt.Sprintf("已撤销 %d 个局域网工作台会话", n),
+		Data:    lan.GlobalManager.Status(db),
+	}.Write(w)
 }
 
 func saveStaged(w http.ResponseWriter, r *http.Request) {

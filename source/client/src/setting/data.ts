@@ -1,7 +1,15 @@
 import { Fields } from '.'
 import { ResJSON } from '../mixin'
 
-export type StartupStatus = { supported: boolean; enabled: boolean; otherCopy: boolean; message?: string }
+export type StartupStatus = {
+    supported: boolean
+    enabled: boolean
+    otherCopy: boolean
+    scope?: string
+    mechanism?: string
+    scopeNote?: string
+    message?: string
+}
 async function request<T>(path: string, options?: RequestInit): Promise<ResJSON<T>> {
     const response = await fetch(path, { ...options, signal: AbortSignal.timeout(10000) })
     if (!response.ok) throw new Error(`请求失败（${response.status}），请重试`)

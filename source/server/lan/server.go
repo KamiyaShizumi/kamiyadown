@@ -10,6 +10,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +50,8 @@ type Status struct {
 	DirectBufferCapBytes   int64                  `json:"directBufferCapBytes"`
 	DirectBufferChunkBytes int                    `json:"directBufferChunkBytes"`
 	ClaimEntryURL          string                 `json:"claimEntryUrl,omitempty"`
+	WorkbenchEntryURL      string                 `json:"workbenchEntryUrl,omitempty"`
+	ActiveSessions         int                    `json:"activeSessions"`
 	ServiceDiscovery       ServiceDiscoveryStatus `json:"serviceDiscovery"`
 	DiscoveredDevices      []DiscoveredDevice     `json:"discoveredDevices"`
 	UpdatedAt              string                 `json:"updatedAt"`
@@ -112,10 +116,19 @@ type Manager struct {
 	cachedStageN   int
 	stageCachedAt  time.Time
 
-	transferSem *util.Semaphore
-	activeConns atomic.Int64
-	discovery   *DiscoveryRegistry
-	mdns        *mdnsAdvertiser
+	transferSem  *util.Semaphore
+	activeConns  atomic.Int64
+	discovery    *DiscoveryRegistry
+	mdns         *mdnsAdvertiser
+	workbenchAPI http.Handler
+	staticDir    string
+}
+
+func (m *Manager) SetWorkbenchHandlers(api http.Handler, staticDir string) {
+	m.mu.Lock()
+	m.workbenchAPI = api
+	m.staticDir = staticDir
+	m.mu.Unlock()
 }
 
 var GlobalManager = &Manager{
@@ -190,6 +203,9 @@ func (m *Manager) sweepMaps() {
 	}
 	if m.discovery != nil {
 		m.discovery.SweepExpired(now)
+	}
+	if m.db != nil {
+		m.PruneExpiredLANSessions(m.db, now.UTC())
 	}
 }
 
@@ -438,6 +454,10 @@ func (m *Manager) StatusWithOptions(db *sql.DB, forceRefresh bool) Status {
 
 	if st.Running && st.ClaimBaseURL != "" {
 		st.ClaimEntryURL = st.ClaimBaseURL + "/claim"
+		st.WorkbenchEntryURL = st.ClaimBaseURL + "/"
+	}
+	if db != nil {
+		st.ActiveSessions = m.CountActiveLANSessions(db)
 	}
 	if mdns != nil {
 		st.ServiceDiscovery = mdns.Status()
@@ -775,7 +795,56 @@ func (m *Manager) routes() *http.ServeMux {
 	mux.HandleFunc("/claim/api/presence/heartbeat", m.handlePresenceHeartbeat)
 	mux.HandleFunc("/claim/api/presence/leave", m.handlePresenceLeave)
 	mux.HandleFunc("/claim/api/presence/events", m.handlePresenceEvents)
+	mux.HandleFunc("/api/", m.handleWorkbenchAPI)
+	mux.HandleFunc("/", m.handleWorkbenchStatic)
 	return mux
+}
+
+func (m *Manager) handleWorkbenchAPI(w http.ResponseWriter, r *http.Request) {
+	m.mu.RLock()
+	api := m.workbenchAPI
+	m.mu.RUnlock()
+	if api == nil {
+		http.NotFound(w, r)
+		return
+	}
+	http.StripPrefix("/api", api).ServeHTTP(w, r)
+}
+
+func (m *Manager) handleWorkbenchStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	m.mu.RLock()
+	dir := m.staticDir
+	m.mu.RUnlock()
+	if dir == "" {
+		http.Redirect(w, r, "/claim", http.StatusFound)
+		return
+	}
+	clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+	if clean == "." || clean == "" || clean == "index.html" {
+		w.Header().Set("Cache-Control", "no-store")
+		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+		return
+	}
+	if strings.Contains(clean, "..") || filepath.IsAbs(clean) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	target := filepath.Join(dir, clean)
+	rel, err := filepath.Rel(dir, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		http.Error(w, "Forbidden", http.StatusForbidden)
+		return
+	}
+	info, err := os.Stat(target)
+	if err != nil || !info.Mode().IsRegular() {
+		http.NotFound(w, r)
+		return
+	}
+	http.ServeFile(w, r, target)
 }
 
 func (m *Manager) handlePresenceAnnounce(w http.ResponseWriter, r *http.Request) {

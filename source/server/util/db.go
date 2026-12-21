@@ -124,6 +124,16 @@ func SaveDownloadFolder(db *sql.DB, folder string) error {
 
 var defaultDBMu sync.Mutex
 var defaultDB *sql.DB
+var defaultDBPath = "./data.db"
+
+// SetDefaultDBPath overrides the default SQLite path when running with an explicit --data-dir.
+func SetDefaultDBPath(path string) {
+	defaultDBMu.Lock()
+	if strings.TrimSpace(path) != "" {
+		defaultDBPath = path
+	}
+	defaultDBMu.Unlock()
+}
 
 func OpenDatabase(path string) (*sql.DB, error) {
 	// Driver pragmas apply to every connection, including a replacement after an error.
@@ -158,7 +168,7 @@ func MustGetDB(paths ...string) *sql.DB {
 	defaultDBMu.Lock()
 	defer defaultDBMu.Unlock()
 	if defaultDB == nil {
-		db, err := OpenDatabase("./data.db")
+		db, err := OpenDatabase(defaultDBPath)
 		if err != nil {
 			log.Panicf("open database: %v", err)
 		}

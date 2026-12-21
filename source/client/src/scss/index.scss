@@ -508,3 +508,20 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .lan-handoff-list { display: grid; gap: 6px; }
 .lan-handoff-item { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; font-size: .8125rem; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); }
 .lan-handoff-feedback { margin: 0; font-size: .8125rem; color: var(--ok); }
+
+.host-offline-banner { position: sticky; top: 0; z-index: 1200; display: flex; align-items: center; justify-content: center; gap: 12px; flex-wrap: wrap; padding: 10px 16px; background: var(--err-bg); color: var(--err); border-bottom: 1px solid var(--line); font-size: .875rem; font-weight: 600; }
+.lan-consent-gate { max-width: 560px; margin: 48px auto; padding: 0 16px; }
+.lan-consent-card { background: var(--surface); border: 1px solid var(--line); border-radius: 16px; padding: 28px; display: grid; gap: 16px; }
+.lan-consent-card h1 { margin: 0; font-size: 1.5rem; }
+.lan-consent-field { display: grid; gap: 6px; }
+.lan-consent-actions { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+.lan-host-pill { cursor: default; pointer-events: none; }
+@media (pointer: coarse) {
+    .btn, .nav-link, .form-control, .form-select, .filter-button { min-height: 44px; }
+    .lan-consent-card { padding: 22px; }
+}
+@media (max-width: 720px) {
+    .lan-consent-gate { margin: 20px auto; }
+    .lan-consent-actions .btn { flex: 1 1 100%; justify-content: center; }
+    .lan-task-actions .btn { min-height: 40px; }
+}

@@ -3,6 +3,7 @@ package router
 import (
 	"kamiyadown/danmaku"
 	"kamiyadown/lan"
+	"kamiyadown/service"
 	"kamiyadown/task"
 	"context"
 	"encoding/json"
@@ -52,6 +53,11 @@ func API() *http.ServeMux {
 	router.HandleFunc("/lan/devices", lanDevices)
 	router.HandleFunc("/lan/handoff", lanHandoff)
 	router.HandleFunc("/lan/qrcode", lanQRCode)
+	router.HandleFunc("/lan/sessions/revoke", lanRevokeAllSessions)
+	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		apiHealth(w, r, "local")
+	})
+	router.HandleFunc("/workbench/context", localWorkbenchContext)
 	router.HandleFunc("/saveStaged", saveStaged)
 	return router
 }
@@ -80,9 +86,13 @@ var exitProcess = os.Exit
 func StopApplication() {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	if mainHTTPServer != nil {
+		_ = mainHTTPServer.Shutdown(ctx)
+	}
 	lan.GlobalManager.Shutdown(ctx)
 	task.Shutdown(ctx)
 	util.CloseDatabase()
+	service.CloseRollingLogger()
 }
 func quit(w http.ResponseWriter, r *http.Request) {
 	util.Res{Success: true, Message: "退出成功"}.Write(w)

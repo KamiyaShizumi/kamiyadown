@@ -4,6 +4,7 @@ import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, MergeSnapshot, showFile, TrackSnapshot } from './data'
 import { cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
+import { isLANMode } from '../lan/workbench'
 import { createTask, getPlayInfo } from '../work/data'
 import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
 import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../view'
@@ -225,7 +226,7 @@ export class TaskRoute {
         try {
             const [list, lanSt, claims] = await Promise.all([
                 getTaskList(0, PAGE_SIZE),
-                getLANStatus(),
+                isLANMode() ? Promise.resolve(null) : getLANStatus(),
                 listLANClaims(0),
             ])
             if (!list || version !== this.generation || !this.active()) return
@@ -233,7 +234,7 @@ export class TaskRoute {
             this.syncTaskMap(mapped)
             this.tasks.val = mapped
             this.hasMore.val = list.length === PAGE_SIZE
-            this.lanRunning.val = Boolean(lanSt?.running)
+            this.lanRunning.val = isLANMode() ? true : Boolean(lanSt?.running)
             this.lanDevices.val = lanSt?.discoveredDevices || []
             this.syncClaims(claims)
         } catch (error) {
@@ -259,6 +260,7 @@ export class TaskRoute {
     }
 
     private async refreshLANDevices() {
+        if (isLANMode()) return
         const snap = await listLANDevices()
         if (snap) this.lanDevices.val = snap.devices || []
     }
@@ -696,7 +698,39 @@ export class TaskRoute {
                     return div({ class: 'lan-task-panel' },
                         div({ class: 'lan-task-actions' },
                             task.deliveryMode === 'staged' && task.state.val === 'done' && task.stageStatusState.val === 'ready'
-                                ? a({ class: 'btn btn-secondary btn-sm lan-save-local-btn', href: `/api/saveStaged?id=${task.id}`, download: '' }, '保存到本机')
+                                ? a({ class: 'btn btn-primary btn-sm lan-save-local-btn', href: `/api/saveStaged?id=${task.id}`, download: '' }, isLANMode() ? '保存到当前设备' : '保存到本机')
+                                : '',
+                            task.deliveryMode === 'direct' && activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) && activeClaim.canDownload && isLANMode()
+                                ? button({
+                                    class: 'btn btn-primary btn-sm lan-direct-save-btn',
+                                    type: 'button',
+                                    disabled: this.lanActionBusy,
+                                    onclick: async () => {
+                                        this.lanActionBusy.val = true
+                                        try {
+                                            const res = await fetch('/claim/api/confirm', {
+                                                method: 'POST',
+                                                headers: { 'Content-Type': 'application/json' },
+                                                body: JSON.stringify({ code: activeClaim.code }),
+                                            }).then(r => r.json()) as { success: boolean; message?: string; data?: { downloadUrl?: string } }
+                                            if (!res.success || !res.data?.downloadUrl) {
+                                                this.error.val = res.message || '直传确认失败'
+                                                return
+                                            }
+                                            const link = document.createElement('a')
+                                            link.href = res.data.downloadUrl
+                                            link.download = ''
+                                            document.body.appendChild(link)
+                                            link.click()
+                                            link.remove()
+                                            notify('已开始直传保存到当前设备')
+                                        } catch (err) {
+                                            this.error.val = err instanceof Error ? err.message : '直传请求失败'
+                                        } finally {
+                                            this.lanActionBusy.val = false
+                                        }
+                                    },
+                                }, '确认并直传保存')
                                 : '',
                             task.stageStatusState.val !== 'cleaned' && task.stageStatusState.val !== 'expired' && task.state.val !== 'canceled'
                                 ? button({
@@ -720,9 +754,9 @@ export class TaskRoute {
                                             this.lanActionBusy.val = false
                                         }
                                     },
-                                }, activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? '查看领取码' : '生成领取码')
+                                }, activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? (isLANMode() ? '跨设备转交' : '查看领取码') : (isLANMode() ? '生成转交码' : '生成领取码'))
                                 : '',
-                            task.deliveryMode === 'staged' && task.stageStatusState.val === 'ready'
+                            !isLANMode() && task.deliveryMode === 'staged' && task.stageStatusState.val === 'ready'
                                 ? button({
                                     class: 'btn btn-outline-danger btn-sm lan-clean-btn',
                                     type: 'button',
@@ -783,7 +817,7 @@ export class TaskRoute {
                                     p({ class: 'lan-claim-meta' }, `${activeClaim.statusReason || activeClaim.status}${task.stageExpiresAt ? ` · 保留至 ${task.stageExpiresAt}` : ''}`),
                                 ),
                             ),
-                            ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? div({ class: 'lan-handoff-bar' },
+                            !isLANMode() && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? div({ class: 'lan-handoff-bar' },
                                 div({ class: 'lan-handoff-head' },
                                     span({ class: 'lan-handoff-title' }, '单次交接到在线接收页'),
                                     button({
@@ -851,7 +885,7 @@ export class TaskRoute {
                 button({ class: 'icon-button', title: '播放', 'aria-label': `播放 ${task.title}`, hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', onclick: open }, Icon('play')),
                 button({
                     class: 'icon-button', title: '打开文件位置', 'aria-label': `打开文件位置：${task.title}`, disabled: task.busy,
-                    hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', onclick: async () => {
+                    hidden: () => isLANMode() || task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', onclick: async () => {
                         task.busy.val = true
                         try { await showFile(task.id) }
                         catch (error) { this.error.val = error instanceof Error ? error.message : '无法打开文件位置' }

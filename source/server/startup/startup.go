@@ -11,6 +11,9 @@ type Status struct {
 	Supported bool   `json:"supported"`
 	Enabled   bool   `json:"enabled"`
 	OtherCopy bool   `json:"otherCopy"`
+	Scope     string `json:"scope,omitempty"`
+	Mechanism string `json:"mechanism,omitempty"`
+	ScopeNote string `json:"scopeNote,omitempty"`
 	Message   string `json:"message,omitempty"`
 }
 
@@ -32,7 +35,12 @@ type registrationStore interface {
 }
 
 func registrationStatus(store registrationStore, command string) (Status, error) {
-	status := Status{Supported: true}
+	status := Status{
+		Supported: true,
+		Scope:     "user-login",
+		Mechanism: "Windows HKCU Run",
+		ScopeNote: "当前用户登录后在后台运行（严格按需开启，默认关闭；不安装系统级服务或计划任务）。",
+	}
 	value, err := store.Read()
 	if err != nil {
 		return status, err

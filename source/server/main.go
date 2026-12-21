@@ -5,19 +5,24 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"syscall"
 	"time"
 
 	"kamiyadown/danmaku"
 	"kamiyadown/lan"
 	"kamiyadown/router"
+	"kamiyadown/service"
 	"kamiyadown/task"
 	"kamiyadown/util"
 
@@ -33,11 +38,15 @@ const (
 
 var host = flag.String("host", "127.0.0.1", "HTTP 监听地址，默认仅本机")
 var background = flag.Bool("background", false, "在后台启动，不打开浏览器")
-var headless = flag.Bool("headless", false, "不显示托盘，用于本地验证")
+var headless = flag.Bool("headless", false, "不显示托盘，用于后台托管或本地验证")
+var dataDir = flag.String("data-dir", "", "数据与日志目录（可选，默认与可执行文件同目录）")
+var allowLoopbackMedia = flag.Bool("allow-loopback-media", false, "仅用于隔离合成测试：允许 LAN 工作台拉取本机回环测试媒体")
 var port = flag.Int("port", HTTP_PORT, "HTTP 服务端口")
 var urlLocal string
 var urlLocalUnix string
 var listener net.Listener
+var staticDir string
+var exeDir string
 
 func main() {
 	flag.Parse()
@@ -47,9 +56,28 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := os.Chdir(filepath.Dir(executable)); err != nil {
+	exeDir = filepath.Dir(executable)
+	if err := os.Chdir(exeDir); err != nil {
 		log.Fatal(err)
 	}
+	staticDir = filepath.Join(exeDir, "static")
+	activeDataDir := exeDir
+	if strings.TrimSpace(*dataDir) != "" {
+		absDir, aerr := filepath.Abs(strings.TrimSpace(*dataDir))
+		if aerr != nil {
+			log.Fatal(aerr)
+		}
+		if merr := os.MkdirAll(absDir, 0755); merr != nil {
+			log.Fatal(merr)
+		}
+		activeDataDir = absDir
+		util.SetDefaultDBPath(filepath.Join(activeDataDir, "data.db"))
+	}
+	if rl, lerr := service.NewRollingLogger(filepath.Join(activeDataDir, "logs", "kamiyadown-service.log"), service.DefaultLogMaxBytes, service.DefaultLogMaxBackups); lerr == nil {
+		service.SetRollingLogger(rl)
+		log.SetOutput(io.MultiWriter(os.Stderr, rl))
+	}
+	lan.SetAllowLoopbackMedia(*allowLoopbackMedia)
 	urlLocal = fmt.Sprintf("http://127.0.0.1:%d", *port)
 	urlLocalUnix = fmt.Sprintf("%s?___%d", urlLocal, time.Now().UnixMilli())
 	// Reserve the port before touching SQLite. A second launch must never
@@ -66,7 +94,11 @@ func main() {
 	if *headless {
 		mustInitTables()
 		mustRunServer()
-		select {}
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+		<-sig
+		router.StopApplication()
+		return
 	}
 	// 启动托盘或无 CGO 后台守护
 	runTray()
@@ -87,14 +119,15 @@ func checkFFmpeg() {
 // 配置和启动 HTTP 服务器
 func mustRunServer() {
 	// 前端打包文件
-	http.Handle("/", http.FileServer(http.Dir("static")))
+	http.Handle("/", http.FileServer(http.Dir(staticDir)))
 	// 后端接口服务
 	http.Handle("/api/", router.ProtectAPI(http.StripPrefix("/api", router.API())))
 	// 启动 HTTP 服务器
+	server := &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
+	router.SetMainServer(server)
 	go func() {
-		server := &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 		err := server.Serve(listener)
-		if err != nil {
+		if err != nil && err != http.ErrServerClosed {
 			log.Fatal("http.ListenAndServe:", err)
 		}
 	}()
@@ -176,9 +209,23 @@ func mustInitTables() {
 		"stage_status" text NOT NULL DEFAULT '',
 		"stage_expires_at" text NOT NULL DEFAULT '',
 		"stage_bytes" integer NOT NULL DEFAULT 0,
+		"owner_session" text NOT NULL DEFAULT '',
 		"create_at" text NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`); err != nil {
 		log.Fatalln("create table task:", err)
+	}
+
+	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS "lan_session" (
+		"id" TEXT PRIMARY KEY NOT NULL,
+		"token_hash" TEXT NOT NULL,
+		"csrf_token" TEXT NOT NULL,
+		"remote_ip" TEXT NOT NULL,
+		"label" TEXT NOT NULL DEFAULT '',
+		"expires_at" TEXT NOT NULL,
+		"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		"last_seen" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`); err != nil {
+		log.Fatalln("create table lan_session:", err)
 	}
 
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS "lan_claim" (
@@ -200,18 +247,22 @@ func mustInitTables() {
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_task_id ON lan_claim(task_id)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_status_expires ON lan_claim(status, expires_at)`)
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_delivery_stage ON task(delivery_mode, stage_status)`)
+	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_owner_session ON task(owner_session, id DESC)`)
 
 	if _, err := util.GetCurrentFolder(db); err != nil {
 		log.Fatalln("util.GetCurrentFolder:", err)
 	}
 
-	if err := initHistoryTask(db); err != nil {
-		log.Fatalln("initHistoryTask:", err)
-	}
-
 	// 添加可能缺失的列（用于数据库迁移）
 	if err := addMissingColumns(db); err != nil {
 		log.Fatalln("addMissingColumns:", err)
+	}
+
+	if rep, err := service.RecoverPersistedTasks(db, time.Now().UTC()); err != nil {
+		log.Printf("recovery warning: %v", err)
+	} else if rep.ReadyStagedCount+rep.ExpiredStagedCount+rep.InterruptedStagedCount+rep.InterruptedDirectCount+rep.InterruptedLocalCount > 0 {
+		log.Printf("service recovery: readyStaged=%d expiredStaged=%d interruptedStaged=%d interruptedDirect=%d interruptedLocal=%d",
+			rep.ReadyStagedCount, rep.ExpiredStagedCount, rep.InterruptedStagedCount, rep.InterruptedDirectCount, rep.InterruptedLocalCount)
 	}
 
 	// 加载并发与弹幕样式设置
@@ -224,6 +275,7 @@ func mustInitTables() {
 		}
 		danmaku.SetStyleConfig(danmaku.ParseStyleFields(fields))
 	}
+	lan.GlobalManager.SetWorkbenchHandlers(router.LANWorkbenchAPI(), staticDir)
 	if err := lan.GlobalManager.InitFromDB(db, *port); err != nil {
 		log.Printf("LAN manager init warning: %v", err)
 	}
@@ -272,6 +324,7 @@ func addMissingColumns(db *sql.DB) error {
 		{"stage_status", `ALTER TABLE task ADD COLUMN stage_status TEXT NOT NULL DEFAULT ''`},
 		{"stage_expires_at", `ALTER TABLE task ADD COLUMN stage_expires_at TEXT NOT NULL DEFAULT ''`},
 		{"stage_bytes", `ALTER TABLE task ADD COLUMN stage_bytes INTEGER NOT NULL DEFAULT 0`},
+		{"owner_session", `ALTER TABLE task ADD COLUMN owner_session TEXT NOT NULL DEFAULT ''`},
 	}
 	for _, m := range migrations {
 		if !cols[m.col] {

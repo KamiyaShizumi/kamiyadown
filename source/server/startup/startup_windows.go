@@ -43,7 +43,12 @@ func Get() (Status, error) {
 	}
 	key, err := registry.OpenKey(registry.CURRENT_USER, runKey, registry.QUERY_VALUE)
 	if errors.Is(err, registry.ErrNotExist) {
-		return Status{Supported: true}, nil
+		return Status{
+			Supported: true,
+			Scope:     "user-login",
+			Mechanism: "Windows HKCU Run",
+			ScopeNote: "当前用户登录后在后台运行（严格按需开启，默认关闭；不安装系统级服务或计划任务）。",
+		}, nil
 	}
 	if err != nil {
 		return Status{Supported: true}, err

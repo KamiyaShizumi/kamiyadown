@@ -22,6 +22,10 @@ import (
 var retryCreateMu sync.Mutex
 
 func createTask(w http.ResponseWriter, r *http.Request) {
+	createTaskWithOwner(w, r, "", false)
+}
+
+func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession string, fromLAN bool) {
 	if r.Method != http.MethodPost {
 		util.Res{Message: "不支持的请求方法"}.Write(w)
 		return
@@ -70,6 +74,24 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 			util.Res{Message: "媒体下载地址无效"}.Write(w)
 			return
 		}
+		if fromLAN {
+			if (item.DownloadType != "video" && !lan.IsAllowedLANMediaURL(item.Audio)) || (item.DownloadType != "audio" && !lan.IsAllowedLANMediaURL(item.Video)) {
+				util.Res{Message: "局域网工作台仅允许拉取受支持的媒体源地址"}.Write(w)
+				return
+			}
+			for _, u := range item.AudioBackupURLs {
+				if !lan.IsAllowedLANMediaURL(u) {
+					util.Res{Message: "局域网工作台仅允许受支持的音频备用地址"}.Write(w)
+					return
+				}
+			}
+			for _, u := range item.VideoBackupURLs {
+				if !lan.IsAllowedLANMediaURL(u) {
+					util.Res{Message: "局域网工作台仅允许受支持的视频备用地址"}.Write(w)
+					return
+				}
+			}
+		}
 		switch strings.ToLower(item.OutputExt) {
 		case "", ".mp4", ".mkv", ".m4a", ".flac":
 		default:
@@ -90,7 +112,12 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 		}
 		item.Title = util.FilterFileName(item.Title)
 		item.Status = "waiting"
-		switch strings.ToLower(strings.TrimSpace(item.DeliveryMode)) {
+		item.OwnerSession = ownerSession
+		modeStr := strings.ToLower(strings.TrimSpace(item.DeliveryMode))
+		if fromLAN && modeStr == "" {
+			modeStr = "staged"
+		}
+		switch modeStr {
 		case "", "local":
 			item.DeliveryMode = "local"
 		case "direct":

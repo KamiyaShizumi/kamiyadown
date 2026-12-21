@@ -1,4 +1,5 @@
 import { ResJSON } from '../mixin'
+import { csrfHeaders } from './workbench'
 
 export type DeliveryMode = 'local' | 'direct' | 'staged'
 
@@ -114,6 +115,8 @@ export type LANStatus = {
     boundAddr?: string
     claimBaseUrl?: string
     claimEntryUrl?: string
+    workbenchEntryUrl?: string
+    activeSessions?: number
     tlsFingerprint?: string
     lastError?: string
     interfaces: LANInterface[]
@@ -238,7 +241,7 @@ export async function saveLANConfig(config: LANConfig): Promise<LANStatus> {
 export async function createLANClaim(taskId: number): Promise<LANClaim> {
     const res = await fetch('/api/lan/claims/create', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
         body: JSON.stringify({ taskId }),
         signal: AbortSignal.timeout(8000),
     }).then(r => r.json()) as ResJSON<LANClaim>
@@ -260,11 +263,20 @@ export async function listLANClaims(taskId = 0): Promise<LANClaim[]> {
 export async function revokeLANClaim(code: string): Promise<void> {
     const res = await fetch('/api/lan/claims/revoke', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
         body: JSON.stringify({ code }),
         signal: AbortSignal.timeout(8000),
     }).then(r => r.json()) as ResJSON
     if (!res.success) throw new Error(res.message || '撤销领取码失败')
+}
+
+export async function revokeAllLANSessions(): Promise<{ message: string; status?: LANStatus }> {
+    const res = await fetch('/api/lan/sessions/revoke', {
+        method: 'POST',
+        signal: AbortSignal.timeout(8000),
+    }).then(r => r.json()) as ResJSON<LANStatus>
+    if (!res.success) throw new Error(res.message || '撤销会话失败')
+    return { message: res.message, status: res.data }
 }
 
 export async function cleanLANStage(taskId = 0): Promise<{ message: string; status?: LANStatus }> {

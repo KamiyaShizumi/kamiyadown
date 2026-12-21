@@ -1,4 +1,5 @@
 import { ResJSON, timeoutController } from '../mixin'
+import { csrfHeaders } from '../lan/workbench'
 import { FavList, PlayInfo, SeasonInfo, TaskInitData, VideoInfo } from './type'
 
 /**
@@ -53,7 +54,8 @@ export const createTask = async (tasks: TaskInitData[]): Promise<ResJSON> => {
         signal,
         body: JSON.stringify(tasks),
         headers: {
-            'Content-Type': 'application/json'
+            'Content-Type': 'application/json',
+            ...csrfHeaders(),
         }
     }).then(res => res.json()) as ResJSON
 

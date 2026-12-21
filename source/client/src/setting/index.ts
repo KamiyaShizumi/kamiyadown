@@ -5,7 +5,8 @@ import { getFields, saveFields, getStartup, setStartup, StartupStatus } from './
 import { appearance, setAppearance, Appearance } from '../theme'
 import { Icon, IconName } from '../icons'
 import { PageHeading, confirmAction } from '../view'
-import { cleanLANStage, formatBinaryBytes, getLANStatus, LANInterface, LANStatus, saveLANConfig } from '../lan/data'
+import { cleanLANStage, formatBinaryBytes, getLANStatus, LANInterface, LANStatus, revokeAllLANSessions, saveLANConfig } from '../lan/data'
+import { isLANMode, logoutLANSession, WORKBENCH_CTX } from '../lan/workbench'
 
 const { a, button, dd, div, dl, dt, fieldset, h2, img, input, label, legend, p, span, form, select, option } = van.tags
 
@@ -70,9 +71,11 @@ export class SettingRoute {
         this.element = Route({
             rule: 'setting',
             Loader: () => div({ class: 'settings-page' },
-                PageHeading('设置', '外观、保存位置与应用偏好。'),
+                () => PageHeading(isLANMode() ? '会话与外观' : '设置', isLANMode() ? '当前设备会话状态与显示偏好；主机目录、网络、账号与自启仅限本机管理。' : '外观、保存位置与应用偏好。'),
                 div({ hidden: this.stopped },
-                    div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.LANSection(), this.StartupSection(), this.AppSection()),
+                    () => isLANMode()
+                        ? div({ class: 'settings-list' }, this.AppearanceSection(), this.LANSessionSection())
+                        : div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.LANSection(), this.StartupSection(), this.AppSection()),
                     p({ class: 'version-note' }, 'kamiyadown 2.3.0 · KamiyaShizumi'),
                 ),
                 div({ class: 'stopped-panel', hidden: () => !this.stopped.val, role: 'status' },
@@ -84,6 +87,11 @@ export class SettingRoute {
     }
 
     async load() {
+        if (isLANMode()) {
+            this.folderLoading.val = false
+            this.startupLoading.val = false
+            return
+        }
         this.folderLoading.val = true
         this.startupLoading.val = true
         this.folderMessage.val = ''
@@ -389,6 +397,32 @@ export class SettingRoute {
         )
     }
 
+    LANSessionSection() {
+        return div({ class: 'settings-section' }, h2('当前会话'),
+            div({ class: 'setting-panel lan-session-panel' },
+                p({ class: 'setting-description' }, () => `设备备注：${WORKBENCH_CTX.val.sessionLabel || '当前浏览器'} · 会话有效期至 ${WORKBENCH_CTX.val.expiresAt || '-'}`),
+                p({ class: 'setting-description' }, '出于安全隔离，主机下载目录、局域网接口、登录凭据与开机自启仅限在主机本机操作。'),
+                div({ class: 'lan-actions-row' },
+                    a({ class: 'btn btn-secondary', href: '/claim' }, '打开跨设备领取页'),
+                    button({
+                        type: 'button',
+                        class: 'btn btn-outline-danger lan-logout-btn',
+                        onclick: async () => {
+                            try {
+                                await logoutLANSession()
+                                location.hash = '#/work'
+                                location.reload()
+                            } catch (err) {
+                                this.actionError.val = err instanceof Error ? err.message : '退出失败'
+                            }
+                        },
+                    }, '退出当前会话'),
+                ),
+                p({ class: 'field-message text-danger', role: 'alert', hidden: () => !this.actionError.val }, this.actionError),
+            ),
+        )
+    }
+
     private LANDiscoveryPanel() {
         const deviceTypeLabel: Record<string, string> = {
             mobile: '手机',
@@ -417,15 +451,36 @@ export class SettingRoute {
             }),
             () => {
                 const st = this.lanStatus.val
-                const entryUrl = st?.claimEntryUrl || ''
-                if (!this.lanRunning.val || !entryUrl) return ''
-                const qrSrc = `/api/lan/qrcode?v=${encodeURIComponent(st?.updatedAt || entryUrl)}`
+                const wbUrl = st?.workbenchEntryUrl || (st?.claimBaseUrl ? `${st.claimBaseUrl}/` : '')
+                const claimUrl = st?.claimEntryUrl || ''
+                if (!this.lanRunning.val || !wbUrl) return ''
+                const qrSrc = `/api/lan/qrcode?v=${encodeURIComponent(st?.updatedAt || wbUrl)}`
                 return div({ class: 'lan-entry-box' },
-                    img({ class: 'lan-entry-qr', src: qrSrc, alt: '局域网接收页二维码', width: 112, height: 112 }),
+                    img({ class: 'lan-entry-qr', src: qrSrc, alt: '局域网工作台二维码', width: 112, height: 112 }),
                     div({ class: 'lan-entry-copy' },
-                        span({ class: 'setting-label' }, '轻量接收入口（免安装、无固定配对）'),
-                        p({ class: 'lan-entry-url is-mono' }, entryUrl),
-                        p({ class: 'lan-info-meta' }, '同局域网设备扫码或在浏览器打开此地址即可上线接收；若 mDNS 不可用，请始终使用此二维码或地址作为兜底。'),
+                        span({ class: 'setting-label' }, '完整工作台入口（直接打开即可解析下载，免安装、无固定配对）'),
+                        p({ class: 'lan-entry-url is-mono' }, wbUrl),
+                        claimUrl ? p({ class: 'lan-info-meta' }, `辅助跨设备领取码入口：${claimUrl}`) : '',
+                        p({ class: 'lan-info-meta' }, `当前活动工作台会话：${st?.activeSessions ?? 0} 个 · 若 mDNS 不可用，请直接使用此二维码或地址打开。`),
+                        div({ class: 'lan-actions-row' },
+                            button({
+                                type: 'button',
+                                class: 'btn btn-outline-danger btn-sm lan-revoke-sessions-btn',
+                                disabled: () => this.lanBusy.val || (st?.activeSessions ?? 0) === 0,
+                                onclick: async () => {
+                                    this.lanBusy.val = true
+                                    try {
+                                        const res = await revokeAllLANSessions()
+                                        if (res.status) this.applyLANStatus(res.status, false)
+                                        this.lanMessage.val = res.message
+                                    } catch (err) {
+                                        this.lanError.val = err instanceof Error ? err.message : '撤销会话失败'
+                                    } finally {
+                                        this.lanBusy.val = false
+                                    }
+                                },
+                            }, '撤销全部局域网会话'),
+                        ),
                     ),
                 )
             },
@@ -596,8 +651,8 @@ export class SettingRoute {
         return div({ class: 'settings-section' }, h2('启动'),
             div({ class: 'setting-panel' },
                 div({ class: 'setting-row' },
-                    div(label({ for: 'startup-switch', class: 'setting-label' }, '开机自启'),
-                        p({ id: 'startup-help', class: 'setting-description' }, '登录 Windows 后在托盘中运行，不自动打开浏览器。')),
+                    div(label({ for: 'startup-switch', class: 'setting-label' }, '登录后后台自启（默认关闭）'),
+                        p({ id: 'startup-help', class: 'setting-description' }, () => this.startup.val.scopeNote || '仅当前用户登录后在后台运行，严格按需开启，不等同于未登录开机即常驻。')),
                     input({ id: 'startup-switch', type: 'checkbox', role: 'switch', class: 'form-check-input startup-switch',
                         checked: this.startupChecked,
                         disabled: () => this.startupLoading.val || this.startupBusy.val || !!this.startupError.val || !this.startup.val.supported,
