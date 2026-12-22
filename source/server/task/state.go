@@ -98,6 +98,8 @@ var taskWorkers sync.WaitGroup
 var stopping bool
 var GlobalDownloadSem = util.NewSemaphore(3)
 var GlobalMergeSem = util.NewSemaphore(3)
+const GlobalMediaConnLimit = 24
+var GlobalMediaConnSem = util.NewSemaphore(GlobalMediaConnLimit)
 var downloadThreads atomic.Int32
 var terminalHooksMu sync.RWMutex
 var terminalHooks []func(int64)

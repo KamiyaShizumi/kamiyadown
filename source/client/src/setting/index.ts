@@ -7,6 +7,14 @@ import { Icon, IconName } from '../icons'
 import { PageHeading, confirmAction } from '../view'
 import { cleanLANStage, formatBinaryBytes, getLANStatus, LANInterface, LANStatus, revokeAllLANSessions, saveLANConfig } from '../lan/data'
 import { isLANMode, logoutLANSession, WORKBENCH_CTX } from '../lan/workbench'
+import {
+    DEFAULT_DOWNLOAD_THREADS,
+    describeLegacyThreads,
+    DOWNLOAD_TIERS,
+    findDownloadTier,
+    GLOBAL_MEDIA_CONN_LIMIT,
+    normalizeLoadedDownloadThreads,
+} from './downloadTier'
 
 const { a, button, dd, div, dl, dt, fieldset, h2, img, input, label, legend, p, span, form, select, option } = van.tags
 
@@ -27,7 +35,9 @@ export class SettingRoute {
     folderMessage = van.state('')
     folderError = van.state(false)
     maxConcurrent = van.state('3')
-    downloadThreads = van.state('6')
+    savedMaxConcurrent = van.state('3')
+    downloadThreads = van.state(DEFAULT_DOWNLOAD_THREADS)
+    savedDownloadThreads = van.state(DEFAULT_DOWNLOAD_THREADS)
     perfBusy = van.state(false)
     perfMessage = van.state('')
     perfError = van.state(false)
@@ -102,7 +112,9 @@ export class SettingRoute {
                 this.folder.val = fields.download_folder || ''
                 this.savedFolder.val = this.folder.val
                 this.maxConcurrent.val = fields.max_concurrent_downloads || '3'
-                this.downloadThreads.val = fields.download_threads || '6'
+                this.savedMaxConcurrent.val = this.maxConcurrent.val
+                this.downloadThreads.val = normalizeLoadedDownloadThreads(fields.download_threads)
+                this.savedDownloadThreads.val = this.downloadThreads.val
                 this.danmakuOpacity.val = fields.danmaku_opacity || '0.8'
                 this.danmakuArea.val = fields.danmaku_area || '0.5'
                 this.danmakuFontScale.val = fields.danmaku_font_scale || '1'
@@ -210,36 +222,66 @@ export class SettingRoute {
                         select({
                             id: 'max-concurrent', class: 'form-select', value: this.maxConcurrent, disabled: this.perfBusy,
                             onchange: async event => {
+                                const prev = this.savedMaxConcurrent.val
                                 const val = event.target.value
                                 this.maxConcurrent.val = val
                                 this.perfBusy.val = true; this.perfMessage.val = ''; this.perfError.val = false
                                 try {
                                     await saveFields([['max_concurrent_downloads', val]])
-                                    this.perfMessage.val = '并发设置已保存并立即生效。'
+                                    this.savedMaxConcurrent.val = val
+                                    this.perfMessage.val = '同时下载任务数已保存并立即生效。'
                                 } catch (error) {
+                                    this.maxConcurrent.val = prev
                                     this.perfError.val = true
-                                    this.perfMessage.val = error instanceof Error ? error.message : '保存失败'
+                                    this.perfMessage.val = error instanceof Error ? error.message : '保存失败，已恢复原设置'
                                 } finally { this.perfBusy.val = false }
                             },
                         }, [1, 2, 3, 4, 5, 6, 8].map(n => option({ value: String(n) }, `${n} 个任务`))),
+                        p({ class: 'setting-description' }, '控制同时运行的任务数，与单个任务的下载速度档位相互独立。'),
                     ),
-                    div({ class: 'perf-field' },
-                        label({ for: 'download-threads', class: 'setting-label' }, '单流并发连接数'),
-                        select({
-                            id: 'download-threads', class: 'form-select', value: this.downloadThreads, disabled: this.perfBusy,
-                            onchange: async event => {
-                                const val = event.target.value
-                                this.downloadThreads.val = val
+                    div({ class: 'perf-field download-tier-field' },
+                        span({ class: 'setting-label', id: 'download-tier-label' }, '下载速度档位'),
+                        div({
+                            class: 'download-tier-group',
+                            role: 'radiogroup',
+                            'aria-labelledby': 'download-tier-label',
+                        }, DOWNLOAD_TIERS.map(tier => button({
+                            type: 'button',
+                            role: 'radio',
+                            'data-tier-value': tier.value,
+                            'aria-checked': () => this.downloadThreads.val === tier.value ? 'true' : 'false',
+                            class: () => `btn download-tier-btn ${this.downloadThreads.val === tier.value ? 'is-selected' : ''}`,
+                            disabled: this.perfBusy,
+                            onclick: async () => {
+                                if (this.perfBusy.val) return
+                                const prev = this.savedDownloadThreads.val
+                                this.downloadThreads.val = tier.value
                                 this.perfBusy.val = true; this.perfMessage.val = ''; this.perfError.val = false
                                 try {
-                                    await saveFields([['download_threads', val]])
-                                    this.perfMessage.val = '线程设置已保存并立即生效。'
+                                    await saveFields([['download_threads', tier.value]])
+                                    this.savedDownloadThreads.val = tier.value
+                                    this.perfMessage.val = `已保存为「${tier.label}」（${tier.detail}），仅对未开始的新任务生效。`
                                 } catch (error) {
+                                    this.downloadThreads.val = prev
                                     this.perfError.val = true
-                                    this.perfMessage.val = error instanceof Error ? error.message : '保存失败'
+                                    this.perfMessage.val = error instanceof Error ? `保存失败，已恢复原设置：${error.message}` : '保存失败，已恢复原设置'
                                 } finally { this.perfBusy.val = false }
                             },
-                        }, [1, 2, 4, 6, 8, 12, 16].map(n => option({ value: String(n) }, n === 1 ? '1 线程 (单连接)' : `${n} 线程 (分段加速)`))),
+                        },
+                            span({ class: 'download-tier-name' }, tier.label),
+                            span({ class: 'download-tier-meta' }, tier.detail),
+                        ))),
+                        () => {
+                            const legacyNote = describeLegacyThreads(this.downloadThreads.val)
+                            return legacyNote ? p({ class: 'download-tier-legacy-note', role: 'status' }, legacyNote) : ''
+                        },
+                        p({ class: 'setting-description download-tier-help' },
+                            () => {
+                                const cur = findDownloadTier(this.downloadThreads.val)
+                                const curText = cur ? `当前「${cur.label}」单任务合计上限 ${cur.connections} 连接。` : `当前旧值单任务合计上限 ${this.downloadThreads.val} 连接。`
+                                return `${curText}多任务共享全局上限 ${GLOBAL_MEDIA_CONN_LIMIT} 连接；源站不支持分段或缺少强 ETag 时会自动回退单流，连接数越多不保证实际越快。仅调整网络连接并发，不改变画质、音质与编码。`
+                            },
+                        ),
                     ),
                 ),
                 p({ class: () => `field-message ${this.perfError.val ? 'text-danger' : 'text-success'}`, role: 'status', hidden: () => !this.perfMessage.val }, this.perfMessage),

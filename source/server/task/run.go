@@ -128,11 +128,53 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 			return err
 		}
 
-		// Download audio, video, and optional danmaku concurrently.
+		// Snapshot concurrency tier once at task start so later changes only affect unstarted tasks.
+		threads := GetDownloadThreads()
+		if threads < 1 {
+			threads = 1
+		} else if threads > 16 {
+			threads = 16
+		}
+		taskConnSem := util.NewSemaphore(threads)
+		dlOpts := DownloadOptions{
+			Threads:     threads,
+			TaskConnSem: taskConnSem,
+		}
+
+		// Normal tier (threads == 1): download media tracks strictly sequentially (peak source concurrency = 1).
+		// Higher tiers: download tracks concurrently sharing ONE per-task connection semaphore.
 		var wg sync.WaitGroup
 		var errOnce sync.Once
 		var firstErr error
-		threads := GetDownloadThreads()
+		setErr := func(e error) {
+			errOnce.Do(func() {
+				firstErr = e
+				if t.cancel != nil {
+					t.cancel()
+				}
+			})
+		}
+
+		if threads == 1 {
+			for i, item := range media {
+				fragPath := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+item.kind)
+				fragments[i] = fragPath
+				if dlErr := DownloadMediaWithOptions(client, item.urls, t, item.kind, dlOpts); dlErr != nil {
+					setErr(fmt.Errorf("下载%s失败：%w", item.kind, dlErr))
+					return firstErr
+				}
+			}
+			if t.IncludeDanmaku && t.DownloadType != "audio" {
+				assPath, dmErr := t.prepareDanmaku(client)
+				if dmErr != nil {
+					setErr(dmErr)
+					return firstErr
+				}
+				danmakuASSPath = assPath
+				tempDanmakuASS = assPath
+			}
+			return firstErr
+		}
 
 		for i, item := range media {
 			idx := i
@@ -142,13 +184,8 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if dlErr := DownloadMediaWithMirrors(client, it.urls, t, it.kind, threads); dlErr != nil {
-					errOnce.Do(func() {
-						firstErr = fmt.Errorf("下载%s失败：%w", it.kind, dlErr)
-						if t.cancel != nil {
-							t.cancel()
-						}
-					})
+				if dlErr := DownloadMediaWithOptions(client, it.urls, t, it.kind, dlOpts); dlErr != nil {
+					setErr(fmt.Errorf("下载%s失败：%w", it.kind, dlErr))
 				}
 			}()
 		}
@@ -158,12 +195,7 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 				defer wg.Done()
 				assPath, dmErr := t.prepareDanmaku(client)
 				if dmErr != nil {
-					errOnce.Do(func() {
-						firstErr = dmErr
-						if t.cancel != nil {
-							t.cancel()
-						}
-					})
+					setErr(dmErr)
 					return
 				}
 				danmakuASSPath = assPath

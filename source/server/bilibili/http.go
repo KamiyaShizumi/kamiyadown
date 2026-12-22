@@ -65,8 +65,6 @@ func (err *HTTPStatusError) Error() string {
 	return fmt.Sprintf("下载服务器返回 HTTP %d", err.Code)
 }
 
-const maxRetryAfterDelay = 60 * time.Second
-
 func parseRetryAfter(raw string, now time.Time) time.Duration {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -76,19 +74,12 @@ func parseRetryAfter(raw string, now time.Time) time.Duration {
 		if secs <= 0 {
 			return 0
 		}
-		d := time.Duration(secs) * time.Second
-		if d > maxRetryAfterDelay {
-			return maxRetryAfterDelay
-		}
-		return d
+		return time.Duration(secs) * time.Second
 	}
 	if at, err := http.ParseTime(raw); err == nil {
 		d := at.Sub(now)
 		if d <= 0 {
 			return 0
-		}
-		if d > maxRetryAfterDelay {
-			return maxRetryAfterDelay
 		}
 		return d
 	}

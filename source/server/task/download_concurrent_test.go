@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -191,7 +192,7 @@ func TestConcurrentRangeFallbacksAndSafetyBoundaries(t *testing.T) {
 		}
 	})
 
-	t.Run("missing_and_weak_etag_fallback_to_single_stream_no_dup", func(t *testing.T) {
+	t.Run("missing_and_weak_etag_atomic_full_get_fallback", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			etag string
@@ -201,7 +202,7 @@ func TestConcurrentRangeFallbacksAndSafetyBoundaries(t *testing.T) {
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				payload := deterministicPayload(3 * 1024 * 1024)
-				srv, reqs, served, peak := serveThrottledRange(t, payload, tc.etag, 0, 0, nil)
+				srv, reqs, _, peak := serveThrottledRange(t, payload, tc.etag, 0, 0, nil)
 				tk := newTestTask(t)
 				if err := DownloadMediaWithOptions(&bilibili.BiliClient{}, []string{srv.URL}, tk, "video", DownloadOptions{Threads: 4}); err != nil {
 					t.Fatal(err)
@@ -210,9 +211,9 @@ func TestConcurrentRangeFallbacksAndSafetyBoundaries(t *testing.T) {
 				if err != nil || sha256Hex(got) != sha256Hex(payload) {
 					t.Fatalf("content mismatch: err=%v", err)
 				}
-				if peak.Load() != 1 || reqs.Load() != 2 || served.Load() != int64(len(payload)) {
-					t.Fatalf("expected sequential continuation (peak=1, reqs=2, served=%d), got peak=%d reqs=%d served=%d",
-						len(payload), peak.Load(), reqs.Load(), served.Load())
+				// Discards bounded probe and issues one fresh full GET (never splices unvalidated 206 + range).
+				if peak.Load() != 1 || reqs.Load() != 2 {
+					t.Fatalf("expected atomic full-GET fallback (peak=1, reqs=2), got peak=%d reqs=%d", peak.Load(), reqs.Load())
 				}
 			})
 		}
@@ -230,7 +231,7 @@ func TestConcurrentRangeFallbacksAndSafetyBoundaries(t *testing.T) {
 			t.Fatalf("small file mismatch: err=%v", err)
 		}
 		if peak.Load() != 1 || reqs.Load() != 2 {
-			t.Fatalf("expected sequential small file (peak=1 reqs=2), got peak=%d reqs=%d", peak.Load(), reqs.Load())
+			t.Fatalf("expected atomic small file fallback (peak=1 reqs=2), got peak=%d reqs=%d", peak.Load(), reqs.Load())
 		}
 
 		chunkedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -519,4 +520,145 @@ func TestStagedSingleTrackRealPathWithConcurrentRange(t *testing.T) {
 	}
 	_ = io.Discard
 	_ = context.Background
+}
+
+func TestNoStrongETagSameLengthAtoBNoCorruption(t *testing.T) {
+	const sz = 1024 * 1024
+	payloadA := bytes.Repeat([]byte("A"), sz)
+	payloadB := bytes.Repeat([]byte("B"), sz)
+	wantB := sha256Hex(payloadB)
+
+	for _, etag := range []string{"", `W/"weak-same-len"`} {
+		name := "missing_etag"
+		if etag != "" {
+			name = "weak_etag"
+		}
+		t.Run(name, func(t *testing.T) {
+			var reqs atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := reqs.Add(1)
+				if etag != "" {
+					w.Header().Set("ETag", etag)
+				}
+				if n == 1 && r.Header.Get("Range") != "" {
+					s, e, ok := parseRangeHeader(r.Header.Get("Range"), sz)
+					if !ok {
+						http.Error(w, "bad", http.StatusBadRequest)
+						return
+					}
+					w.Header().Set("Accept-Ranges", "bytes")
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, sz))
+					w.Header().Set("Content-Length", strconv.Itoa(e-s+1))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(payloadA[s : e+1])
+					return
+				}
+				// Object flipped to same-length B after probe -> full GET returns pure B
+				w.Header().Set("Content-Length", strconv.Itoa(sz))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payloadB)
+			}))
+			defer srv.Close()
+
+			tk := newTestTask(t)
+			if err := DownloadMediaWithOptions(&bilibili.BiliClient{}, []string{srv.URL}, tk, "video", DownloadOptions{Threads: 4}); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(filepath.Join(tk.Folder, "1.video"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if sha256Hex(got) != wantB {
+				t.Fatalf("expected pure payload B without A+B corruption (first=%q last=%q)", got[0], got[len(got)-1])
+			}
+		})
+	}
+}
+
+func TestLongRetryAfterAbortsInsteadOfTruncating(t *testing.T) {
+	var reqs atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		reqs.Add(1)
+		w.Header().Set("Retry-After", "120")
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+
+	tk := newTestTask(t)
+	start := time.Now()
+	err := DownloadMediaWithOptions(&bilibili.BiliClient{}, []string{srv.URL}, tk, "video", DownloadOptions{Threads: 4})
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected pause error on Retry-After > maxWaitableRetryAfter")
+	}
+	if !strings.Contains(err.Error(), "120") {
+		t.Fatalf("expected error to report 120s wait, got: %v", err)
+	}
+	if elapsed > 500*time.Millisecond || reqs.Load() != 1 {
+		t.Fatalf("must abort immediately without truncating/retrying early: elapsed=%v reqs=%d", elapsed, reqs.Load())
+	}
+}
+
+func TestNormalTierDualTrackPeakConcurrencyOne(t *testing.T) {
+	videoBytes, err := os.ReadFile(filepath.Join("testdata", "video.mp4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inFlight atomic.Int64
+	var peak atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cur := inFlight.Add(1)
+		defer inFlight.Add(-1)
+		for {
+			prev := peak.Load()
+			if cur <= prev || peak.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		time.Sleep(35 * time.Millisecond)
+		w.Header().Set("Content-Length", strconv.Itoa(len(videoBytes)))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(videoBytes)
+	}))
+	defer srv.Close()
+
+	outDir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(outDir, "normal.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, err = db.Exec(`CREATE TABLE task(
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		bvid TEXT, cid INTEGER, format INTEGER, title TEXT, owner TEXT, cover TEXT, status TEXT, folder TEXT,
+		duration INTEGER, download_type TEXT, output_ext TEXT DEFAULT '', stream_info TEXT DEFAULT '',
+		error_message TEXT DEFAULT '', include_danmaku INTEGER DEFAULT 0, danmaku_status TEXT DEFAULT '',
+		danmaku_count INTEGER DEFAULT 0, video_width INTEGER DEFAULT 0, video_height INTEGER DEFAULT 0,
+		epid INTEGER DEFAULT 0, video_codec TEXT DEFAULT '', audio_codec TEXT DEFAULT '', retry_of INTEGER DEFAULT 0,
+		delivery_mode TEXT DEFAULT '', stage_status TEXT DEFAULT '', stage_expires_at TEXT DEFAULT '', stage_bytes INTEGER DEFAULT 0,
+		owner_session TEXT DEFAULT '', stage_space_status TEXT DEFAULT '', stage_size_basis TEXT DEFAULT '',
+		stage_required_bytes INTEGER DEFAULT 0, queue_priority INTEGER DEFAULT 0,
+		create_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := GetDownloadThreads()
+	SetDownloadThreads(1)
+	defer SetDownloadThreads(orig)
+
+	tk := &Task{TaskInDB: TaskInDB{TaskInitOption: TaskInitOption{
+		Bvid: "BV1KX4y1V7sA", Cid: 9201, Format: 80, Title: "normal-seq", Owner: "fixture",
+		Cover: "https://example.com/c.jpg", Status: "waiting", Folder: outDir, Duration: 1,
+		DownloadType: "merge", OutputExt: ".mp4", Video: srv.URL + "/v", Audio: srv.URL + "/a",
+	}}}
+	if err := tk.Create(db); err != nil {
+		t.Fatal(err)
+	}
+	if err := tk.execute(db, &bilibili.BiliClient{}); err != nil {
+		t.Fatalf("normal tier merge execute failed: %v", err)
+	}
+	if peak.Load() != 1 {
+		t.Fatalf("normal tier dual-track MUST have peak concurrency 1, got %d", peak.Load())
+	}
 }

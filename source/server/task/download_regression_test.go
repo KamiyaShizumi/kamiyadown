@@ -286,7 +286,7 @@ func TestUnalignedMultiChunkDownloadNoDuplicateUpstream(t *testing.T) {
 		size         int
 		wantRequests int64
 	}{
-		{name: "probe_plus_unaligned_tail", size: 500123, wantRequests: 2},
+		{name: "probe_plus_unaligned_tail", size: 600123, wantRequests: 2},
 		{name: "probe_plus_2MiB_plus_small_tail", size: 2*1024*1024 + 300123, wantRequests: 3},
 	}
 
@@ -370,24 +370,33 @@ func TestDownloadSlowTrickleSucceedsAndRealStallCancels(t *testing.T) {
 	defer func() { downloadIdleTimeout = origTimeout }()
 
 	t.Run("ranged_slow_trickle_succeeds", func(t *testing.T) {
-		payload := deterministicPayload(300123) // probe 256 KiB + tail 37,979 B
+		payload := deterministicPayload(600123) // probe 256 KiB + unaligned tail (>= 512 KiB concurrent threshold)
 		wantHash := sha256Hex(payload)
 		var reqCount atomic.Int64
 		var bytesServed atomic.Int64
 
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			reqCount.Add(1)
-			start, end, ok := parseRangeHeader(r.Header.Get("Range"), len(payload))
-			if !ok {
-				http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
-				return
+			rng := r.Header.Get("Range")
+			var slice []byte
+			if rng == "" {
+				slice = payload
+				w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+				w.WriteHeader(http.StatusOK)
+			} else {
+				start, end, ok := parseRangeHeader(rng, len(payload))
+				if !ok {
+					http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+					return
+				}
+				slice = payload[start : end+1]
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("ETag", `"trickle-v1"`)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
+				w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+				w.WriteHeader(http.StatusPartialContent)
 			}
-			slice := payload[start : end+1]
 			bytesServed.Add(int64(len(slice)))
-			w.Header().Set("Accept-Ranges", "bytes")
-			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
-			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
-			w.WriteHeader(http.StatusPartialContent)
 			flusher, _ := w.(http.Flusher)
 			for off := 0; off < len(slice); off += 8 * 1024 {
 				chunkEnd := off + 8*1024

@@ -327,6 +327,18 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .download-options .danmaku-option-row { display: flex; align-items: center; gap: 10px; margin-bottom: 0; cursor: pointer; font-weight: 700; }
 .danmaku-option-label { font-size: .9375rem; }
 .perf-field { display: grid; gap: 8px; min-width: 0; }
+.download-tier-field { grid-column: 1 / -1; }
+.download-tier-group { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.download-tier-btn { display: grid; gap: 3px; justify-items: start; text-align: left; padding: 10px 12px; min-height: 54px; border: 1px solid var(--line); border-radius: var(--radius-control); background: var(--surface); color: var(--ink); }
+.download-tier-btn:hover:not(:disabled) { background: var(--surface-soft); border-color: var(--accent); }
+.download-tier-btn.is-selected { border-color: var(--accent); background: var(--accent-soft); color: var(--ink); }
+.download-tier-name { font-size: .9375rem; font-weight: 700; }
+.download-tier-meta { font-size: .75rem; color: var(--muted); font-weight: 400; line-height: 1.35; }
+.download-tier-legacy-note { margin: 0; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--warn-ink); background: var(--warn-soft); color: var(--ink); font-size: .8125rem; }
+.download-tier-help { margin: 0; }
+@media (max-width: 720px) {
+    .download-tier-group { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 .quality-select { width: auto; min-width: 176px; max-width: 230px; flex: 0 0 auto; font-size: .875rem; }
 .parse-progress { display: grid; gap: 14px; padding: 24px 0; }
 .parse-progress > p { color: var(--muted); }
