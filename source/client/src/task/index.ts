@@ -21,6 +21,10 @@ import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../v
 import { PlayerModalComp } from './playerModal'
 import { Icon } from '../icons'
 import {
+    computeTransferOverview,
+    TransferOverview,
+} from './overview'
+import {
     buildRetryTaskInit,
     formatRetrySummary,
     planFailedTaskRetries,
@@ -122,6 +126,27 @@ export class TaskRoute {
     recoverError = van.state('')
     private lastClaimPollAt = 0
     failedCount = van.derive(() => this.tasks.val.filter(t => t.state.val === 'error').length)
+    overview = van.derive<TransferOverview>(() => computeTransferOverview(
+        this.tasks.val.map(t => ({
+            id: t.id,
+            status: t.state.val,
+            phase: t.phase.val,
+            speed: t.speed.val,
+            received: t.received.val,
+            total: t.total.val,
+            known: t.known.val,
+            deliveryMode: t.deliveryMode,
+            stageStatus: t.stageStatusState.val,
+            queueHeld: t.queueHeldState.val,
+            audioTrackState: t.audioTrack.val?.state,
+            videoTrackState: t.videoTrack.val?.state,
+        })),
+        {
+            syncState: this.syncState.val,
+            hasMore: this.hasMore.val,
+            isLAN: isLANMode(),
+        },
+    ))
     filtered = van.derive(() => this.tasks.val.filter(task => {
         const matchesStatus = this.filter.val === 'all' || (this.filter.val === 'active' ? ['waiting', 'running'].includes(task.state.val) : task.state.val === this.filter.val)
         return matchesStatus && (task.title + ' ' + task.owner).toLocaleLowerCase().includes(this.query.val.toLocaleLowerCase().trim())
@@ -217,25 +242,7 @@ export class TaskRoute {
                     p(() => this.error.val || this.pollError.val), button({ class: 'btn btn-secondary', onclick: () => this.load() }, '重试'),
                 ),
                 () => this.loading.val ? LoadingBox() : div(
-                    div({ class: 'download-summary' },
-                        p({ class: 'task-count', role: 'status' }, () => `已加载 ${this.tasks.val.length} 项，当前显示 ${this.filtered.val.length} 项`),
-                        div({ class: 'summary-right' },
-                            () => this.syncState.val === 'synced' && this.lastSyncedAt.val > 0
-                                ? span({ class: 'sync-fresh-pill', 'data-sync-state': 'synced' }, `已同步 ${formatSyncClock(this.lastSyncedAt.val)}`)
-                                : '',
-                            p({ class: 'total-download-speed', 'aria-label': '所有任务的总下载速度' }, Icon('download'), span('总下载速度'), span({ class: 'speed-value' }, () => formatSpeed(this.totalSpeed.val)),
-                                span({ class: 'download-count', hidden: () => this.downloadCount.val === 0 }, () => `${this.downloadCount.val} 项下载中`)),
-                            button({
-                                class: 'btn btn-link summary-expand-all',
-                                type: 'button',
-                                hidden: () => !this.filtered.val.length,
-                                onclick: () => {
-                                    const anyCollapsed = this.filtered.val.some(t => !t.expanded.val)
-                                    this.filtered.val.forEach(t => t.expanded.val = anyCollapsed)
-                                },
-                            }, () => this.filtered.val.some(t => !t.expanded.val) ? '全部展开' : '全部收起'),
-                        ),
-                    ),
+                    this.TransferOverviewCard(),
                     this.TaskList(),
                     () => this.filtered.val.length ? '' : div(this.tasks.val.length
                         ? EmptyState('download', '没有匹配的下载', '试试其他状态，或更换搜索词。')
@@ -541,6 +548,88 @@ export class TaskRoute {
             const actionBtn = el.querySelector('.lan-save-local-btn, .task-switch-direct-btn, .task-retry-one-btn, .task-title:not(:disabled), .task-expand-btn') as HTMLElement | null
             actionBtn?.focus({ preventScroll: true })
         })
+    }
+
+    TransferOverviewCard() {
+        const { section, h2 } = van.tags
+        return () => {
+            const ov = this.overview.val
+            return section({
+                class: () => `transfer-overview is-${ov.healthKind}${ov.isStale ? ' is-stale' : ''}`,
+                'aria-label': '当前设备传输概览',
+                'data-health': ov.healthKind,
+                'data-stale': ov.isStale ? 'true' : 'false',
+            },
+                div({ class: 'overview-head' },
+                    div({ class: 'overview-title-group' },
+                        h2({ class: 'overview-title' }, '当前设备传输概览'),
+                        span({ class: `overview-health-pill is-${ov.healthKind}`, role: 'status' }, ov.healthBadge),
+                    ),
+                    this.syncState.val === 'synced' && this.lastSyncedAt.val > 0
+                        ? span({ class: 'sync-fresh-pill', 'data-sync-state': 'synced' }, `已同步 ${formatSyncClock(this.lastSyncedAt.val)}`)
+                        : ov.isStale
+                            ? span({ class: 'sync-fresh-pill is-stale', 'data-sync-state': this.syncState.val }, '旧快照')
+                            : '',
+                ),
+                p({ class: 'overview-health-detail' }, ov.healthDetail),
+                div({ class: 'overview-counts' },
+                    div({ class: 'overview-stat', 'data-overview-bucket': 'downloading' },
+                        span({ class: 'overview-stat-label' }, '下载中'),
+                        span({ class: 'overview-stat-value' }, String(ov.counts.downloading)),
+                    ),
+                    div({ class: 'overview-stat', 'data-overview-bucket': 'waiting' },
+                        span({ class: 'overview-stat-label' }, '排队中'),
+                        span({ class: 'overview-stat-value' }, String(ov.counts.waiting)),
+                    ),
+                    div({ class: 'overview-stat', 'data-overview-bucket': 'held' },
+                        span({ class: 'overview-stat-label' }, '已暂缓'),
+                        span({ class: 'overview-stat-value' }, String(ov.counts.held)),
+                    ),
+                    div({ class: 'overview-stat', 'data-overview-bucket': 'processing' },
+                        span({ class: 'overview-stat-label' }, '处理/交付'),
+                        span({ class: 'overview-stat-value' }, String(ov.counts.processing)),
+                    ),
+                ),
+                (ov.counts.readyToSave > 0 || ov.counts.failed > 0)
+                    ? div({ class: 'overview-secondary-chips' },
+                        ov.counts.readyToSave > 0
+                            ? span({ class: 'overview-chip is-ready', 'data-overview-bucket': 'readyToSave' }, `暂存可保存 ${ov.counts.readyToSave}`)
+                            : '',
+                        ov.counts.failed > 0
+                            ? span({ class: 'overview-chip is-failed', 'data-overview-bucket': 'failed' }, `失败 ${ov.counts.failed}`)
+                            : '',
+                    )
+                    : '',
+                div({ class: 'overview-metrics' },
+                    div({ class: 'overview-metric overview-metric-speed total-download-speed', 'aria-label': '源站拉取速率' },
+                        div({ class: 'overview-metric-head' },
+                            span({ class: 'overview-metric-label' }, Icon('download'), span('源站拉取速率')),
+                            span({ class: 'speed-value' }, ov.sourceSpeedText),
+                        ),
+                        p({ class: 'overview-metric-hint' }, '主机向源站抓取速度，非局域网交付或网卡速率'),
+                    ),
+                    div({ class: 'overview-metric overview-metric-remaining', 'aria-label': '当前拉取轨道剩余' },
+                        div({ class: 'overview-metric-head' },
+                            span({ class: 'overview-metric-label' }, '当前拉取轨道剩余'),
+                            span({ class: 'overview-remaining-value' }, ov.remainingText),
+                        ),
+                        p({ class: 'overview-metric-hint' }, ov.remainingScopeHint),
+                    ),
+                ),
+                div({ class: 'overview-foot' },
+                    p({ class: 'task-count', role: 'status' }, () => `${ov.scopeText} · 当前筛选显示 ${this.filtered.val.length} 项`),
+                    button({
+                        class: 'btn btn-link summary-expand-all',
+                        type: 'button',
+                        hidden: () => !this.filtered.val.length,
+                        onclick: () => {
+                            const anyCollapsed = this.filtered.val.some(t => !t.expanded.val)
+                            this.filtered.val.forEach(t => t.expanded.val = anyCollapsed)
+                        },
+                    }, () => this.filtered.val.some(t => !t.expanded.val) ? '全部展开' : '全部收起'),
+                ),
+            )
+        }
     }
 
     SyncStatusBar() {
