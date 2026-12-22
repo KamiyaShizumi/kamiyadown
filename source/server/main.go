@@ -41,7 +41,6 @@ var background = flag.Bool("background", false, "在后台启动，不打开浏�
 var headless = flag.Bool("headless", false, "不显示托盘，用于后台托管或本地验证")
 var dataDir = flag.String("data-dir", "", "数据与日志目录（优先覆盖平台默认路径；macOS 默认位于 Application Support/Logs）")
 var allowLoopbackMedia = flag.Bool("allow-loopback-media", false, "仅用于隔离合成测试：允许 LAN 工作台拉取本机回环测试媒体")
-var simulateFreeBytes = flag.Int64("simulate-free-bytes", -1, "仅用于隔离合成测试：模拟主机剩余磁盘字节数（>=0 生效）")
 var port = flag.Int("port", HTTP_PORT, "HTTP 服务端口")
 var activePort = HTTP_PORT
 var urlLocal string
@@ -113,9 +112,7 @@ func main() {
 		log.SetOutput(io.MultiWriter(os.Stderr, rl))
 	}
 	lan.SetAllowLoopbackMedia(*allowLoopbackMedia)
-	if *simulateFreeBytes >= 0 {
-		lan.SetSimulatedFreeBytes(*simulateFreeBytes)
-	}
+	applyTestFreeSpaceOverride()
 	urlLocal = fmt.Sprintf("http://127.0.0.1:%d", activePort)
 	urlLocalUnix = fmt.Sprintf("%s?___%d", urlLocal, time.Now().UnixMilli())
 	// Reserve the port before touching SQLite. A second launch must never

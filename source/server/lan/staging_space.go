@@ -21,45 +21,32 @@ const (
 )
 
 var (
-	diskSpaceMu              sync.RWMutex
-	simulatedFreeBytes int64 = -1
-	diskFreeSpaceFn          = osDiskFreeSpace
+	diskSpaceMu     sync.RWMutex
+	diskFreeSpaceFn = osDiskFreeSpace
 )
-
-// SetSimulatedFreeBytes overrides OS free-space queries when bytes >= 0 (used only for isolated tests).
-// Passing a negative value restores the platform free-space query.
-func SetSimulatedFreeBytes(bytes int64) {
-	diskSpaceMu.Lock()
-	simulatedFreeBytes = bytes
-	diskSpaceMu.Unlock()
-}
 
 // SetDiskFreeSpaceProviderForTest injects a custom free-space query and returns a restore function.
 func SetDiskFreeSpaceProviderForTest(fn func(dir string) (int64, error)) func() {
 	diskSpaceMu.Lock()
 	prevFn := diskFreeSpaceFn
-	prevSim := simulatedFreeBytes
 	if fn != nil {
 		diskFreeSpaceFn = fn
 	}
-	simulatedFreeBytes = -1
 	diskSpaceMu.Unlock()
 	return func() {
 		diskSpaceMu.Lock()
 		diskFreeSpaceFn = prevFn
-		simulatedFreeBytes = prevSim
 		diskSpaceMu.Unlock()
 	}
 }
 
 func QueryDiskFreeSpace(dir string) (int64, error) {
-	diskSpaceMu.RLock()
-	sim := simulatedFreeBytes
-	fn := diskFreeSpaceFn
-	diskSpaceMu.RUnlock()
-	if sim >= 0 {
+	if sim, ok := simulatedFreeSpaceOverride(); ok {
 		return sim, nil
 	}
+	diskSpaceMu.RLock()
+	fn := diskFreeSpaceFn
+	diskSpaceMu.RUnlock()
 	return fn(dir)
 }
 
