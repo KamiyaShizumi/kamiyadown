@@ -122,7 +122,7 @@ func notifyTerminalHooks(taskID int64) {
 }
 
 func init() {
-	downloadThreads.Store(6)
+	downloadThreads.Store(4)
 }
 
 func SetDownloadThreads(n int) {

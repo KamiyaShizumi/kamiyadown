@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"time"
 )
 
 type BiliClient struct {
@@ -86,8 +87,9 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		contentRange := response.Header.Get("Content-Range")
+		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
 		response.Body.Close()
-		return nil, &HTTPStatusError{Code: response.StatusCode, ContentRange: contentRange}
+		return nil, &HTTPStatusError{Code: response.StatusCode, ContentRange: contentRange, RetryAfter: retryAfter}
 	}
 	return response, nil
 }

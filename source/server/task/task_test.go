@@ -380,6 +380,8 @@ func TestRangeMultiThreadDownloadAndMirrorFailover(t *testing.T) {
 		if end >= int64(len(payload)) {
 			end = int64(len(payload)) - 1
 		}
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("ETag", `"fixture-mirror-v1"`)
 		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
 		w.Header().Set("Content-Length", strconv.FormatInt(end-start+1, 10))
 		w.WriteHeader(http.StatusPartialContent)

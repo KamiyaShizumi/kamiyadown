@@ -20,6 +20,239 @@ import (
 const progressInterval = 200 * time.Millisecond
 var downloadIdleTimeout = 45 * time.Second
 const probeChunkBytes int64 = 256 * 1024
+const minConcurrentRangeFileBytes int64 = 512 * 1024
+
+// DownloadOptions controls bounded single-file HTTP download behavior.
+type DownloadOptions struct {
+	Threads           int   // 1 = single stream; >1 = bounded concurrent range (clamped to [1, 16])
+	MaxBytesPerSecond int64 // 0 = unlimited; >0 = shared aggregate rate cap across all workers
+	MaxTotalRetries   int   // 0 = default bounded budget max(4, min(8, workerCount*2))
+	MaxFileBytes      int64 // 0 = unlimited; >0 = strict file size budget enforced before Truncate and on write
+	NoOverwrite       bool  // true = refuse to overwrite an existing destination fragment
+}
+
+// strongETag returns a trimmed quoted strong ETag, or "" if missing, unquoted, or weak (W/...).
+func strongETag(h http.Header) string {
+	raw := strings.TrimSpace(h.Get("ETag"))
+	if raw == "" || strings.HasPrefix(strings.ToLower(raw), "w/") {
+		return ""
+	}
+	if len(raw) < 2 || raw[0] != '"' || raw[len(raw)-1] != '"' {
+		return ""
+	}
+	return raw
+}
+
+// backoffGate coordinates rate-limit backoff across all concurrent workers of a file.
+type backoffGate struct {
+	untilUnixNano atomic.Int64
+}
+
+func (g *backoffGate) DelayFor(d time.Duration) {
+	if g == nil || d <= 0 {
+		return
+	}
+	target := time.Now().Add(d).UnixNano()
+	for {
+		prev := g.untilUnixNano.Load()
+		if prev >= target {
+			return
+		}
+		if g.untilUnixNano.CompareAndSwap(prev, target) {
+			return
+		}
+	}
+}
+
+func (g *backoffGate) Wait(ctx context.Context) error {
+	if g == nil {
+		return ctx.Err()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		until := g.untilUnixNano.Load()
+		remaining := time.Until(time.Unix(0, until))
+		if remaining <= 0 {
+			return nil
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+type retryBudget struct {
+	limit int32
+	used  atomic.Int32
+}
+
+func newRetryBudget(limit int) *retryBudget {
+	if limit < 0 {
+		limit = 0
+	}
+	return &retryBudget{limit: int32(limit)}
+}
+
+func (b *retryBudget) Consume() bool {
+	if b == nil {
+		return true
+	}
+	for {
+		cur := b.used.Load()
+		if cur >= b.limit {
+			return false
+		}
+		if b.used.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+// sharedRateLimiter enforces an aggregate bytes-per-second cap across concurrent workers.
+type sharedRateLimiter struct {
+	mu     sync.Mutex
+	bps    float64
+	burst  float64
+	tokens float64
+	last   time.Time
+}
+
+func newSharedRateLimiter(bps int64) *sharedRateLimiter {
+	if bps <= 0 {
+		return nil
+	}
+	burst := float64(bps) / 4
+	if burst < 16*1024 {
+		burst = 16 * 1024
+	}
+	if burst > 256*1024 {
+		burst = 256 * 1024
+	}
+	return &sharedRateLimiter{
+		bps:    float64(bps),
+		burst:  burst,
+		tokens: burst,
+		last:   time.Now(),
+	}
+}
+
+func (l *sharedRateLimiter) maxChunk() int {
+	if l == nil {
+		return 0
+	}
+	return int(l.burst)
+}
+
+func (l *sharedRateLimiter) wait(ctx context.Context, n int) error {
+	if l == nil || n <= 0 {
+		return ctx.Err()
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		l.mu.Lock()
+		now := time.Now()
+		if elapsed := now.Sub(l.last).Seconds(); elapsed > 0 {
+			l.tokens += elapsed * l.bps
+			if l.tokens > l.burst {
+				l.tokens = l.burst
+			}
+			l.last = now
+		}
+		need := float64(n)
+		if l.tokens >= need {
+			l.tokens -= need
+			l.mu.Unlock()
+			return nil
+		}
+		deficit := need - l.tokens
+		waitDur := time.Duration(deficit / l.bps * float64(time.Second))
+		if waitDur < time.Millisecond {
+			waitDur = time.Millisecond
+		}
+		l.mu.Unlock()
+		timer := time.NewTimer(waitDur)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+type rateLimitedReader struct {
+	ctx     context.Context
+	src     io.Reader
+	limiter *sharedRateLimiter
+}
+
+func (r *rateLimitedReader) Read(p []byte) (int, error) {
+	if r.limiter == nil {
+		return r.src.Read(p)
+	}
+	maxN := r.limiter.maxChunk()
+	if maxN > 0 && len(p) > maxN {
+		p = p[:maxN]
+	}
+	n, err := r.src.Read(p)
+	if n > 0 {
+		if werr := r.limiter.wait(r.ctx, n); werr != nil {
+			return 0, werr
+		}
+	}
+	return n, err
+}
+
+type sizeLimitedReader struct {
+	src       io.Reader
+	limit     int64
+	readBytes int64
+}
+
+func (r *sizeLimitedReader) Read(p []byte) (int, error) {
+	if r.limit <= 0 {
+		return r.src.Read(p)
+	}
+	n, err := r.src.Read(p)
+	if n > 0 {
+		r.readBytes += int64(n)
+		if r.readBytes > r.limit {
+			return 0, fmt.Errorf("文件体积超过预算上限（%d 字节）", r.limit)
+		}
+	}
+	return n, err
+}
+
+func wrapStreamReader(ctx context.Context, body io.Reader, limiter *sharedRateLimiter, maxBytes int64) io.Reader {
+	r := body
+	if maxBytes > 0 {
+		r = &sizeLimitedReader{src: r, limit: maxBytes}
+	}
+	if limiter != nil {
+		r = &rateLimitedReader{ctx: ctx, src: r, limiter: limiter}
+	}
+	return r
+}
+
+func checkNoOverwrite(path string, enabled bool) error {
+	if !enabled {
+		return nil
+	}
+	if _, err := os.Stat(path); err == nil {
+		return errors.New("目标文件已存在，未覆盖已有文件")
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
 
 // idleResetter throttles time.Timer.Reset calls across concurrent workers.
 type idleResetter struct {
@@ -179,9 +412,12 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 	return s, e, t, true
 }
 
-func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, error) {
+func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, gate *backoffGate, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
+		if err := gate.Wait(ctx); err != nil {
+			return nil, "", err
+		}
 		targetURL := urls[(attempt+attemptOffset)%len(urls)]
 		response, err := fn(targetURL)
 		if err == nil {
@@ -195,7 +431,15 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 		if attempt == 2 {
 			return nil, targetURL, err
 		}
-		timer := time.NewTimer(time.Duration(1<<attempt) * 200 * time.Millisecond)
+		delay := time.Duration(1<<attempt) * 200 * time.Millisecond
+		if errors.As(err, &status) && status.RetryAfter > delay {
+			delay = status.RetryAfter
+		}
+		if gate != nil {
+			gate.DelayFor(delay)
+			continue
+		}
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -211,6 +455,10 @@ func DownloadMedia(client *bilibili.BiliClient, rawURL string, t *Task, media st
 }
 
 func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *Task, media string, threads int) error {
+	return DownloadMediaWithOptions(client, rawURLs, t, media, DownloadOptions{Threads: threads})
+}
+
+func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *Task, media string, opts DownloadOptions) error {
 	if media != "audio" && media != "video" {
 		return errors.New("无效的媒体类型")
 	}
@@ -218,8 +466,15 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	if len(urls) == 0 {
 		return errors.New("缺少有效的媒体下载地址")
 	}
+	threads := opts.Threads
 	if threads < 1 {
 		threads = 1
+	} else if threads > 16 {
+		threads = 16
+	}
+	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
+	if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
+		return err
 	}
 	t.setPhase(media)
 	ctx, cancel := context.WithCancel(t.context())
@@ -228,10 +483,12 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	idle := time.AfterFunc(timeout, cancel)
 	defer idle.Stop()
 	idleGuard := newIdleResetter(idle, timeout)
+	gate := &backoffGate{}
+	limiter := newSharedRateLimiter(opts.MaxBytesPerSecond)
 
 	useRange := threads > 1
 	var usedURL string
-	response, usedURL, err := fetchWithMirrorRetry(ctx, urls, 0, func(u string) (*http.Response, error) {
+	response, usedURL, err := fetchWithMirrorRetry(ctx, urls, 0, gate, func(u string) (*http.Response, error) {
 		if useRange {
 			return client.StreamRangeGET(ctx, u, 0, probeChunkBytes-1)
 		}
@@ -247,7 +504,7 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 		if response.ContentLength == 0 {
 			return errors.New("下载服务器未返回完整的媒体内容")
 		}
-		return streamSingleResponse(ctx, client, response, usedURL, t, media, idleGuard)
+		return streamSingleResponse(ctx, client, response, usedURL, t, media, idleGuard, limiter, opts)
 	}
 
 	if response.StatusCode != http.StatusPartialContent || !useRange {
@@ -258,8 +515,10 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	if !ok || start != 0 {
 		return errors.New("下载服务器返回了无效的分段响应")
 	}
+	if opts.MaxFileBytes > 0 && total > opts.MaxFileBytes {
+		return fmt.Errorf("文件体积超过预算上限（%d > %d 字节）", total, opts.MaxFileBytes)
+	}
 
-	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
 	file, err := os.CreateTemp(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
 	if err != nil {
 		return err
@@ -278,8 +537,10 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	t.setTrackMeta(media, host, 1, 0, 1, 0)
 	t.reportDownload(media, 0, total, 0, time.Now())
 
+	probeETag := strongETag(response.Header)
 	// Write the already-received probe chunk [0, end] directly at offset 0.
-	firstChunkBytes, err := writeResponseAt(file, response.Body, 0, func(n int64) {
+	firstReader := wrapStreamReader(ctx, response.Body, limiter, 0)
+	firstChunkBytes, err := writeResponseAt(file, firstReader, 0, func(n int64) {
 		downloaded.Add(n)
 	}, idleGuard.Touch)
 	response.Body.Close()
@@ -296,6 +557,9 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 		if err = file.Close(); err != nil {
 			return err
 		}
+		if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
+			return err
+		}
 		if err = os.Rename(temporary, fragment); err != nil {
 			return err
 		}
@@ -305,7 +569,13 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 		return nil
 	}
 
-	// Build dynamic chunks for the remaining [end+1, total-1].
+	// Safe fallback: if server did not supply a strong ETag or the file is too small,
+	// continue sequentially on a single stream reusing the already-written probe chunk.
+	if probeETag == "" || total < minConcurrentRangeFileBytes {
+		return downloadRemainingSingleStream(ctx, client, usedURL, file, temporary, fragment, t, media, host, end+1, total, response.Header.Get("ETag"), &downloaded, &retries, idleGuard, limiter, opts)
+	}
+
+	// Build dynamic non-overlapping chunks for the remaining [end+1, total-1].
 	remaining := total - (end + 1)
 	chunkSize := remaining / int64(threads*4)
 	const minChunk = 2 * 1024 * 1024
@@ -335,6 +605,16 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	if workerCount > len(chunks) {
 		workerCount = len(chunks)
 	}
+	budgetLimit := opts.MaxTotalRetries
+	if budgetLimit <= 0 {
+		budgetLimit = workerCount * 2
+		if budgetLimit < 4 {
+			budgetLimit = 4
+		} else if budgetLimit > 8 {
+			budgetLimit = 8
+		}
+	}
+	budget := newRetryBudget(budgetLimit)
 	t.setTrackMeta(media, host, workerCount, 1, totalChunks, 0)
 
 	// Start periodic speed & telemetry sampler.
@@ -387,7 +667,7 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 					return
 				}
 				c := chunks[idx]
-				chunkErr := downloadChunkWithRetry(ctx, client, urls, workerID, file, c.start, c.end, &downloaded, &retries, idleGuard)
+				chunkErr := downloadChunkWithRetry(ctx, client, urls, workerID, file, c.start, c.end, total, probeETag, &downloaded, &retries, idleGuard, gate, budget, limiter)
 				if chunkErr != nil {
 					errOnce.Do(func() {
 						firstErr = chunkErr
@@ -412,10 +692,113 @@ func DownloadMediaWithMirrors(client *bilibili.BiliClient, rawURLs []string, t *
 	if err = file.Close(); err != nil {
 		return err
 	}
+	if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
+		return err
+	}
 	if err = os.Rename(temporary, fragment); err != nil {
 		return err
 	}
 	t.setTrackMeta(media, host, 0, totalChunks, totalChunks, int(retries.Load()))
+	t.reportDownload(media, total, total, 0, time.Now())
+	t.completeDownload(media)
+	return nil
+}
+
+func downloadRemainingSingleStream(
+	ctx context.Context,
+	client *bilibili.BiliClient,
+	usedURL string,
+	file *os.File,
+	temporary, fragment string,
+	t *Task,
+	media, host string,
+	nextStart, total int64,
+	probeRawETag string,
+	downloaded *atomic.Int64,
+	retries *atomic.Int32,
+	idleGuard *idleResetter,
+	limiter *sharedRateLimiter,
+	opts DownloadOptions,
+) error {
+	reqStart := nextStart
+	probeRawETag = strings.TrimSpace(probeRawETag)
+	t.setTrackMeta(media, host, 1, 1, 2, 0)
+	for attempt := 0; reqStart < total; {
+		resp, err := client.StreamRequest(ctx, usedURL, fmt.Sprintf("bytes=%d-%d", reqStart, total-1), "")
+		if err != nil {
+			var status *bilibili.HTTPStatusError
+			if errors.As(err, &status) && status.Code != http.StatusTooManyRequests && status.Code < 500 {
+				return err
+			}
+			if attempt >= 3 {
+				return err
+			}
+			attempt++
+			retries.Add(1)
+			delay := time.Duration(1<<(attempt-1)) * 200 * time.Millisecond
+			if errors.As(err, &status) && status.RetryAfter > delay {
+				delay = status.RetryAfter
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		if resp.StatusCode != http.StatusPartialContent {
+			resp.Body.Close()
+			return errors.New("单流续传未返回 206 Partial Content")
+		}
+		crStart, crEnd, crTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || crStart != reqStart || crTotal != total || crEnd < reqStart || crEnd >= total {
+			resp.Body.Close()
+			return fmt.Errorf("单流续传 Content-Range 不匹配：返回 %s，预期起始 %d 总长 %d", resp.Header.Get("Content-Range"), reqStart, total)
+		}
+		respETag := strings.TrimSpace(resp.Header.Get("ETag"))
+		if probeRawETag != "" && respETag != "" && respETag != probeRawETag {
+			resp.Body.Close()
+			return errors.New("上游媒体标识已变更，已中止单流续传")
+		}
+		expected := crEnd - reqStart + 1
+		reader := wrapStreamReader(ctx, io.LimitReader(resp.Body, expected), limiter, 0)
+		n, writeErr := writeResponseAt(file, reader, reqStart, func(delta int64) {
+			downloaded.Add(delta)
+			t.reportDownload(media, downloaded.Load(), total, 0, time.Now())
+		}, idleGuard.Touch)
+		resp.Body.Close()
+		reqStart += n
+		if writeErr != nil {
+			if IsDiskFullError(writeErr) || attempt >= 3 {
+				return writeErr
+			}
+			attempt++
+			retries.Add(1)
+			continue
+		}
+		if n != expected {
+			if attempt >= 3 {
+				return fmt.Errorf("单流续传写入不完整：收到 %d 字节，预期 %d 字节", downloaded.Load(), total)
+			}
+			attempt++
+			retries.Add(1)
+		}
+	}
+	if downloaded.Load() != total {
+		return fmt.Errorf("下载内容不完整：收到 %d 字节，预期 %d 字节", downloaded.Load(), total)
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
+		return err
+	}
+	if err := os.Rename(temporary, fragment); err != nil {
+		return err
+	}
+	t.setTrackMeta(media, host, 0, 2, 2, int(retries.Load()))
 	t.reportDownload(media, total, total, 0, time.Now())
 	t.completeDownload(media)
 	return nil
@@ -427,48 +810,76 @@ func downloadChunkWithRetry(
 	urls []string,
 	mirrorOffset int,
 	file *os.File,
-	start, end int64,
+	start, end, expectedTotal int64,
+	expectedETag string,
 	downloaded *atomic.Int64,
 	retries *atomic.Int32,
 	idleGuard *idleResetter,
+	gate *backoffGate,
+	budget *retryBudget,
+	limiter *sharedRateLimiter,
 ) error {
 	expected := end - start + 1
 	var writtenForChunk int64
 	for attempt := 0; attempt < 4; attempt++ {
-		if ctx.Err() != nil {
-			return ctx.Err()
+		if err := gate.Wait(ctx); err != nil {
+			return err
 		}
 		targetURL := urls[(mirrorOffset+attempt)%len(urls)]
 		reqStart := start + writtenForChunk
-		resp, err := client.StreamRangeGET(ctx, targetURL, reqStart, end)
+		resp, err := client.StreamRequest(ctx, targetURL, fmt.Sprintf("bytes=%d-%d", reqStart, end), expectedETag)
 		if err != nil {
 			var status *bilibili.HTTPStatusError
 			if errors.As(err, &status) && status.Code != http.StatusTooManyRequests && status.Code < 500 {
 				return err
 			}
-			if attempt == 3 {
+			if attempt == 3 || !budget.Consume() {
 				return err
 			}
 			retries.Add(1)
-			timer := time.NewTimer(time.Duration(1<<attempt) * 200 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
+			delay := time.Duration(1<<attempt) * 200 * time.Millisecond
+			if errors.As(err, &status) && status.RetryAfter > delay {
+				delay = status.RetryAfter
+			}
+			if errors.As(err, &status) && (status.Code == http.StatusTooManyRequests || status.Code == http.StatusServiceUnavailable) {
+				gate.DelayFor(delay)
+			} else {
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
 			}
 			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			resp.Body.Close()
+			return errors.New("分段下载中止：上游对象已变更或忽略 Range")
 		}
 		if resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
 			return errors.New("分段请求未返回 206 Partial Content")
 		}
-		if crStart, _, _, ok := parseContentRange(resp.Header.Get("Content-Range")); ok && crStart != reqStart {
+		crStart, crEnd, crTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		if !ok || crStart != reqStart || crTotal != expectedTotal || crEnd < reqStart || crEnd > end {
 			resp.Body.Close()
-			return fmt.Errorf("分段起始偏移不匹配：返回 %d，预期 %d", crStart, reqStart)
+			return fmt.Errorf("分段 Content-Range 不匹配：返回 %s，预期 bytes %d-%d/%d", resp.Header.Get("Content-Range"), reqStart, end, expectedTotal)
 		}
-		remaining := end - reqStart + 1
-		n, writeErr := writeResponseAt(file, io.LimitReader(resp.Body, remaining), reqStart, func(delta int64) {
+		rawETag := strings.TrimSpace(resp.Header.Get("ETag"))
+		respETag := strongETag(resp.Header)
+		if rawETag != "" && respETag == "" {
+			resp.Body.Close()
+			return errors.New("上游对象标识降级为弱 ETag，已中止并发分段下载")
+		}
+		if respETag != "" && respETag != expectedETag {
+			resp.Body.Close()
+			return errors.New("上游对象标识已变更，已中止并发分段下载")
+		}
+		remaining := crEnd - reqStart + 1
+		reader := wrapStreamReader(ctx, io.LimitReader(resp.Body, remaining), limiter, 0)
+		n, writeErr := writeResponseAt(file, reader, reqStart, func(delta int64) {
 			downloaded.Add(delta)
 		}, idleGuard.Touch)
 		resp.Body.Close()
@@ -476,10 +887,17 @@ func downloadChunkWithRetry(
 		if writeErr == nil && writtenForChunk == expected {
 			return nil
 		}
+		if writeErr == nil && n == remaining && writtenForChunk < expected {
+			// Server served a valid sub-range ending before our requested end; fetch remaining tail.
+			continue
+		}
 		if IsDiskFullError(writeErr) {
 			return writeErr
 		}
-		if attempt == 3 {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if attempt == 3 || !budget.Consume() {
 			if writeErr != nil {
 				return writeErr
 			}
@@ -547,8 +965,12 @@ func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress fun
 	}
 }
 
-func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, idleGuard *idleResetter) error {
+func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, idleGuard *idleResetter, limiter *sharedRateLimiter, opts DownloadOptions) error {
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
+	totalExpected := response.ContentLength
+	if opts.MaxFileBytes > 0 && totalExpected > opts.MaxFileBytes {
+		return fmt.Errorf("文件体积超过预算上限（%d > %d 字节）", totalExpected, opts.MaxFileBytes)
+	}
 	file, err := os.CreateTemp(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
 	if err != nil {
 		return err
@@ -557,7 +979,6 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 	defer os.Remove(temporary)
 	defer file.Close()
 
-	totalExpected := response.ContentLength
 	acceptRanges := strings.Contains(strings.ToLower(response.Header.Get("Accept-Ranges")), "bytes")
 	etag := strings.TrimSpace(response.Header.Get("ETag"))
 	ifRange := etag
@@ -589,7 +1010,8 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 		lastTime, lastBytes = now, current
 	}
 
-	written, err := copyStream(file, response.Body, report)
+	bodyReader := wrapStreamReader(ctx, response.Body, limiter, opts.MaxFileBytes)
+	written, err := copyStream(file, bodyReader, report)
 	// Transparently resume dropped single-stream downloads using Range + If-Range when supported (0 duplicate bytes).
 	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && ifRange != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
 		retries++
@@ -617,7 +1039,17 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 			break
 		}
 		baseWritten := written
-		more, cerr := copyStream(file, resumeResp.Body, func(cur int64) {
+		remLimit := int64(0)
+		if opts.MaxFileBytes > 0 {
+			remLimit = opts.MaxFileBytes - baseWritten
+			if remLimit <= 0 {
+				resumeResp.Body.Close()
+				err = fmt.Errorf("文件体积超过预算上限（%d 字节）", opts.MaxFileBytes)
+				break
+			}
+		}
+		resumeReader := wrapStreamReader(ctx, resumeResp.Body, limiter, remLimit)
+		more, cerr := copyStream(file, resumeReader, func(cur int64) {
 			report(baseWritten + cur)
 		})
 		resumeResp.Body.Close()
@@ -634,6 +1066,9 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 		return errors.New("下载内容为空")
 	}
 	if err = file.Close(); err != nil {
+		return err
+	}
+	if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
 		return err
 	}
 	if err = os.Rename(temporary, fragment); err != nil {

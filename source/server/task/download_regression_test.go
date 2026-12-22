@@ -308,6 +308,7 @@ func TestUnalignedMultiChunkDownloadNoDuplicateUpstream(t *testing.T) {
 				slice := payload[start : end+1]
 				bytesServed.Add(int64(len(slice)))
 				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("ETag", `"fixture-unaligned-v1"`)
 				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, end, len(payload)))
 				w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 				w.WriteHeader(http.StatusPartialContent)

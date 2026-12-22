@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -57,8 +58,39 @@ func checkRedirect(request *http.Request, via []*http.Request) error {
 type HTTPStatusError struct {
 	Code         int
 	ContentRange string
+	RetryAfter   time.Duration
 }
 
 func (err *HTTPStatusError) Error() string {
 	return fmt.Sprintf("下载服务器返回 HTTP %d", err.Code)
+}
+
+const maxRetryAfterDelay = 60 * time.Second
+
+func parseRetryAfter(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		d := time.Duration(secs) * time.Second
+		if d > maxRetryAfterDelay {
+			return maxRetryAfterDelay
+		}
+		return d
+	}
+	if at, err := http.ParseTime(raw); err == nil {
+		d := at.Sub(now)
+		if d <= 0 {
+			return 0
+		}
+		if d > maxRetryAfterDelay {
+			return maxRetryAfterDelay
+		}
+		return d
+	}
+	return 0
 }
