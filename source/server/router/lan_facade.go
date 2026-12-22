@@ -44,6 +44,53 @@ func apiHealth(w http.ResponseWriter, r *http.Request, mode string) {
 	}.Write(w)
 }
 
+func localStagingSpaceCheck(w http.ResponseWriter, r *http.Request) {
+	if !requireLoopback(w, r) {
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	handleStagingSpaceCheck(w, r)
+}
+
+func handleStagingSpaceCheck(w http.ResponseWriter, r *http.Request) {
+	defer r.Body.Close()
+	var req struct {
+		Items []lan.StagingSpaceItem `json:"items"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64*1024)).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		util.Res{Success: false, Message: "空间检查请求参数无效"}.Write(w)
+		return
+	}
+	if len(req.Items) == 0 || len(req.Items) > 200 {
+		w.WriteHeader(http.StatusBadRequest)
+		util.Res{Success: false, Message: "请提供 1 至 200 项待检查的任务"}.Write(w)
+		return
+	}
+	for i := range req.Items {
+		if req.Items[i].KnownBytes < 0 {
+			req.Items[i].KnownBytes = 0
+		}
+		if req.Items[i].EstimatedBytes < 0 {
+			req.Items[i].EstimatedBytes = 0
+		}
+	}
+	folder, err := util.GetCurrentFolder(util.MustGetDB())
+	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+		util.Res{Success: false, Message: "主机暂存目录暂时不可用"}.Write(w)
+		return
+	}
+	cfg := lan.GlobalManager.Config()
+	assessment := lan.GlobalStagingReservations.Assess(folder, cfg.StageMaxMB, req.Items)
+	util.Res{Success: true, Data: assessment}.Write(w)
+}
+
 func localWorkbenchContext(w http.ResponseWriter, r *http.Request) {
 	if !requireLoopback(w, r) {
 		return
@@ -167,6 +214,18 @@ func LANWorkbenchAPI() http.Handler {
 			return
 		}
 		util.Res{Success: true, Data: buildLANContextPayload(nil)}.Write(w)
+	})
+	mux.HandleFunc("/workbench/staging/check", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+			return
+		}
+		if _, ok := requireLANAuth(w, r, true); !ok {
+			return
+		}
+		handleStagingSpaceCheck(w, r)
 	})
 
 	mux.HandleFunc("/workbench/session/consent", func(w http.ResponseWriter, r *http.Request) {

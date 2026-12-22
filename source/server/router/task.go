@@ -169,15 +169,42 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		}
 	}
 	if hasStaged {
-		cfg := lan.GlobalManager.Config()
-		if qerr := lan.CheckStagingQuota(folder, cfg.StageMaxMB, 0); qerr != nil {
-			util.Res{Message: qerr.Error()}.Write(w)
-			return
-		}
 		if merr := os.MkdirAll(lan.StageDir(folder), 0755); merr != nil {
 			util.Res{Message: "无法创建主机暂存目录"}.Write(w)
 			return
 		}
+	}
+	reserveStagedTasks := func(items []*task.Task) (uint64, []*task.Task, *lan.StagingSpaceAssessment, bool) {
+		var stagedTasks []*task.Task
+		var stagedItems []lan.StagingSpaceItem
+		for _, item := range items {
+			if item.DeliveryMode != "staged" {
+				continue
+			}
+			knownB, estB := lan.EstimateTaskMediaBytes(item.TaskInDB)
+			stagedTasks = append(stagedTasks, item)
+			stagedItems = append(stagedItems, lan.StagingSpaceItem{
+				KnownBytes:     knownB,
+				EstimatedBytes: estB,
+				DownloadType:   item.DownloadType,
+				OutputExt:      item.OutputExt,
+				IncludeDanmaku: item.IncludeDanmaku,
+			})
+		}
+		if len(stagedTasks) == 0 {
+			return 0, nil, nil, true
+		}
+		cfg := lan.GlobalManager.Config()
+		tok, perItemPeak, perItemBasis, assessment, ok := lan.GlobalStagingReservations.TryReserveBatch(folder, cfg.StageMaxMB, stagedItems)
+		if !ok {
+			return 0, nil, &assessment, false
+		}
+		for i, item := range stagedTasks {
+			item.StageSpaceStatus = assessment.Status
+			item.StageSizeBasis = perItemBasis[i]
+			item.StageRequiredBytes = perItemPeak[i]
+		}
+		return tok, stagedTasks, &assessment, true
 	}
 	if hasRetry {
 		retryCreateMu.Lock()
@@ -225,10 +252,28 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 			}.Write(w)
 			return
 		}
+		batchTok, stagedTasks, assessment, reservedOK := reserveStagedTasks(deduped)
+		if !reservedOK {
+			retryCreateMu.Unlock()
+			msg := assessment.Summary
+			if assessment.NextStep != "" {
+				msg += assessment.NextStep
+			}
+			util.Res{Message: msg, Data: map[string]any{"space": assessment}}.Write(w)
+			return
+		}
 		if err = task.CreateBatch(db, deduped); err != nil {
+			lan.GlobalStagingReservations.CancelBatch(batchTok)
 			retryCreateMu.Unlock()
 			util.Res{Message: "无法保存下载任务"}.Write(w)
 			return
+		}
+		if batchTok != 0 {
+			ids := make([]int64, len(stagedTasks))
+			for i, st := range stagedTasks {
+				ids[i] = st.ID
+			}
+			lan.GlobalStagingReservations.CommitBatch(batchTok, ids)
 		}
 		retryCreateMu.Unlock()
 		claims := startPreparedTasks(db, deduped)
@@ -256,9 +301,26 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		}.Write(w)
 		return
 	}
+	batchTok, stagedTasks, assessment, reservedOK := reserveStagedTasks(prepared)
+	if !reservedOK {
+		msg := assessment.Summary
+		if assessment.NextStep != "" {
+			msg += assessment.NextStep
+		}
+		util.Res{Message: msg, Data: map[string]any{"space": assessment}}.Write(w)
+		return
+	}
 	if err = task.CreateBatch(db, prepared); err != nil {
+		lan.GlobalStagingReservations.CancelBatch(batchTok)
 		util.Res{Message: "无法保存下载任务"}.Write(w)
 		return
+	}
+	if batchTok != 0 {
+		ids := make([]int64, len(stagedTasks))
+		for i, st := range stagedTasks {
+			ids[i] = st.ID
+		}
+		lan.GlobalStagingReservations.CommitBatch(batchTok, ids)
 	}
 	claims := startPreparedTasks(db, prepared)
 	if len(claims) > 0 {
@@ -455,6 +517,7 @@ func deleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = os.Remove(_task.SidecarDanmakuPath())
 	if _task.EffectiveDeliveryMode() == "staged" {
+		lan.GlobalStagingReservations.Release(int64(taskID))
 		lan.GlobalManager.InvalidateStagingCache()
 	}
 

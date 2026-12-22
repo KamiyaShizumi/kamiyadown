@@ -20,12 +20,14 @@ import {
 import { formatBytes } from '../../task/transfer'
 import {
     checkDirectModeEligibility,
+    checkStagingSpace,
     DeliveryMode,
     DIRECT_BUFFER_CHUNK_KIB,
     DIRECT_BUFFER_GLOBAL_CAP_MIB,
     DIRECT_BUFFER_TIERS,
     DirectBufferTier,
     getLANStatus,
+    StagingSpaceAssessment,
 } from '../../lan/data'
 import { isLANMode, WORKBENCH_CTX } from '../../lan/workbench'
 
@@ -82,7 +84,13 @@ export class ParseModalComp implements VanComponent {
     /** 直传主机纯内存缓冲档位：small 4 MiB | medium 16 MiB（默认） | large 48 MiB */
     directBufferTier = van.state<DirectBufferTier>('medium')
     lanRunning = van.state(false)
+    stagingSpace = van.state<StagingSpaceAssessment | null>(null)
+    stagingSpaceLoading = van.state(false)
+    stagingSpaceError = van.state('')
     private deliveryModeTouched = false
+    private spaceCheckGen = 0
+    private spaceCheckTimer?: ReturnType<typeof setTimeout>
+    private spaceCheckAbort?: AbortController
     directEligibility = van.derive(() => {
         const wantDanmaku = this.downloadType.val !== 'audio' && this.includeDanmaku.val
         return checkDirectModeEligibility(this.downloadType.val, this.containerMode.val, wantDanmaku)
@@ -116,6 +124,12 @@ export class ParseModalComp implements VanComponent {
 
         this.element.addEventListener('hidden.bs.modal', () => {
             this.parseGeneration++
+            this.spaceCheckGen++
+            clearTimeout(this.spaceCheckTimer)
+            this.spaceCheckAbort?.abort()
+            this.stagingSpace.val = null
+            this.stagingSpaceLoading.val = false
+            this.stagingSpaceError.val = ''
             this.allPlayInfo.val = []
             this.finishCount.val = this.totalCount.val
             for (const controller of this.abortControllers) {
@@ -195,6 +209,74 @@ export class ParseModalComp implements VanComponent {
         collected.sort((a, b) => a.page.page - b.page.page)
         this.allPlayInfo.val = collected
         if (errors.length) this.errorList.val = errors
+        this.scheduleStagingSpaceCheck()
+    }
+
+    private scheduleStagingSpaceCheck(immediate = false) {
+        clearTimeout(this.spaceCheckTimer)
+        if (!this.lanRunning.val || this.deliveryMode.val !== 'staged') {
+            this.spaceCheckGen++
+            this.spaceCheckAbort?.abort()
+            this.stagingSpace.val = null
+            this.stagingSpaceLoading.val = false
+            this.stagingSpaceError.val = ''
+            return
+        }
+        const run = () => { void this.refreshStagingSpace() }
+        if (immediate) {
+            run()
+            return
+        }
+        this.spaceCheckTimer = setTimeout(run, 120)
+    }
+
+    private async refreshStagingSpace() {
+        if (!this.lanRunning.val || this.deliveryMode.val !== 'staged') return
+        const selectedItems = this.allPlayInfo.val.filter(item => item.selected.val && item.info)
+        if (!selectedItems.length) {
+            this.stagingSpace.val = null
+            this.stagingSpaceLoading.val = false
+            this.stagingSpaceError.val = ''
+            return
+        }
+        const gen = ++this.spaceCheckGen
+        this.spaceCheckAbort?.abort()
+        const controller = new AbortController()
+        this.spaceCheckAbort = controller
+        this.stagingSpaceLoading.val = true
+        this.stagingSpaceError.val = ''
+        const payload = selectedItems.map(item => {
+            const sel = item.selection ? item.selection.val : this.resolveItemSelection({ info: item.info!, formatIndex: item.formatIndex })
+            return {
+                estimatedBytes: sel.estimatedBytes > 0 ? sel.estimatedBytes : 0,
+                downloadType: this.downloadType.val,
+                outputExt: sel.outputExt,
+                includeDanmaku: sel.wantDanmaku,
+            }
+        })
+        try {
+            const res = await checkStagingSpace(payload, controller.signal)
+            if (gen !== this.spaceCheckGen) return
+            this.stagingSpace.val = res
+        } catch (err) {
+            if (gen !== this.spaceCheckGen) return
+            if (err instanceof Error && err.name === 'AbortError') return
+            this.stagingSpace.val = {
+                status: 'unknown',
+                statusLabel: '暂时无法估算',
+                sizeBasis: 'unknown',
+                sizeBasisLabel: '未知',
+                estimatedOutputBytes: payload.reduce((acc, p) => acc + (p.estimatedBytes || 0), 0),
+                requiredPeakBytes: 0,
+                canSubmit: true,
+                directEligible: this.directEligibility.val.ok,
+                summary: '暂时无法检查主机空间，将允许降级提交。',
+                nextStep: '写入途中若空间不足，任务会中止并仅释放本任务临时占用，不会删除已有文件。',
+            }
+            this.stagingSpaceError.val = err instanceof Error ? err.message : ''
+        } finally {
+            if (gen === this.spaceCheckGen) this.stagingSpaceLoading.val = false
+        }
     }
 
     async download() {
@@ -272,6 +354,9 @@ export class ParseModalComp implements VanComponent {
                     epid: info.page.epid || 0,
                     ...(this.deliveryMode.val !== 'local' ? { deliveryMode: this.deliveryMode.val } : {}),
                     ...(this.deliveryMode.val === 'direct' ? { directBufferTier: this.directBufferTier.val } : {}),
+                    ...(estimateSizeBytes(info.info!.dash.duration || 0, activeVideoInfo.bandwidth, activeAudioInfo.bandwidth, outputExt) > 0
+                        ? { estimatedBytes: estimateSizeBytes(info.info!.dash.duration || 0, activeVideoInfo.bandwidth, activeAudioInfo.bandwidth, outputExt) }
+                        : {}),
                     duration: info.info!.dash.duration,
                     downloadType: this.downloadType.val,
                 }
@@ -372,7 +457,7 @@ export class ParseModalComp implements VanComponent {
                 div({ class: 'download-option-row' },
                     div({ class: 'download-item-main' },
                         label({ class: 'download-item-label' },
-                            input({ class: 'form-check-input', type: 'checkbox', checked: item.selected, oninput: event => item.selected.val = event.target.checked }),
+                            input({ class: 'form-check-input', type: 'checkbox', checked: item.selected, oninput: event => { item.selected.val = event.target.checked; this.scheduleStagingSpaceCheck() } }),
                             span((item.page.badge.match(/^\d+$/) ? `${item.page.badge}. ` : '') + (item.page.part || item.page.badge)),
                         ),
                         p({ class: 'download-item-spec' }, () => this.formatPreviewMeta(item)),
@@ -382,8 +467,8 @@ export class ParseModalComp implements VanComponent {
                         'aria-label': `画质：${item.page.part || item.page.badge}`,
                         hidden: () => this.downloadType.val === 'audio',
                         value: item.formatIndex,
-                        oninput: event => item.formatIndex.val = Number(event.target.value),
-                        onchange: event => item.formatIndex.val = Number(event.target.value),
+                        oninput: event => { item.formatIndex.val = Number(event.target.value); this.scheduleStagingSpaceCheck() },
+                        onchange: event => { item.formatIndex.val = Number(event.target.value); this.scheduleStagingSpaceCheck() },
                     }, item.info!.accept_quality.map((id, index) => option({ value: index, selected: () => item.formatIndex.val === index }, getFormatLabel(item.info!, id)))),
                 )),
         )
@@ -402,22 +487,35 @@ export class ParseModalComp implements VanComponent {
                     item.formatIndex.val = fallback >= 0 ? fallback : 0
                 }
             }
+            this.scheduleStagingSpaceCheck()
         }
         const syncDownloadType = (event: Event) => {
             const next = (event.target as HTMLSelectElement).value as 'audio' | 'video' | 'merge'
-            if (this.downloadType.val !== next) this.downloadType.val = next
+            if (this.downloadType.val !== next) {
+                this.downloadType.val = next
+                this.scheduleStagingSpaceCheck()
+            }
         }
         const syncCodec = (event: Event) => {
             const next = Number((event.target as HTMLSelectElement).value) as 12 | 7 | 13
-            if (this.preferredCodec.val !== next) this.preferredCodec.val = next
+            if (this.preferredCodec.val !== next) {
+                this.preferredCodec.val = next
+                this.scheduleStagingSpaceCheck()
+            }
         }
         const syncAudio = (event: Event) => {
             const next = (event.target as HTMLSelectElement).value as AudioPreference
-            if (this.audioPreference.val !== next) this.audioPreference.val = next
+            if (this.audioPreference.val !== next) {
+                this.audioPreference.val = next
+                this.scheduleStagingSpaceCheck()
+            }
         }
         const syncContainer = (event: Event) => {
             const next = (event.target as HTMLSelectElement).value as ContainerMode
-            if (this.containerMode.val !== next) this.containerMode.val = next
+            if (this.containerMode.val !== next) {
+                this.containerMode.val = next
+                this.scheduleStagingSpaceCheck()
+            }
         }
         return div({ class: 'download-options' },
             div({ hidden: () => this.allPlayInfo.val.length <= 1 || this.downloadType.val === 'audio' },
@@ -462,6 +560,7 @@ export class ParseModalComp implements VanComponent {
                             const checked = (event.target as HTMLInputElement).checked
                             this.includeDanmaku.val = checked
                             try { localStorage.setItem('kamiyadown.includeDanmaku', checked ? '1' : '0') } catch {}
+                            this.scheduleStagingSpaceCheck()
                         },
                     }),
                     span({ class: 'danmaku-option-label' }, '包含弹幕'),
@@ -482,6 +581,7 @@ export class ParseModalComp implements VanComponent {
                     onchange: event => {
                         this.deliveryModeTouched = true
                         this.deliveryMode.val = (event.target as HTMLSelectElement).value as DeliveryMode
+                        this.scheduleStagingSpaceCheck(true)
                     },
                 },
                     option({ value: 'staged' }, '主机暂存后保存到当前设备（默认·可续传）'),
@@ -506,6 +606,7 @@ export class ParseModalComp implements VanComponent {
                                         onclick: () => {
                                             this.deliveryModeTouched = true
                                             this.deliveryMode.val = 'staged'
+                                            this.scheduleStagingSpaceCheck(true)
                                         },
                                     }, '改选「主机暂存」'),
                                 ),
@@ -530,7 +631,56 @@ export class ParseModalComp implements VanComponent {
                         )
                     }
                     if (this.deliveryMode.val === 'staged') {
-                        return p({ class: 'field-help' }, '队列后台下载并合并一次，保存在主机暂存区，本机保存与局域网领取共享同一成品并支持断点续传。')
+                        const sp = this.stagingSpace.val
+                        const loading = this.stagingSpaceLoading.val
+                        const chk = this.directEligibility.val
+                        return div({ class: 'staging-space-wrap' },
+                            p({ class: 'field-help' }, '队列后台下载并合并一次，保存在主机暂存区，本机保存与局域网领取共享同一成品并支持断点续传。'),
+                            loading && !sp ? div({ class: 'staging-space-card is-unknown', role: 'status' },
+                                div({ class: 'staging-space-head' },
+                                    span({ class: 'space-badge is-unknown' }, '正在检查主机空间…'),
+                                ),
+                            ) : sp ? div({
+                                class: `staging-space-card is-${sp.status}`,
+                                'data-space-status': sp.status,
+                                role: sp.status === 'insufficient' ? 'alert' : 'status',
+                            },
+                                div({ class: 'staging-space-head' },
+                                    span({ class: `space-badge is-${sp.status}` }, sp.statusLabel),
+                                    span({ class: 'space-basis-tag' }, `体积：${sp.sizeBasisLabel}`),
+                                    loading ? span({ class: 'space-checking-note' }, '更新中…') : '',
+                                ),
+                                p({ class: 'staging-space-summary' }, sp.summary),
+                                sp.nextStep ? p({ class: 'staging-space-next' }, sp.nextStep) : '',
+                                (sp.status === 'insufficient' || sp.status === 'tight' || sp.status === 'unknown') ? div({ class: 'staging-space-actions' },
+                                    (sp.status === 'insufficient' || sp.status === 'tight') && sp.directEligible && chk.ok ? button({
+                                        type: 'button',
+                                        class: 'btn btn-secondary btn-sm staging-switch-direct-btn',
+                                        onclick: () => {
+                                            this.deliveryModeTouched = true
+                                            this.deliveryMode.val = 'direct'
+                                            this.scheduleStagingSpaceCheck()
+                                        },
+                                    }, '改选「直传」') : '',
+                                    (sp.status === 'insufficient' || sp.status === 'tight') && !chk.ok && chk.suggestMkv ? button({
+                                        type: 'button',
+                                        class: 'btn btn-secondary btn-sm staging-switch-mkv-direct-btn',
+                                        onclick: () => {
+                                            this.containerMode.val = 'mkv'
+                                            this.deliveryModeTouched = true
+                                            this.deliveryMode.val = 'direct'
+                                            this.scheduleStagingSpaceCheck()
+                                        },
+                                    }, '改选 MKV 并直传') : '',
+                                    button({
+                                        type: 'button',
+                                        class: 'btn btn-link btn-sm staging-recheck-btn',
+                                        disabled: () => this.stagingSpaceLoading.val,
+                                        onclick: () => this.scheduleStagingSpaceCheck(true),
+                                    }, '重新检查'),
+                                ) : '',
+                            ) : '',
+                        )
                     }
                     return ''
                 },
@@ -564,11 +714,16 @@ export class ParseModalComp implements VanComponent {
             div({ class: 'modal-footer-actions' },
                 button({
                     class: 'btn btn-secondary', hidden: () => !allFinish.val || !this.allPlayInfo.val.length,
-                    onclick: () => { const choose = selected.val < this.allPlayInfo.val.length; this.allPlayInfo.val.forEach(item => item.selected.val = choose) },
+                    onclick: () => {
+                        const choose = selected.val < this.allPlayInfo.val.length
+                        this.allPlayInfo.val.forEach(item => item.selected.val = choose)
+                        this.scheduleStagingSpaceCheck()
+                    },
                 }, () => selected.val < this.allPlayInfo.val.length ? '全选' : '取消全选'),
                 button({ class: 'btn btn-secondary', 'data-bs-dismiss': 'modal', hidden: allFinish }, '取消解析'),
                 button({
-                    class: 'btn btn-primary', hidden: () => !allFinish.val, disabled: () => !selected.val || this.downloadBtnDisabled.val || (this.deliveryMode.val === 'direct' && !this.directEligibility.val.ok),
+                    class: 'btn btn-primary', hidden: () => !allFinish.val,
+                    disabled: () => !selected.val || this.downloadBtnDisabled.val || (this.deliveryMode.val === 'direct' && !this.directEligibility.val.ok) || (this.deliveryMode.val === 'staged' && Boolean(this.stagingSpace.val && this.stagingSpace.val.status === 'insufficient' && !this.stagingSpace.val.canSubmit)),
                     onclick: () => this.download(),
                 }, Icon('download'), () => this.downloadBtnDisabled.val ? '正在添加…' : '开始下载'),
             ),

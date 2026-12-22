@@ -98,6 +98,27 @@ var stopping bool
 var GlobalDownloadSem = util.NewSemaphore(3)
 var GlobalMergeSem = util.NewSemaphore(3)
 var downloadThreads atomic.Int32
+var terminalHooksMu sync.RWMutex
+var terminalHooks []func(int64)
+
+// AddTerminalHook registers a callback invoked when a task goroutine finishes (success, error, or cancel).
+func AddTerminalHook(fn func(int64)) {
+	if fn == nil {
+		return
+	}
+	terminalHooksMu.Lock()
+	terminalHooks = append(terminalHooks, fn)
+	terminalHooksMu.Unlock()
+}
+
+func notifyTerminalHooks(taskID int64) {
+	terminalHooksMu.RLock()
+	hooks := append(([]func(int64))(nil), terminalHooks...)
+	terminalHooksMu.RUnlock()
+	for _, fn := range hooks {
+		fn(taskID)
+	}
+}
 
 func init() {
 	downloadThreads.Store(6)

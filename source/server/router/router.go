@@ -59,6 +59,7 @@ func API() *http.ServeMux {
 		apiHealth(w, r, "local")
 	})
 	router.HandleFunc("/workbench/context", localWorkbenchContext)
+	router.HandleFunc("/workbench/staging/check", localStagingSpaceCheck)
 	router.HandleFunc("/saveStaged", saveStaged)
 	return router
 }

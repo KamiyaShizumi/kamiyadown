@@ -3,6 +3,47 @@ import { csrfHeaders } from './workbench'
 
 export type DeliveryMode = 'local' | 'direct' | 'staged'
 
+export type StagingSpaceStatus = 'sufficient' | 'tight' | 'insufficient' | 'unknown'
+export type StagingSizeBasis = 'known' | 'estimated' | 'unknown'
+
+export type StagingSpaceCheckItem = {
+    knownBytes?: number
+    estimatedBytes?: number
+    downloadType?: 'audio' | 'video' | 'merge'
+    outputExt?: string
+    includeDanmaku?: boolean
+}
+
+export type StagingSpaceAssessment = {
+    status: StagingSpaceStatus
+    statusLabel: string
+    sizeBasis: StagingSizeBasis
+    sizeBasisLabel: string
+    estimatedOutputBytes: number
+    requiredPeakBytes: number
+    canSubmit: boolean
+    directEligible: boolean
+    directIneligibleReason?: string
+    limitingFactor?: 'disk' | 'quota' | ''
+    summary: string
+    nextStep?: string
+}
+
+export async function checkStagingSpace(items: StagingSpaceCheckItem[], signal?: AbortSignal): Promise<StagingSpaceAssessment> {
+    const combined = signal ? AbortSignal.any([signal, AbortSignal.timeout(6000)]) : AbortSignal.timeout(6000)
+    const res = await fetch('/api/workbench/staging/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...csrfHeaders() },
+        body: JSON.stringify({ items }),
+        signal: combined,
+    })
+    const json = await res.json() as ResJSON<StagingSpaceAssessment>
+    if (!res.ok || !json.success || !json.data) {
+        throw new Error(json.message || '暂时无法检查主机空间')
+    }
+    return json.data
+}
+
 export type DirectBufferTier = 'small' | 'medium' | 'large'
 
 export type DirectBufferTierOption = {

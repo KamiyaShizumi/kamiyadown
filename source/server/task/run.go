@@ -35,6 +35,7 @@ func (t *Task) Start() {
 	defer taskWorkers.Done()
 	defer t.cancel()
 	defer pruneHistory()
+	defer notifyTerminalHooks(t.ID)
 	db := util.MustGetDB()
 	sessdata, err := bilibili.GetSessdata(db)
 	if err == nil {
@@ -53,6 +54,16 @@ func (t *Task) Start() {
 				log.Printf("cannot persist canceled task %d: %v", t.ID, updateErr)
 			}
 			return
+		}
+		if IsDiskFullError(err) {
+			err = SanitizeDiskFullError(t.EffectiveDeliveryMode())
+			if t.EffectiveDeliveryMode() == "staged" {
+				t.mu.Lock()
+				t.StageSpaceStatus = "insufficient"
+				basis := t.StageSizeBasis
+				t.mu.Unlock()
+				_ = UpdateStageSpaceStatus(db, t.ID, "insufficient", basis)
+			}
 		}
 		if t.EffectiveDeliveryMode() == "staged" {
 			t.mu.Lock()
@@ -197,7 +208,10 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 		t.mu.Lock()
 		t.StageStatus = "ready"
 		t.StageBytes = stagedSize
+		t.StageSpaceStatus = "sufficient"
+		t.StageSizeBasis = "known"
 		t.mu.Unlock()
+		_ = UpdateStageSpaceStatus(db, t.ID, "sufficient", "known")
 		if uerr := UpdateStageState(db, t.ID, "ready", stagedSize, "", ""); uerr != nil {
 			log.Printf("cannot persist staged ready state for task %d: %v", t.ID, uerr)
 		}

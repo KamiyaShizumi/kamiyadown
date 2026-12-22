@@ -382,6 +382,7 @@ func CleanStagedTask(db *sql.DB, taskID int64) error {
 		return err
 	}
 	_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', download_token = '' WHERE task_id = ? AND status IN ('active', 'confirmed')`, taskID)
+	GlobalStagingReservations.Release(taskID)
 	GlobalManager.InvalidateStagingCache()
 	return nil
 }

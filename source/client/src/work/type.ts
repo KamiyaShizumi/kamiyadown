@@ -277,6 +277,11 @@ export type TaskInitData = {
     stageStatus?: string
     stageExpiresAt?: string
     stageBytes?: number
+    stageSpaceStatus?: 'sufficient' | 'tight' | 'insufficient' | 'unknown'
+    stageSizeBasis?: 'known' | 'estimated' | 'unknown'
+    stageRequiredBytes?: number
+    estimatedBytes?: number
+    knownBytes?: number
     duration: number
     downloadType: 'audio' | 'video' | 'merge'
 }

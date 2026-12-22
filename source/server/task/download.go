@@ -62,6 +62,34 @@ func (r *idleResetter) Touch() {
 
 var copyBuffers = sync.Pool{New: func() any { buffer := make([]byte, 256*1024); return &buffer }}
 
+var (
+	testWriteHookMu sync.RWMutex
+	testWriteAtHook func(path string, offset int64, n int) error
+)
+
+// SetWriteAtHookForTest injects a write-error hook for deterministic out-of-space tests.
+func SetWriteAtHookForTest(fn func(path string, offset int64, n int) error) func() {
+	testWriteHookMu.Lock()
+	prev := testWriteAtHook
+	testWriteAtHook = fn
+	testWriteHookMu.Unlock()
+	return func() {
+		testWriteHookMu.Lock()
+		testWriteAtHook = prev
+		testWriteHookMu.Unlock()
+	}
+}
+
+func runWriteAtHook(path string, offset int64, n int) error {
+	testWriteHookMu.RLock()
+	fn := testWriteAtHook
+	testWriteHookMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn(path, offset, n)
+}
+
 type countingWriter struct {
 	target  io.Writer
 	current int64
@@ -448,6 +476,9 @@ func downloadChunkWithRetry(
 		if writeErr == nil && writtenForChunk == expected {
 			return nil
 		}
+		if IsDiskFullError(writeErr) {
+			return writeErr
+		}
 		if attempt == 3 {
 			if writeErr != nil {
 				return writeErr
@@ -471,6 +502,9 @@ func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress fun
 	flush := func() error {
 		if buffered == 0 {
 			return nil
+		}
+		if hookErr := runWriteAtHook(file.Name(), offset+total, buffered); hookErr != nil {
+			return hookErr
 		}
 		wn, writeErr := file.WriteAt(buf[:buffered], offset+total)
 		total += int64(wn)
@@ -557,7 +591,7 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 
 	written, err := copyStream(file, response.Body, report)
 	// Transparently resume dropped single-stream downloads using Range + If-Range when supported (0 duplicate bytes).
-	for err != nil && ctx.Err() == nil && acceptRanges && ifRange != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
+	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && ifRange != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
 		retries++
 		t.setTrackMeta(media, host, 1, 0, 1, retries)
 		resumeResp, rerr := client.StreamRequest(ctx, usedURL, fmt.Sprintf("bytes=%d-", written), ifRange)

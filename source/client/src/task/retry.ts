@@ -1,4 +1,4 @@
-import { AudioPreference, getFormatLabel, resolveOutputExt, selectAudio, selectVideo } from '../work/media'
+import { AudioPreference, estimateSizeBytes, getFormatLabel, resolveOutputExt, selectAudio, selectVideo } from '../work/media'
 import type { PlayInfo, TaskInDB, TaskInitData, TaskStatus } from '../work/type'
 
 export type RetryCandidateTask = TaskInDB & { liveStatus?: TaskStatus }
@@ -227,6 +227,8 @@ export function buildRetryTaskInit(
     }
 
     const deliveryMode = overrideDeliveryMode ?? (task.deliveryMode || undefined)
+    const duration = playInfo.dash.duration || task.duration || 0
+    const estimatedBytes = estimateSizeBytes(duration, videoInfo.bandwidth || 0, audioInfo.bandwidth || 0, outputExt)
     return {
         ok: true,
         init: {
@@ -255,7 +257,8 @@ export function buildRetryTaskInit(
             retryOf: task.id,
             deliveryMode,
             directBufferTier: deliveryMode === 'direct' ? (task.directBufferTier || 'medium') : undefined,
-            duration: playInfo.dash.duration || task.duration || 0,
+            estimatedBytes: estimatedBytes > 0 ? estimatedBytes : undefined,
+            duration,
             downloadType,
         },
     }

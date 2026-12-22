@@ -3,7 +3,7 @@ import PQueue from 'p-queue'
 import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, MergeSnapshot, showFile, TrackSnapshot } from './data'
-import { cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
+import { checkDirectModeEligibility, cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
 import { createTaskRecovery, getTaskRecoveryStatuses, isLANMode, recoverTaskByCode, revokeTaskRecovery, TaskRecoveryStatus } from '../lan/workbench'
 import { createTask, getPlayInfo } from '../work/data'
 import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
@@ -54,6 +54,8 @@ type ViewTask = TaskInDB & {
     streamSummary: State<string>
     stageStatusState: State<string>
     stageBytesState: State<number>
+    stageSpaceStatusState: State<string>
+    stageSizeBasisState: State<string>
 }
 
 type Filter = 'all' | 'active' | 'done' | 'error' | 'canceled'
@@ -216,6 +218,8 @@ export class TaskRoute {
             streamSummary: van.state(task.streamInfo || ''),
             stageStatusState: van.state(task.stageStatus || ''),
             stageBytesState: van.state(task.stageBytes || 0),
+            stageSpaceStatusState: van.state(task.stageSpaceStatus || ''),
+            stageSizeBasisState: van.state(task.stageSizeBasis || ''),
         }
     }
 
@@ -347,6 +351,8 @@ export class TaskRoute {
                 if (item.streamInfo) task.streamSummary.val = item.streamInfo
                 if (item.stageStatus) task.stageStatusState.val = item.stageStatus
                 if (typeof item.stageBytes === 'number') task.stageBytesState.val = item.stageBytes
+                if (item.stageSpaceStatus) task.stageSpaceStatusState.val = item.stageSpaceStatus
+                if (item.stageSizeBasis) task.stageSizeBasisState.val = item.stageSizeBasis
             }
             if (additions.length) this.tasks.val = additions.reverse().concat(this.tasks.val)
             this.totalSpeed.val = totalSpeed
@@ -884,6 +890,31 @@ export class TaskRoute {
                             return `直传 · ${directLabels[st] || st || '处理中'}`
                         })
                         : '',
+                    task.deliveryMode === 'staged'
+                        ? () => {
+                            const sp = task.stageSpaceStatusState.val
+                            const basis = task.stageSizeBasisState.val
+                            if (!sp) return ''
+                            const spLabels: Record<string, string> = {
+                                sufficient: '空间足够',
+                                tight: '可能不足',
+                                insufficient: '不足',
+                                unknown: '暂时无法估算',
+                            }
+                            const basisLabels: Record<string, string> = {
+                                known: '已知',
+                                estimated: '估算',
+                                unknown: '未知',
+                            }
+                            const label = spLabels[sp]
+                            if (!label) return ''
+                            const bLabel = basisLabels[basis] || ''
+                            return span({
+                                class: `space-badge is-${sp}`,
+                                'data-space-status': sp,
+                            }, bLabel ? `${label}（${bLabel}）` : label)
+                        }
+                        : '',
                 ),
                 () => {
                     if (task.deliveryMode === 'staged' && ['waiting', 'running'].includes(task.state.val)) {
@@ -931,8 +962,43 @@ export class TaskRoute {
                         )
                     }
                     if (state === 'error') {
+                        const errMsg = task.errorText.val || ''
+                        const isSpaceErr = task.deliveryMode === 'staged' && (
+                            task.stageSpaceStatusState.val === 'insufficient' ||
+                            errMsg.includes('空间不足') ||
+                            errMsg.includes('磁盘上限') ||
+                            errMsg.includes('配额不足')
+                        )
+                        if (isSpaceErr) {
+                            const taskExt = (task.outputExt || (task.downloadType === 'audio' ? '.m4a' : '.mp4')).toLowerCase()
+                            const containerMode = taskExt === '.mkv' ? 'mkv' : taskExt === '.mp4' ? 'mp4' : 'auto'
+                            const directChk = checkDirectModeEligibility(task.downloadType, containerMode, Boolean(task.includeDanmaku), taskExt)
+                            return div({ class: 'task-next-step is-space-error', role: 'alert' },
+                                p(errMsg || '主机空间不足，暂存写入已中止并释放本任务临时占用（未删除已有文件）。'),
+                                p({ class: 'task-next-step-hint' }, directChk.ok
+                                    ? '下一步：可先清理主机空间后再试暂存，或主动改选「直传」（不留主机副本）。'
+                                    : `下一步：可先清理主机空间后再试暂存，或重新解析调整格式（${directChk.reason}）。`),
+                                div({ class: 'task-next-step-actions' },
+                                    button({
+                                        class: 'btn btn-secondary btn-sm task-retry-one-btn',
+                                        type: 'button',
+                                        disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                        onclick: () => this.retrySingleTask(task, 'staged'),
+                                    }, '重新尝试暂存'),
+                                    directChk.ok ? button({
+                                        class: 'btn btn-primary btn-sm task-switch-direct-btn',
+                                        type: 'button',
+                                        disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                        onclick: () => this.retrySingleTask(task, 'direct'),
+                                    }, '改选直传下载') : a({
+                                        class: 'btn btn-secondary btn-sm',
+                                        href: `#/work/bv/${task.bvid}`,
+                                    }, '重新解析调整选项'),
+                                ),
+                            )
+                        }
                         return div({ class: 'task-next-step', role: 'alert' },
-                            p(task.errorText.val || '源站下载或混流失败。'),
+                            p(errMsg || '源站下载或混流失败。'),
                             p({ class: 'task-next-step-hint' }, '下一步：确认网络正常后点击「重试此项」，或使用顶部「仅重试失败项」。'),
                             div({ class: 'task-next-step-actions' },
                                 button({
