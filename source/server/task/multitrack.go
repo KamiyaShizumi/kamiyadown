@@ -260,6 +260,7 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 			threads = 16
 		}
 		taskConnSem := util.NewSemaphore(threads)
+		t.setConfiguredConnections(threads)
 		dlVideos = make([]downloadedTrack, len(videos))
 		dlAudios = make([]downloadedTrack, len(audios))
 		dlSubs = make([]downloadedTrack, len(subtitles))

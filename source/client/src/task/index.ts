@@ -71,6 +71,10 @@ type ViewTask = TaskInDB & {
     etaSeconds: State<number>
     elapsedSeconds: State<number>
     activeConnections: State<number>
+    configuredConnections: State<number>
+    effectiveConnections: State<number>
+    throttleReason: State<string>
+    cooldownUntil: State<string>
     errorText: State<string>
     streamSummary: State<string>
     stageStatusState: State<string>
@@ -118,6 +122,8 @@ export class TaskRoute {
     private awaySnapshot: Map<number, TaskSyncSnapshot> | null = null
     private resumeCoalescer = new ResumeCoalescer(() => this.reconcileInPlace(), 180)
     private highlightTimer?: ReturnType<typeof setTimeout>
+    private cooldownTimer?: ReturnType<typeof setInterval>
+    clockNow = van.state(Date.now())
     totalSpeed = van.state(0)
     downloadCount = van.state(0)
     pollInFlight?: number
@@ -311,6 +317,10 @@ export class TaskRoute {
             etaSeconds: van.state(0),
             elapsedSeconds: van.state(0),
             activeConnections: van.state(0),
+            configuredConnections: van.state(0),
+            effectiveConnections: van.state(0),
+            throttleReason: van.state(''),
+            cooldownUntil: van.state(''),
             errorText: van.state(task.errorMessage || ''),
             streamSummary: van.state(task.streamInfo || ''),
             stageStatusState: van.state(task.stageStatus || ''),
@@ -328,6 +338,46 @@ export class TaskRoute {
             retryReceipt: van.state<SingleRetryReceipt | null>(null),
             retryJumpNotice: van.state(''),
             retryJumpFilteredOut: van.state(false),
+        }
+    }
+
+    private formatCooldown(untilIso: string, nowMs: number): string {
+        if (!untilIso) return ''
+        const untilMs = Date.parse(untilIso)
+        if (!Number.isFinite(untilMs) || untilMs <= nowMs) return ''
+        const remainSec = Math.max(1, Math.ceil((untilMs - nowMs) / 1000))
+        const untilDate = new Date(untilMs)
+        const hh = String(untilDate.getHours()).padStart(2, '0')
+        const mm = String(untilDate.getMinutes()).padStart(2, '0')
+        const ss = String(untilDate.getSeconds()).padStart(2, '0')
+        return `冷却等待 ${remainSec}s（至 ${hh}:${mm}:${ss}）`
+    }
+
+    private ensureCooldownClock() {
+        const now = Date.now()
+        const hasActiveCooldown = this.tasks.val.some(t => {
+            if (t.state.val !== 'running' || !t.cooldownUntil.val) return false
+            const ms = Date.parse(t.cooldownUntil.val)
+            return Number.isFinite(ms) && ms > now
+        })
+        if (hasActiveCooldown && !this.cooldownTimer) {
+            this.clockNow.val = now
+            this.cooldownTimer = setInterval(() => {
+                const tick = Date.now()
+                this.clockNow.val = tick
+                const stillWaiting = this.tasks.val.some(t => {
+                    if (t.state.val !== 'running' || !t.cooldownUntil.val) return false
+                    const ms = Date.parse(t.cooldownUntil.val)
+                    return Number.isFinite(ms) && ms > tick
+                })
+                if (!stillWaiting && this.cooldownTimer) {
+                    clearInterval(this.cooldownTimer)
+                    this.cooldownTimer = undefined
+                }
+            }, 1000)
+        } else if (!hasActiveCooldown && this.cooldownTimer) {
+            clearInterval(this.cooldownTimer)
+            this.cooldownTimer = undefined
         }
     }
 
@@ -377,6 +427,17 @@ export class TaskRoute {
         task.etaSeconds.val = Math.max(0, item.etaSeconds ?? 0)
         task.elapsedSeconds.val = Math.max(0, item.elapsedSeconds ?? 0)
         task.activeConnections.val = Math.max(0, item.activeConnections ?? 0)
+        if (typeof item.configuredConnections === 'number' && item.configuredConnections > 0) {
+            task.configuredConnections.val = item.configuredConnections
+        }
+        if (typeof item.effectiveConnections === 'number' && item.effectiveConnections > 0) {
+            task.effectiveConnections.val = item.effectiveConnections
+        } else if (task.configuredConnections.val > 0 && !item.throttleReason) {
+            task.effectiveConnections.val = task.configuredConnections.val
+        }
+        task.throttleReason.val = item.throttleReason || ''
+        task.cooldownUntil.val = item.cooldownUntil || ''
+        this.ensureCooldownClock()
         if (item.errorMessage && (!preferDBStageState || item.status === 'waiting' || item.status === 'running')) {
             task.errorText.val = item.errorMessage
         }
@@ -1362,9 +1423,14 @@ export class TaskRoute {
             else if (tr.downloaded > 0) stats.push(formatBytes(tr.downloaded))
             if (tr.state === 'downloading' && tr.speed > 0) stats.push(formatSpeed(tr.speed))
             if (tr.chunksTotal > 1) stats.push(`分片 ${tr.chunksDone}/${tr.chunksTotal}`)
-            if (tr.connections > 0) stats.push(`${tr.connections} 线程`)
+            if (tr.effectiveConnections && tr.configuredConnections && tr.effectiveConnections < tr.configuredConnections) {
+                stats.push(`活跃 ${tr.connections} / 当前上限 ${tr.effectiveConnections}（所选 ${tr.configuredConnections}）`)
+            } else if (tr.connections > 0) {
+                stats.push(`活跃 ${tr.connections} 线程`)
+            }
             if (tr.host) stats.push(tr.host)
             if (tr.retries > 0) stats.push(`重试 ${tr.retries}`)
+            const cooldownText = this.formatCooldown(tr.cooldownUntil || '', this.clockNow.val)
 
             return div({ class: 'track-card' },
                 div({ class: 'track-head' },
@@ -1376,6 +1442,9 @@ export class TaskRoute {
                 ),
                 spec ? p({ class: 'track-spec' }, spec) : '',
                 p({ class: 'track-meta' }, stats.join(' · ') || '准备中'),
+                tr.throttleReason || cooldownText
+                    ? p({ class: 'track-throttle-note' }, [tr.throttleReason, cooldownText].filter(Boolean).join(' · '))
+                    : '',
             )
         }
     }
@@ -1436,7 +1505,18 @@ export class TaskRoute {
                 div(span({ class: 'telemetry-label' }, '平均速度'), span({ class: 'telemetry-value speed-value' }, () => formatSpeed(task.avgSpeed.val))),
                 div(span({ class: 'telemetry-label' }, '预计剩余'), span({ class: 'telemetry-value' }, () => task.etaSeconds.val > 0 ? formatDuration(task.etaSeconds.val) : '计算中')),
                 div(span({ class: 'telemetry-label' }, '已用时间'), span({ class: 'telemetry-value' }, () => formatDuration(task.elapsedSeconds.val))),
-                div(span({ class: 'telemetry-label' }, '并发连接'), span({ class: 'telemetry-value' }, () => `${task.activeConnections.val} 路`)),
+                div(span({ class: 'telemetry-label' }, '并发连接'), span({ class: 'telemetry-value' }, () => {
+                    const active = task.activeConnections.val
+                    const cfg = task.configuredConnections.val
+                    const eff = task.effectiveConnections.val
+                    if (cfg > 0 && eff > 0 && eff < cfg) {
+                        return `活跃 ${active} 路 / 上限 ${cfg} 路（已降档至 ${eff} 路）`
+                    }
+                    if (cfg > 0) {
+                        return `活跃 ${active} 路 / 上限 ${cfg} 路`
+                    }
+                    return `${active} 路`
+                })),
                 div(
                     button({
                         class: 'btn btn-outline-danger btn-sm task-cancel-btn',
@@ -1457,6 +1537,24 @@ export class TaskRoute {
                     }, Icon('stop'), '取消任务'),
                 ),
             ),
+            () => {
+                if (task.state.val !== 'running') return ''
+                const reason = task.throttleReason.val
+                const cd = this.formatCooldown(task.cooldownUntil.val, this.clockNow.val)
+                const cfg = task.configuredConnections.val
+                const eff = task.effectiveConnections.val
+                const active = task.activeConnections.val
+                const degraded = cfg > 0 && eff > 0 && eff < cfg
+                if (!reason && !cd && !degraded) return ''
+                const parts: string[] = []
+                if (reason) parts.push(reason)
+                else if (degraded) parts.push(`已自动降并发至 ${eff} 路`)
+                if (cd) parts.push(cd)
+                if (cfg > 0) parts.push(`活跃 ${active} 路 · 已选上限 ${cfg} 路（已保存偏好未改变）`)
+                return div({ class: 'task-throttle-banner', role: 'status', 'aria-live': 'polite' },
+                    parts.join(' · '),
+                )
+            },
             p({ class: 'task-detail-error', role: 'alert', hidden: () => task.state.val !== 'error' || !task.errorText.val },
                 () => `失败原因：${task.errorText.val}`,
             ),
@@ -1560,6 +1658,17 @@ export class TaskRoute {
                             }, bLabel ? `${label}（${bLabel}）` : label)
                         }
                         : '',
+                    () => {
+                        if (task.state.val !== 'running') return ''
+                        const reason = task.throttleReason.val
+                        const cd = this.formatCooldown(task.cooldownUntil.val, this.clockNow.val)
+                        const cfg = task.configuredConnections.val
+                        const eff = task.effectiveConnections.val
+                        const degraded = cfg > 0 && eff > 0 && eff < cfg
+                        if (!reason && !cd && !degraded) return ''
+                        const text = [cd || (degraded ? `降档 ${eff}/${cfg} 路` : ''), reason ? '限流退避' : ''].filter(Boolean).join(' · ')
+                        return span({ class: 'throttle-badge', role: 'status' }, text || '已降并发')
+                    },
                     () => {
                         if (task.state.val !== 'waiting' || task.deliveryMode === 'direct') return ''
                         if (task.queueHeldState.val) {

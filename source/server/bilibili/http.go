@@ -56,32 +56,34 @@ func checkRedirect(request *http.Request, via []*http.Request) error {
 }
 
 type HTTPStatusError struct {
-	Code         int
-	ContentRange string
-	RetryAfter   time.Duration
+	Code            int
+	ContentRange    string
+	RetryAfter      time.Duration
+	RetryAfterRaw   string
+	RetryAfterValid bool
 }
 
 func (err *HTTPStatusError) Error() string {
 	return fmt.Sprintf("下载服务器返回 HTTP %d", err.Code)
 }
 
-func parseRetryAfter(raw string, now time.Time) time.Duration {
+func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return 0
+		return 0, false
 	}
 	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		if secs <= 0 {
-			return 0
+		if secs < 0 {
+			return 0, false
 		}
-		return time.Duration(secs) * time.Second
+		return time.Duration(secs) * time.Second, true
 	}
 	if at, err := http.ParseTime(raw); err == nil {
 		d := at.Sub(now)
-		if d <= 0 {
-			return 0
+		if d < 0 {
+			d = 0
 		}
-		return d
+		return d, true
 	}
-	return 0
+	return 0, false
 }

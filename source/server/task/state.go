@@ -15,20 +15,24 @@ import (
 )
 
 type TrackSnapshot struct {
-	State       string  `json:"state"`
-	Progress    float64 `json:"progress"`
-	Downloaded  int64   `json:"downloaded"`
-	Total       int64   `json:"total"`
-	Speed       float64 `json:"speed"`
-	Known       bool    `json:"known"`
-	Connections int     `json:"connections"`
-	ChunksDone  int     `json:"chunksDone"`
-	ChunksTotal int     `json:"chunksTotal"`
-	Host        string  `json:"host,omitempty"`
-	Codec       string  `json:"codec,omitempty"`
-	Label       string  `json:"label,omitempty"`
-	Bitrate     int     `json:"bitrate,omitempty"`
-	Retries     int     `json:"retries"`
+	State                 string  `json:"state"`
+	Progress              float64 `json:"progress"`
+	Downloaded            int64   `json:"downloaded"`
+	Total                 int64   `json:"total"`
+	Speed                 float64 `json:"speed"`
+	Known                 bool    `json:"known"`
+	Connections           int     `json:"connections"`
+	ConfiguredConnections int     `json:"configuredConnections,omitempty"`
+	EffectiveConnections  int     `json:"effectiveConnections,omitempty"`
+	ThrottleReason        string  `json:"throttleReason,omitempty"`
+	CooldownUntil         string  `json:"cooldownUntil,omitempty"`
+	ChunksDone            int     `json:"chunksDone"`
+	ChunksTotal           int     `json:"chunksTotal"`
+	Host                  string  `json:"host,omitempty"`
+	Codec                 string  `json:"codec,omitempty"`
+	Label                 string  `json:"label,omitempty"`
+	Bitrate               int     `json:"bitrate,omitempty"`
+	Retries               int     `json:"retries"`
 }
 
 type MergeSnapshot struct {
@@ -62,11 +66,12 @@ type Task struct {
 	total         int64
 	sampledAt     time.Time
 	startedAt     time.Time
-	audioTrack    *TrackSnapshot
-	videoTrack    *TrackSnapshot
-	mergeStage    *MergeSnapshot
-	danmakuTrack   *DanmakuSnapshot
-	ctx            context.Context
+	audioTrack            *TrackSnapshot
+	videoTrack            *TrackSnapshot
+	mergeStage            *MergeSnapshot
+	danmakuTrack          *DanmakuSnapshot
+	configuredConnections int
+	ctx                   context.Context
 	cancel         context.CancelFunc
 	canceledByUser bool
 }
@@ -85,11 +90,15 @@ type Snapshot struct {
 	VideoTrack        *TrackSnapshot   `json:"videoTrack,omitempty"`
 	MergeStage        *MergeSnapshot   `json:"mergeStage,omitempty"`
 	DanmakuTrack      *DanmakuSnapshot `json:"danmakuTrack,omitempty"`
-	AvgSpeed          float64          `json:"avgSpeed"`
-	ETASeconds        int              `json:"etaSeconds"`
-	ElapsedSeconds    int              `json:"elapsedSeconds"`
-	ActiveConnections int              `json:"activeConnections"`
-	ErrorMessage      string           `json:"errorMessage,omitempty"`
+	AvgSpeed              float64          `json:"avgSpeed"`
+	ETASeconds            int              `json:"etaSeconds"`
+	ElapsedSeconds        int              `json:"elapsedSeconds"`
+	ActiveConnections     int              `json:"activeConnections"`
+	ConfiguredConnections int              `json:"configuredConnections,omitempty"`
+	EffectiveConnections  int              `json:"effectiveConnections,omitempty"`
+	ThrottleReason        string           `json:"throttleReason,omitempty"`
+	CooldownUntil         string           `json:"cooldownUntil,omitempty"`
+	ErrorMessage          string           `json:"errorMessage,omitempty"`
 }
 
 var GlobalTaskList = []*Task{}
@@ -228,6 +237,36 @@ func (t *Task) setPhase(phase string) {
 	t.mu.Unlock()
 }
 
+func (t *Task) setConfiguredConnections(n int) {
+	t.mu.Lock()
+	t.configuredConnections = n
+	t.mu.Unlock()
+}
+
+func (t *Task) setTrackThrottle(media string, configured, effective int, reason string, cooldownUntil time.Time) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if configured > 0 {
+		t.configuredConnections = configured
+	}
+	tr := t.trackLocked(media)
+	if tr == nil {
+		return
+	}
+	if configured > 0 {
+		tr.ConfiguredConnections = configured
+	}
+	if effective > 0 {
+		tr.EffectiveConnections = effective
+	}
+	tr.ThrottleReason = reason
+	if !cooldownUntil.IsZero() && time.Now().Before(cooldownUntil) {
+		tr.CooldownUntil = cooldownUntil.UTC().Format(time.RFC3339Nano)
+	} else {
+		tr.CooldownUntil = ""
+	}
+}
+
 func (t *Task) setTrackMeta(media, host string, connections, chunksDone, chunksTotal, retries int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -238,10 +277,18 @@ func (t *Task) setTrackMeta(media, host string, connections, chunksDone, chunksT
 	if host != "" {
 		tr.Host = host
 	}
-	tr.Connections = connections
-	tr.ChunksDone = chunksDone
-	tr.ChunksTotal = chunksTotal
-	tr.Retries = retries
+	if connections >= 0 {
+		tr.Connections = connections
+	}
+	if chunksDone >= 0 {
+		tr.ChunksDone = chunksDone
+	}
+	if chunksTotal >= 0 {
+		tr.ChunksTotal = chunksTotal
+	}
+	if retries >= 0 {
+		tr.Retries = retries
+	}
 }
 
 func finitePercent(current, total int64) float64 {
@@ -423,10 +470,38 @@ func (t *Task) Snapshot() Snapshot {
 	}
 
 	activeConns := 0
+	effectiveConns := 0
+	throttleReason := ""
+	var latestCooldown time.Time
+	now := time.Now()
 	var totalDownloaded, totalExpected int64
 	knownAll := true
+	collectThrottle := func(c *TrackSnapshot) {
+		if c == nil {
+			return
+		}
+		if c.CooldownUntil != "" {
+			if parsed, err := time.Parse(time.RFC3339Nano, c.CooldownUntil); err == nil && now.Before(parsed) {
+				if parsed.After(latestCooldown) {
+					latestCooldown = parsed
+				}
+			} else {
+				c.CooldownUntil = ""
+			}
+		}
+		if t.Status != "running" {
+			c.CooldownUntil = ""
+		}
+		if c.EffectiveConnections > 0 && (effectiveConns == 0 || c.EffectiveConnections < effectiveConns) {
+			effectiveConns = c.EffectiveConnections
+		}
+		if c.ThrottleReason != "" && throttleReason == "" {
+			throttleReason = c.ThrottleReason
+		}
+	}
 	if audioCopy != nil {
 		activeConns += audioCopy.Connections
+		collectThrottle(audioCopy)
 		totalDownloaded += audioCopy.Downloaded
 		if audioCopy.Known && audioCopy.Total > 0 {
 			totalExpected += audioCopy.Total
@@ -436,12 +511,24 @@ func (t *Task) Snapshot() Snapshot {
 	}
 	if videoCopy != nil {
 		activeConns += videoCopy.Connections
+		collectThrottle(videoCopy)
 		totalDownloaded += videoCopy.Downloaded
 		if videoCopy.Known && videoCopy.Total > 0 {
 			totalExpected += videoCopy.Total
 		} else if videoCopy.State == "downloading" {
 			knownAll = false
 		}
+	}
+	configuredConns := t.configuredConnections
+	if effectiveConns == 0 && configuredConns > 0 {
+		effectiveConns = configuredConns
+	}
+	cooldownUntilStr := ""
+	if !latestCooldown.IsZero() && t.Status == "running" {
+		cooldownUntilStr = latestCooldown.UTC().Format(time.RFC3339Nano)
+	}
+	if t.Status != "running" && throttleReason == "" {
+		cooldownUntilStr = ""
 	}
 
 	elapsed := 0
@@ -473,10 +560,14 @@ func (t *Task) Snapshot() Snapshot {
 		MergeStage:        mergeCopy,
 		DanmakuTrack:      danmakuCopy,
 		AvgSpeed:          avgSpeed,
-		ETASeconds:        eta,
-		ElapsedSeconds:    elapsed,
-		ActiveConnections: activeConns,
-		ErrorMessage:      t.ErrorMessage,
+		ETASeconds:            eta,
+		ElapsedSeconds:        elapsed,
+		ActiveConnections:     activeConns,
+		ConfiguredConnections: configuredConns,
+		EffectiveConnections:  effectiveConns,
+		ThrottleReason:        throttleReason,
+		CooldownUntil:         cooldownUntilStr,
+		ErrorMessage:          t.ErrorMessage,
 	}
 }
 

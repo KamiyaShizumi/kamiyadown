@@ -455,29 +455,74 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 	return s, e, t, true
 }
 
-func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, gate *backoffGate, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, error) {
+func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, threads int, t *Task, media string, taskSem *util.Semaphore, gate *backoffGate, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, *originLimiter, uint64, func(), error) {
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	targetURL := urls[attemptOffset%len(urls)]
+	non429Attempts := 0
+	rate429Attempts := 0
+	const max429Attempts = maxConsecutive429Waves + 2
+	for non429Attempts < 3 && rate429Attempts < max429Attempts {
 		if err := gate.Wait(ctx); err != nil {
-			return nil, "", err
+			return nil, "", nil, 0, nil, err
 		}
-		targetURL := urls[(attempt+attemptOffset)%len(urls)]
+		originLim := originThrottles.Get(targetURL)
+		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, func(until time.Time, effCap int, reason string) {
+			if t != nil {
+				t.setTrackThrottle(media, threads, effCap, reason, until)
+			}
+		})
+		if oerr != nil {
+			return nil, "", nil, 0, nil, oerr
+		}
+		slotRelease, aerr := acquireConnSlots(ctx, taskSem)
+		if aerr != nil {
+			originRelease()
+			return nil, "", nil, 0, nil, aerr
+		}
+		release := func() {
+			slotRelease()
+			originRelease()
+		}
+		if t != nil {
+			effCap, reason, until := originLim.Status(threads)
+			t.setTrackThrottle(media, threads, effCap, reason, until)
+		}
 		response, err := fn(targetURL)
 		if err == nil {
-			return response, targetURL, nil
+			originLim.RecordSuccess(reqEpoch)
+			return response, targetURL, originLim, reqEpoch, release, nil
 		}
-		if longErr := checkLongRetryAfter(err); longErr != nil {
-			return nil, targetURL, longErr
-		}
+		release()
 		lastErr = err
 		var status *bilibili.HTTPStatusError
+		if errors.As(err, &status) && status.Code == http.StatusTooManyRequests {
+			rate429Attempts++
+			_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+			if t != nil {
+				reason := fmt.Sprintf("源站限流（HTTP 429），已降并发至 %d 路", effCap)
+				if effCap <= 0 {
+					reason = "源站限流（HTTP 429）"
+				}
+				t.setTrackThrottle(media, threads, effCap, reason, until)
+			}
+			if rerr != nil {
+				return nil, targetURL, nil, 0, nil, rerr
+			}
+			// Keep the same targetURL on 429; never rotate mirrors to bypass rate limiting.
+			continue
+		}
+		if longErr := checkLongRetryAfter(err); longErr != nil {
+			return nil, targetURL, nil, 0, nil, longErr
+		}
 		if errors.As(err, &status) && status.Code != http.StatusTooManyRequests && status.Code < 500 {
-			return nil, targetURL, err
+			return nil, targetURL, nil, 0, nil, err
 		}
-		if attempt == 2 {
-			return nil, targetURL, err
+		non429Attempts++
+		if non429Attempts >= 3 {
+			return nil, targetURL, nil, 0, nil, err
 		}
-		delay := time.Duration(1<<attempt) * 200 * time.Millisecond
+		targetURL = urls[(non429Attempts+attemptOffset)%len(urls)]
+		delay := time.Duration(1<<(non429Attempts-1)) * 200 * time.Millisecond
 		if errors.As(err, &status) && status.RetryAfter > delay {
 			delay = status.RetryAfter
 		}
@@ -489,11 +534,11 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, targetURL, ctx.Err()
+			return nil, targetURL, nil, 0, nil, ctx.Err()
 		case <-timer.C:
 		}
 	}
-	return nil, "", lastErr
+	return nil, "", nil, 0, nil, lastErr
 }
 
 func DownloadMedia(client *bilibili.BiliClient, rawURL string, t *Task, media string) error {
@@ -524,6 +569,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 			threads = limit
 		}
 	}
+	t.setTrackThrottle(media, threads, threads, "", time.Time{})
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
 	if opts.TargetPath != "" {
 		fragment = opts.TargetPath
@@ -542,19 +588,13 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	limiter := newSharedRateLimiter(opts.MaxBytesPerSecond)
 
 	useRange := threads > 1
-	var usedURL string
-	probeRelease, err := acquireConnSlots(ctx, opts.TaskConnSem)
-	if err != nil {
-		return err
-	}
-	response, usedURL, err := fetchWithMirrorRetry(ctx, urls, 0, gate, func(u string) (*http.Response, error) {
+	response, usedURL, _, _, probeRelease, err := fetchWithMirrorRetry(ctx, urls, 0, threads, t, media, opts.TaskConnSem, gate, func(u string) (*http.Response, error) {
 		if useRange {
 			return client.StreamRangeGET(ctx, u, 0, probeChunkBytes-1)
 		}
 		return client.StreamGET(ctx, u)
 	})
 	if err != nil {
-		probeRelease()
 		return err
 	}
 	defer probeRelease()
@@ -565,7 +605,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		if response.ContentLength == 0 {
 			return errors.New("下载服务器未返回完整的媒体内容")
 		}
-		return streamSingleResponse(ctx, client, response, usedURL, t, media, idleGuard, limiter, opts)
+		return streamSingleResponse(ctx, client, response, usedURL, t, media, threads, idleGuard, limiter, opts)
 	}
 
 	if response.StatusCode != http.StatusPartialContent || !useRange {
@@ -588,22 +628,18 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	if end+1 < total && (probeETag == "" || total < minConcurrentRangeFileBytes) {
 		response.Body.Close()
 		probeRelease()
-		fullRelease, aerr := acquireConnSlots(ctx, opts.TaskConnSem)
-		if aerr != nil {
-			return aerr
-		}
-		defer fullRelease()
-		fullResp, fullURL, ferr := fetchWithMirrorRetry(ctx, urls, 0, gate, func(u string) (*http.Response, error) {
+		fullResp, fullURL, _, _, fullRelease, ferr := fetchWithMirrorRetry(ctx, urls, 0, threads, t, media, opts.TaskConnSem, gate, func(u string) (*http.Response, error) {
 			return client.StreamGET(ctx, u)
 		})
 		if ferr != nil {
 			return ferr
 		}
+		defer fullRelease()
 		defer fullResp.Body.Close()
 		if fullResp.StatusCode != http.StatusOK || fullResp.ContentLength == 0 {
 			return errors.New("下载服务器未返回完整的媒体内容")
 		}
-		return streamSingleResponse(ctx, client, fullResp, fullURL, t, media, idleGuard, limiter, opts)
+		return streamSingleResponse(ctx, client, fullResp, fullURL, t, media, threads, idleGuard, limiter, opts)
 	}
 
 	file, err := os.CreateTemp(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
@@ -696,7 +732,8 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		}
 	}
 	budget := newRetryBudget(budgetLimit)
-	t.setTrackMeta(media, host, workerCount, 1, totalChunks, 0)
+	var activeInFlight atomic.Int32
+	t.setTrackMeta(media, host, 0, 1, totalChunks, 0)
 
 	// Start periodic speed & telemetry sampler.
 	samplerDone := make(chan struct{})
@@ -707,6 +744,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		lastTime := time.Now()
 		lastBytes := downloaded.Load()
 		speed := 0.0
+		originLim := originThrottles.Get(usedURL)
 		for {
 			select {
 			case <-ctx.Done():
@@ -721,7 +759,9 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 					} else {
 						speed = speed*0.65 + instant*0.35
 					}
-					t.setTrackMeta(media, host, workerCount, int(chunksDone.Load()), totalChunks, int(retries.Load()))
+					effCap, reason, until := originLim.Status(threads)
+					t.setTrackThrottle(media, threads, effCap, reason, until)
+					t.setTrackMeta(media, host, int(activeInFlight.Load()), int(chunksDone.Load()), totalChunks, int(retries.Load()))
 					t.reportDownload(media, cur, total, speed, now)
 					lastTime, lastBytes = now, cur
 				}
@@ -748,7 +788,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 					return
 				}
 				c := chunks[idx]
-				chunkErr := downloadChunkWithRetry(ctx, client, urls, workerID, file, c.start, c.end, total, probeETag, &downloaded, &retries, idleGuard, gate, budget, limiter, opts.TaskConnSem)
+				chunkErr := downloadChunkWithRetry(ctx, client, urls, workerID, threads, t, media, file, c.start, c.end, total, probeETag, &downloaded, &retries, &activeInFlight, idleGuard, gate, budget, limiter, opts.TaskConnSem)
 				if chunkErr != nil {
 					errOnce.Do(func() {
 						firstErr = chunkErr
@@ -790,11 +830,15 @@ func downloadChunkWithRetry(
 	client *bilibili.BiliClient,
 	urls []string,
 	mirrorOffset int,
+	threads int,
+	t *Task,
+	media string,
 	file *os.File,
 	start, end, expectedTotal int64,
 	expectedETag string,
 	downloaded *atomic.Int64,
 	retries *atomic.Int32,
+	activeInFlight *atomic.Int32,
 	idleGuard *idleResetter,
 	gate *backoffGate,
 	budget *retryBudget,
@@ -803,35 +847,80 @@ func downloadChunkWithRetry(
 ) error {
 	expected := end - start + 1
 	var writtenForChunk int64
-	for attempt := 0; attempt < 4; attempt++ {
+	targetURL := urls[mirrorOffset%len(urls)]
+	non429Attempts := 0
+	rate429Attempts := 0
+	const max429Attempts = maxConsecutive429Waves + 2
+	for non429Attempts < 4 && rate429Attempts < max429Attempts {
 		if err := gate.Wait(ctx); err != nil {
 			return err
 		}
-		release, aerr := acquireConnSlots(ctx, taskSem)
+		originLim := originThrottles.Get(targetURL)
+		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, func(until time.Time, effCap int, reason string) {
+			if t != nil {
+				t.setTrackThrottle(media, threads, effCap, reason, until)
+			}
+		})
+		if oerr != nil {
+			return oerr
+		}
+		slotRelease, aerr := acquireConnSlots(ctx, taskSem)
 		if aerr != nil {
+			originRelease()
 			return aerr
 		}
-		targetURL := urls[(mirrorOffset+attempt)%len(urls)]
+		release := func() {
+			slotRelease()
+			originRelease()
+		}
 		reqStart := start + writtenForChunk
+		curActive := activeInFlight.Add(1)
+		if t != nil {
+			t.setTrackMeta(media, urlHost(targetURL), int(curActive), -1, -1, int(retries.Load()))
+		}
 		resp, err := client.StreamRequest(ctx, targetURL, fmt.Sprintf("bytes=%d-%d", reqStart, end), expectedETag)
 		if err != nil {
+			activeAfter := activeInFlight.Add(-1)
 			release()
+			if t != nil {
+				t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
+			}
+			var status *bilibili.HTTPStatusError
+			if errors.As(err, &status) && status.Code == http.StatusTooManyRequests {
+				rate429Attempts++
+				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				retries.Add(1)
+				if t != nil {
+					_, reason, _ := originLim.Status(threads)
+					if reason == "" {
+						reason = fmt.Sprintf("源站限流（HTTP 429），已降并发至 %d 路", effCap)
+					}
+					t.setTrackThrottle(media, threads, effCap, reason, until)
+					t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
+				}
+				if rerr != nil {
+					return rerr
+				}
+				// Stay on the same targetURL on 429; never switch mirrors to bypass rate limiting.
+				continue
+			}
 			if longErr := checkLongRetryAfter(err); longErr != nil {
 				return longErr
 			}
-			var status *bilibili.HTTPStatusError
 			if errors.As(err, &status) && status.Code != http.StatusTooManyRequests && status.Code < 500 {
 				return err
 			}
-			if attempt == 3 || !budget.Consume() {
+			non429Attempts++
+			if non429Attempts >= 4 || !budget.Consume() {
 				return err
 			}
 			retries.Add(1)
-			delay := time.Duration(1<<attempt) * 200 * time.Millisecond
+			targetURL = urls[(mirrorOffset+non429Attempts)%len(urls)]
+			delay := time.Duration(1<<(non429Attempts-1)) * 200 * time.Millisecond
 			if errors.As(err, &status) && status.RetryAfter > delay {
 				delay = status.RetryAfter
 			}
-			if errors.As(err, &status) && (status.Code == http.StatusTooManyRequests || status.Code == http.StatusServiceUnavailable) {
+			if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable {
 				gate.DelayFor(delay)
 			} else {
 				timer := time.NewTimer(delay)
@@ -846,17 +935,20 @@ func downloadChunkWithRetry(
 		}
 		if resp.StatusCode == http.StatusOK {
 			resp.Body.Close()
+			activeInFlight.Add(-1)
 			release()
 			return errors.New("分段下载中止：上游对象已变更或忽略 Range")
 		}
 		if resp.StatusCode != http.StatusPartialContent {
 			resp.Body.Close()
+			activeInFlight.Add(-1)
 			release()
 			return errors.New("分段请求未返回 206 Partial Content")
 		}
 		crStart, crEnd, crTotal, ok := parseContentRange(resp.Header.Get("Content-Range"))
 		if !ok || crStart != reqStart || crTotal != expectedTotal || crEnd < reqStart || crEnd > end {
 			resp.Body.Close()
+			activeInFlight.Add(-1)
 			release()
 			return fmt.Errorf("分段 Content-Range 不匹配：返回 %s，预期 bytes %d-%d/%d", resp.Header.Get("Content-Range"), reqStart, end, expectedTotal)
 		}
@@ -864,21 +956,28 @@ func downloadChunkWithRetry(
 		respETag := strongETag(resp.Header)
 		if rawETag != "" && respETag == "" {
 			resp.Body.Close()
+			activeInFlight.Add(-1)
 			release()
 			return errors.New("上游对象标识降级为弱 ETag，已中止并发分段下载")
 		}
 		if respETag != "" && respETag != expectedETag {
 			resp.Body.Close()
+			activeInFlight.Add(-1)
 			release()
 			return errors.New("上游对象标识已变更，已中止并发分段下载")
 		}
+		originLim.RecordSuccess(reqEpoch)
 		remaining := crEnd - reqStart + 1
 		reader := wrapStreamReader(ctx, io.LimitReader(resp.Body, remaining), limiter, 0)
 		n, writeErr := writeResponseAt(file, reader, reqStart, func(delta int64) {
 			downloaded.Add(delta)
 		}, idleGuard.Touch)
 		resp.Body.Close()
+		activeAfter := activeInFlight.Add(-1)
 		release()
+		if t != nil {
+			t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
+		}
 		writtenForChunk += n
 		if writeErr == nil && writtenForChunk == expected {
 			return nil
@@ -893,13 +992,15 @@ func downloadChunkWithRetry(
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if attempt == 3 || !budget.Consume() {
+		non429Attempts++
+		if non429Attempts >= 4 || !budget.Consume() {
 			if writeErr != nil {
 				return writeErr
 			}
 			return fmt.Errorf("分段写入不完整：收到 %d 字节，预期 %d 字节", writtenForChunk, expected)
 		}
 		retries.Add(1)
+		targetURL = urls[(mirrorOffset+non429Attempts)%len(urls)]
 	}
 	return errors.New("分段下载失败")
 }
@@ -961,7 +1062,7 @@ func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress fun
 	}
 }
 
-func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, idleGuard *idleResetter, limiter *sharedRateLimiter, opts DownloadOptions) error {
+func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, threads int, idleGuard *idleResetter, limiter *sharedRateLimiter, opts DownloadOptions) error {
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
 	if opts.TargetPath != "" {
 		fragment = opts.TargetPath
@@ -1010,9 +1111,41 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 	// Transparently resume dropped single-stream downloads ONLY with a strong ETag validator (If-Range).
 	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && strongValidator != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
 		retries++
+		originLim := originThrottles.Get(usedURL)
+		t.setTrackMeta(media, host, 0, 0, 1, retries)
+		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, func(until time.Time, effCap int, reason string) {
+			t.setTrackThrottle(media, threads, effCap, reason, until)
+		})
+		if oerr != nil {
+			err = oerr
+			break
+		}
+		slotRelease, aerr := acquireConnSlots(ctx, opts.TaskConnSem)
+		if aerr != nil {
+			originRelease()
+			err = aerr
+			break
+		}
+		release := func() {
+			slotRelease()
+			originRelease()
+		}
 		t.setTrackMeta(media, host, 1, 0, 1, retries)
 		resumeResp, rerr := client.StreamRequest(ctx, usedURL, fmt.Sprintf("bytes=%d-", written), strongValidator)
 		if rerr != nil {
+			release()
+			t.setTrackMeta(media, host, 0, 0, 1, retries)
+			var status *bilibili.HTTPStatusError
+			if errors.As(rerr, &status) && status.Code == http.StatusTooManyRequests {
+				_, effCap, until, _, terr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				_, reason, _ := originLim.Status(threads)
+				t.setTrackThrottle(media, threads, effCap, reason, until)
+				if terr != nil {
+					err = terr
+					break
+				}
+				continue
+			}
 			if longErr := checkLongRetryAfter(rerr); longErr != nil {
 				err = longErr
 				break
@@ -1022,27 +1155,32 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 		}
 		if resumeResp.StatusCode != http.StatusPartialContent {
 			resumeResp.Body.Close()
+			release()
 			err = errors.New("单流续传未返回 206 Partial Content")
 			break
 		}
 		crStart, _, crTotal, ok := parseContentRange(resumeResp.Header.Get("Content-Range"))
 		if !ok || crStart != written || (crTotal > 0 && crTotal != totalExpected) {
 			resumeResp.Body.Close()
+			release()
 			err = errors.New("单流续传 Content-Range 不匹配")
 			break
 		}
 		resumeETag := strongETag(resumeResp.Header)
 		if resumeResp.Header.Get("ETag") != "" && resumeETag != strongValidator {
 			resumeResp.Body.Close()
+			release()
 			err = errors.New("上游媒体已变更或校验器降级，无法安全单流续传")
 			break
 		}
+		originLim.RecordSuccess(reqEpoch)
 		baseWritten := written
 		remLimit := int64(0)
 		if opts.MaxFileBytes > 0 {
 			remLimit = opts.MaxFileBytes - baseWritten
 			if remLimit <= 0 {
 				resumeResp.Body.Close()
+				release()
 				err = fmt.Errorf("文件体积超过预算上限（%d 字节）", opts.MaxFileBytes)
 				break
 			}
@@ -1052,6 +1190,7 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 			report(baseWritten + cur)
 		})
 		resumeResp.Body.Close()
+		release()
 		written += more
 		err = cerr
 	}

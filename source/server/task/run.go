@@ -139,6 +139,7 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 			threads = 16
 		}
 		taskConnSem := util.NewSemaphore(threads)
+		t.setConfiguredConnections(threads)
 		dlOpts := DownloadOptions{
 			Threads:     threads,
 			TaskConnSem: taskConnSem,

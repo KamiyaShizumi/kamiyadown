@@ -87,9 +87,16 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		contentRange := response.Header.Get("Content-Range")
-		retryAfter := parseRetryAfter(response.Header.Get("Retry-After"), time.Now())
+		retryAfterRaw := response.Header.Get("Retry-After")
+		retryAfter, retryAfterValid := parseRetryAfter(retryAfterRaw, time.Now())
 		response.Body.Close()
-		return nil, &HTTPStatusError{Code: response.StatusCode, ContentRange: contentRange, RetryAfter: retryAfter}
+		return nil, &HTTPStatusError{
+			Code:            response.StatusCode,
+			ContentRange:    contentRange,
+			RetryAfter:      retryAfter,
+			RetryAfterRaw:   retryAfterRaw,
+			RetryAfterValid: retryAfterValid,
+		}
 	}
 	return response, nil
 }

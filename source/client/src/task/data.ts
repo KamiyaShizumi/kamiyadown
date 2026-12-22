@@ -79,6 +79,10 @@ export type TrackSnapshot = {
     speed: number
     known: boolean
     connections: number
+    configuredConnections?: number
+    effectiveConnections?: number
+    throttleReason?: string
+    cooldownUntil?: string
     chunksDone: number
     chunksTotal: number
     host?: string
@@ -122,6 +126,10 @@ export type ActiveTask = TaskInDB & {
     etaSeconds?: number
     elapsedSeconds?: number
     activeConnections?: number
+    configuredConnections?: number
+    effectiveConnections?: number
+    throttleReason?: string
+    cooldownUntil?: string
     errorMessage?: string
     bvid: string
     cid: number

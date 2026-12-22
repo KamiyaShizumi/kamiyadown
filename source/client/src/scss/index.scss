@@ -176,6 +176,9 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .telemetry-value { font-weight: 700; font-variant-numeric: tabular-nums; }
 .task-cancel-btn { min-height: 36px; padding: 6px 12px; font-size: .8125rem; }
 .task-detail-error { font-size: .8125rem; color: var(--danger-ink); background: var(--danger-soft); border-radius: 8px; padding: 10px 14px; overflow-wrap: anywhere; }
+.task-throttle-banner { font-size: .8125rem; color: var(--warning-ink, var(--ink)); background: var(--warning-soft, var(--accent-soft)); border: 1px solid var(--warning-line, var(--accent)); border-radius: 8px; padding: 8px 12px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.track-throttle-note { margin: 0; font-size: .75rem; color: var(--warning-ink, var(--accent)); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.throttle-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: .75rem; font-weight: 700; border: 1px solid var(--warning-line, var(--accent)); background: var(--warning-soft, var(--accent-soft)); color: var(--warning-ink, var(--accent)); font-variant-numeric: tabular-nums; }
 .task-artwork { grid-area: art; width: 132px; height: 84px; object-fit: cover; border-radius: 8px; background: var(--surface-soft); }
 .task-info { grid-area: info; min-width: 0; }
 .task-title { font: 700 1.0625rem/1.5 var(--font-body); border: 0; background: none; padding: 0; color: var(--ink); text-align: left; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; opacity: 1 !important; }
