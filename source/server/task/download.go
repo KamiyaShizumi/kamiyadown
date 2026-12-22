@@ -24,6 +24,12 @@ const probeChunkBytes int64 = 256 * 1024
 const minConcurrentRangeFileBytes int64 = 512 * 1024
 var maxWaitableRetryAfter = 60 * time.Second
 
+const prodMaxDownloadThreads = 16
+
+// maxDownloadThreads is overridden only inside package tests to benchmark >16
+// concurrency without exposing any production switch or config option.
+var maxDownloadThreads = prodMaxDownloadThreads
+
 // DownloadOptions controls bounded single-file HTTP download behavior.
 type DownloadOptions struct {
 	Threads           int             // 1 = single stream; >1 = bounded concurrent range (clamped to [1, 16])
@@ -509,8 +515,14 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	threads := opts.Threads
 	if threads < 1 {
 		threads = 1
-	} else if threads > 16 {
-		threads = 16
+	} else {
+		limit := maxDownloadThreads
+		if limit < 1 {
+			limit = prodMaxDownloadThreads
+		}
+		if threads > limit {
+			threads = limit
+		}
 	}
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
 	if opts.TargetPath != "" {
