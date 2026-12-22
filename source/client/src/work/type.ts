@@ -280,6 +280,8 @@ export type TaskInitData = {
     stageSpaceStatus?: 'sufficient' | 'tight' | 'insufficient' | 'unknown'
     stageSizeBasis?: 'known' | 'estimated' | 'unknown'
     stageRequiredBytes?: number
+    queuePriority?: number
+    queuePosition?: number
     estimatedBytes?: number
     knownBytes?: number
     duration: number

@@ -383,7 +383,9 @@ func LANWorkbenchAPI() http.Handler {
 			util.Res{Success: false, Message: err.Error()}.Write(w)
 			return
 		}
-		util.Res{Success: true, Message: "获取成功", Data: sanitizeTasks(tasks)}.Write(w)
+		sanitized := sanitizeTasks(tasks)
+		task.ApplyQueuePositions(sanitized)
+		util.Res{Success: true, Message: "获取成功", Data: sanitized}.Write(w)
 	})
 	mux.HandleFunc("/getActiveTask", func(w http.ResponseWriter, r *http.Request) {
 		sess, ok := requireLANAuth(w, r, false)
@@ -399,6 +401,7 @@ func LANWorkbenchAPI() http.Handler {
 			sanitizeTaskFolder(&snap.TaskInDB)
 			filtered = append(filtered, snap)
 		}
+		task.ApplySnapshotQueuePositions(filtered)
 		util.Res{Success: true, Data: filtered}.Write(w)
 	})
 	mux.HandleFunc("/cancelTask", func(w http.ResponseWriter, r *http.Request) {
@@ -411,6 +414,17 @@ func LANWorkbenchAPI() http.Handler {
 			return
 		}
 		cancelTask(w, r)
+	})
+	mux.HandleFunc("/prioritizeTask", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := requireLANAuth(w, r, true)
+		if !ok {
+			return
+		}
+		taskID, _ := strconv.Atoi(r.FormValue("id"))
+		if _, ok := verifyLANTaskOwner(w, sess, taskID); !ok {
+			return
+		}
+		prioritizeTaskWithOwner(w, r, sess.ID, true)
 	})
 	mux.HandleFunc("/deleteTask", func(w http.ResponseWriter, r *http.Request) {
 		sess, ok := requireLANAuth(w, r, true)

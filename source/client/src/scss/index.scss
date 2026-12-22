@@ -613,8 +613,13 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .reconcile-jump-title { font-weight: 600; font-size: .875rem; min-width: 0; overflow-wrap: anywhere; }
 .reconcile-jump-meta { font-size: .8125rem; color: var(--muted); }
 .task-item.is-reconcile-highlight { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 12px; background: var(--accent-soft); }
+.queue-order-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: .75rem; font-weight: 600; border: 1px solid var(--line); background: var(--surface-soft); color: var(--muted); line-height: 1.4; }
+.queue-order-badge.is-priority { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+.task-queue-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.task-prioritize-btn.is-top { opacity: .75; }
 @media (max-width: 720px) {
     .sync-status-actions { width: 100%; }
     .sync-status-actions .btn { flex: 1 1 auto; min-height: 44px; justify-content: center; }
     .reconcile-jump-btn { flex-direction: column; align-items: flex-start; gap: 2px; }
+    .task-prioritize-btn { min-height: 44px; }
 }

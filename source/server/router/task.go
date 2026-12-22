@@ -3,6 +3,7 @@ package router
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -387,7 +388,50 @@ func startPreparedTasks(db *sql.DB, items []*task.Task) []*lan.Claim {
 }
 
 func getActiveTask(w http.ResponseWriter, r *http.Request) {
-	util.Res{Success: true, Data: task.Snapshots()}.Write(w)
+	snaps := task.Snapshots()
+	task.ApplySnapshotQueuePositions(snaps)
+	util.Res{Success: true, Data: snaps}.Write(w)
+}
+
+func prioritizeTask(w http.ResponseWriter, r *http.Request) {
+	prioritizeTaskWithOwner(w, r, "", false)
+}
+
+func prioritizeTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession string, restrictOwner bool) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	taskIDStr := strings.TrimSpace(r.FormValue("id"))
+	taskID, err := strconv.Atoi(taskIDStr)
+	if taskIDStr == "" || err != nil || taskID <= 0 {
+		defer r.Body.Close()
+		var body struct {
+			ID int `json:"id"`
+		}
+		if derr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); derr == nil && body.ID > 0 {
+			taskID = body.ID
+			err = nil
+		}
+	}
+	if err != nil || taskID <= 0 {
+		util.Res{Success: false, Message: "请提供有效的任务编号"}.Write(w)
+		return
+	}
+	res, perr := task.Prioritize(util.MustGetDB(), int64(taskID), ownerSession, restrictOwner)
+	if perr != nil {
+		if errors.Is(perr, task.ErrTaskForbidden) {
+			w.WriteHeader(http.StatusForbidden)
+		}
+		util.Res{Success: false, Message: perr.Error()}.Write(w)
+		return
+	}
+	msg := "已设为下一项优先执行"
+	if res.AlreadyFirst {
+		msg = "该任务已是下一项优先"
+	}
+	util.Res{Success: true, Message: msg, Data: res}.Write(w)
 }
 
 func cancelTask(w http.ResponseWriter, r *http.Request) {
@@ -441,6 +485,7 @@ func getTaskList(w http.ResponseWriter, r *http.Request) {
 		util.Res{Success: false, Message: err.Error()}.Write(w)
 		return
 	}
+	task.ApplyQueuePositions(tasks)
 	util.Res{Success: true, Message: "获取成功", Data: tasks}.Write(w)
 }
 

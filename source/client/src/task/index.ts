@@ -2,7 +2,7 @@ import van, { State } from 'vanjs-core'
 import PQueue from 'p-queue'
 import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
-import { ActiveTask, cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, isUnauthorizedError, MergeSnapshot, showFile, TrackSnapshot } from './data'
+import { ActiveTask, cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, isUnauthorizedError, MergeSnapshot, prioritizeTask, showFile, TrackSnapshot } from './data'
 import { checkDirectModeEligibility, cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
 import { createTaskRecovery, getTaskRecoveryStatuses, isLANMode, markHostReachable, markHostUnreachable, recoverTaskByCode, registerHostReconnectListener, revokeTaskRecovery, TaskRecoveryStatus, WORKBENCH_CTX } from '../lan/workbench'
 import {
@@ -66,6 +66,9 @@ type ViewTask = TaskInDB & {
     stageBytesState: State<number>
     stageSpaceStatusState: State<string>
     stageSizeBasisState: State<string>
+    queuePositionState: State<number>
+    queuePriorityState: State<number>
+    prioritizing: State<boolean>
 }
 
 type Filter = 'all' | 'active' | 'done' | 'error' | 'canceled'
@@ -292,6 +295,9 @@ export class TaskRoute {
             stageBytesState: van.state(task.stageBytes || 0),
             stageSpaceStatusState: van.state(task.stageSpaceStatus || ''),
             stageSizeBasisState: van.state(task.stageSizeBasis || ''),
+            queuePositionState: van.state(task.queuePosition || 0),
+            queuePriorityState: van.state(task.queuePriority || 0),
+            prioritizing: van.state(false),
         }
     }
 
@@ -354,6 +360,11 @@ export class TaskRoute {
             if (item.stageSpaceStatus) task.stageSpaceStatusState.val = item.stageSpaceStatus
             if (item.stageSizeBasis) task.stageSizeBasisState.val = item.stageSizeBasis
         }
+        const nextPos = item.status === 'waiting' && typeof item.queuePosition === 'number' ? item.queuePosition : 0
+        if (task.queuePositionState.val !== nextPos) task.queuePositionState.val = nextPos
+        if (typeof item.queuePriority === 'number' && task.queuePriorityState.val !== item.queuePriority) {
+            task.queuePriorityState.val = item.queuePriority
+        }
         return { speed, downloading }
     }
 
@@ -415,6 +426,11 @@ export class TaskRoute {
                     }
                     if (item.streamInfo !== undefined && item.streamInfo !== '' && existing.streamSummary.val !== item.streamInfo) {
                         existing.streamSummary.val = item.streamInfo
+                    }
+                    const nextPos = item.status === 'waiting' && typeof item.queuePosition === 'number' ? item.queuePosition : 0
+                    if (existing.queuePositionState.val !== nextPos) existing.queuePositionState.val = nextPos
+                    if (typeof item.queuePriority === 'number' && existing.queuePriorityState.val !== item.queuePriority) {
+                        existing.queuePriorityState.val = item.queuePriority
                     }
                     updatedList.push(existing)
                 } else {
@@ -1277,7 +1293,57 @@ export class TaskRoute {
                             }, bLabel ? `${label}（${bLabel}）` : label)
                         }
                         : '',
+                    () => {
+                        if (task.state.val !== 'waiting' || task.deliveryMode === 'direct') return ''
+                        const pos = task.queuePositionState.val
+                        const prio = task.queuePriorityState.val
+                        const isTopPrio = prio > 0 && pos === 1
+                        const text = isTopPrio
+                            ? '下一项优先 · 排队第 1 位'
+                            : prio > 0 && pos > 1
+                                ? `已优先 · 排队第 ${pos} 位`
+                                : pos > 0
+                                    ? `排队第 ${pos} 位`
+                                    : '等待调度'
+                        return span({
+                            class: `queue-order-badge ${prio > 0 ? 'is-priority' : ''}`,
+                            'data-queue-position': String(pos),
+                        }, text)
+                    },
                 ),
+                () => {
+                    if (task.state.val !== 'waiting' || task.deliveryMode === 'direct') return ''
+                    const isTopPrio = task.queuePriorityState.val > 0 && task.queuePositionState.val === 1
+                    return div({ class: 'task-queue-actions' },
+                        button({
+                            class: `btn btn-sm task-prioritize-btn ${isTopPrio ? 'btn-secondary is-top' : 'btn-secondary'}`,
+                            type: 'button',
+                            disabled: () => task.prioritizing.val || task.busy.val || isTopPrio,
+                            onclick: async () => {
+                                if (task.prioritizing.val || task.busy.val || (task.queuePriorityState.val > 0 && task.queuePositionState.val === 1)) return
+                                task.prioritizing.val = true
+                                try {
+                                    const res = await prioritizeTask(task.id)
+                                    if (res.data) {
+                                        task.queuePriorityState.val = res.data.queuePriority
+                                        task.queuePositionState.val = res.data.queuePosition
+                                    }
+                                    await this.reconcileInPlace()
+                                    notify(res.message || '已设为下一项优先执行')
+                                } catch (err) {
+                                    if (isUnauthorizedError(err)) {
+                                        this.syncState.val = 'unauthorized'
+                                        this.syncMessage.val = '当前局域网会话已过期（401），请重新接入工作台。'
+                                    } else {
+                                        this.error.val = err instanceof Error ? err.message : '调整优先级失败，请重试'
+                                    }
+                                } finally {
+                                    task.prioritizing.val = false
+                                }
+                            },
+                        }, () => task.prioritizing.val ? '调整中…' : isTopPrio ? '已是下一项优先' : '下一项优先'),
+                    )
+                },
                 () => {
                     if (task.deliveryMode === 'staged' && ['waiting', 'running'].includes(task.state.val)) {
                         return p({ class: 'task-stage-hint' }, '主机正在从源站拉取并混流，完成后可直接保存到本设备。')

@@ -158,3 +158,27 @@ export const cancelTask = async (id: number) => {
     const res = await fetch(`/api/cancelTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } }).then(res => res.json()) as ResJSON
     if (!res.success) throw new Error(res.message)
 }
+
+export type PrioritizeTaskResult = {
+    taskId: number
+    queuePosition: number
+    queuePriority: number
+    alreadyFirst: boolean
+}
+
+export const prioritizeTask = async (id: number): Promise<ResJSON<PrioritizeTaskResult>> => {
+    const res = await fetch(`/api/prioritizeTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } })
+    let parsed: ResJSON<PrioritizeTaskResult> | null = null
+    try {
+        parsed = await res.json() as ResJSON<PrioritizeTaskResult>
+    } catch {
+        parsed = null
+    }
+    if (res.status === 401) {
+        throw new TaskAPIError(401, parsed?.message || '当前局域网会话已过期，请重新接入工作台')
+    }
+    if (!res.ok || !parsed || !parsed.success) {
+        throw new TaskAPIError(res.status, parsed?.message || '调整优先级失败，请重试')
+    }
+    return parsed
+}

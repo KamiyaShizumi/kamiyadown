@@ -117,7 +117,10 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 	// Always release the download slot before waiting for the merge slot.
 	var danmakuASSPath string
 	err := func() error {
-		if err := GlobalDownloadSem.AcquireContext(t.context()); err != nil {
+		t.mu.RLock()
+		initPrio := t.QueuePriority
+		t.mu.RUnlock()
+		if err := GlobalDownloadSem.AcquireContextWithID(t.context(), t.ID, initPrio); err != nil {
 			return err
 		}
 		defer GlobalDownloadSem.Release()

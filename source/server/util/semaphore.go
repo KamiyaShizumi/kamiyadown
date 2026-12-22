@@ -2,15 +2,30 @@ package util
 
 import (
 	"context"
+	"sort"
 	"sync"
 )
 
+type WaitInfo struct {
+	ID       int64
+	Priority int64
+}
+
+type waitEntry struct {
+	id       int64
+	priority int64
+	seq      uint64
+	ch       chan struct{}
+}
+
 type Semaphore struct {
-	mu    sync.Mutex
-	limit int
-	inUse int
-	wait  []chan struct{}
-	wg    sync.WaitGroup
+	mu         sync.Mutex
+	limit      int
+	inUse      int
+	nextSeq    uint64
+	promoteSeq int64
+	wait       []*waitEntry
+	wg         sync.WaitGroup
 }
 
 func NewSemaphore(concurrency int) *Semaphore {
@@ -36,13 +51,30 @@ func (s *Semaphore) Limit() int {
 	return s.limit
 }
 
+func (s *Semaphore) sortWaitLocked() {
+	if len(s.wait) <= 1 {
+		return
+	}
+	sort.SliceStable(s.wait, func(i, j int) bool {
+		a, b := s.wait[i], s.wait[j]
+		if a.priority != b.priority {
+			return a.priority > b.priority
+		}
+		// Keep strict batch creation order for normal (priority 0) keyed waiters.
+		if a.priority == 0 && a.id > 0 && b.id > 0 && a.id != b.id {
+			return a.id < b.id
+		}
+		return a.seq < b.seq
+	})
+}
+
 func (s *Semaphore) notifyLocked() {
 	for s.inUse < s.limit && len(s.wait) > 0 {
-		ch := s.wait[0]
+		entry := s.wait[0]
 		s.wait = s.wait[1:]
 		s.inUse++
 		s.wg.Add(1)
-		close(ch)
+		close(entry.ch)
 	}
 }
 
@@ -65,6 +97,12 @@ func (s *Semaphore) Wait() {
 }
 
 func (s *Semaphore) AcquireContext(ctx context.Context) error {
+	return s.AcquireContextWithID(ctx, 0, 0)
+}
+
+// AcquireContextWithID acquires a slot honoring priority (higher first) and FIFO within the same priority.
+// It never preempts already-running holders.
+func (s *Semaphore) AcquireContextWithID(ctx context.Context, id int64, initialPriority int64) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -75,18 +113,28 @@ func (s *Semaphore) AcquireContext(ctx context.Context) error {
 		s.mu.Unlock()
 		return nil
 	}
-	ch := make(chan struct{})
-	s.wait = append(s.wait, ch)
+	s.nextSeq++
+	if initialPriority > s.promoteSeq {
+		s.promoteSeq = initialPriority
+	}
+	entry := &waitEntry{
+		id:       id,
+		priority: initialPriority,
+		seq:      s.nextSeq,
+		ch:       make(chan struct{}),
+	}
+	s.wait = append(s.wait, entry)
+	s.sortWaitLocked()
 	s.mu.Unlock()
 
 	select {
-	case <-ch:
+	case <-entry.ch:
 		return nil
 	case <-ctx.Done():
 		s.mu.Lock()
 		removed := false
 		for i, w := range s.wait {
-			if w == ch {
+			if w == entry {
 				s.wait = append(s.wait[:i], s.wait[i+1:]...)
 				removed = true
 				break
@@ -99,4 +147,43 @@ func (s *Semaphore) AcquireContext(ctx context.Context) error {
 		}
 		return ctx.Err()
 	}
+}
+
+// Promote moves a waiting entry to the front of the queue without preempting running holders.
+// Calling Promote repeatedly on the current prioritized head is idempotent.
+func (s *Semaphore) Promote(id int64) (priority int64, alreadyFirst bool, ok bool) {
+	if id <= 0 {
+		return 0, false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	idx := -1
+	for i, w := range s.wait {
+		if w.id == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return 0, false, false
+	}
+	if idx == 0 && s.wait[0].priority > 0 {
+		return s.wait[0].priority, true, true
+	}
+	s.promoteSeq++
+	s.wait[idx].priority = s.promoteSeq
+	prio := s.promoteSeq
+	s.sortWaitLocked()
+	return prio, false, true
+}
+
+// WaitingEntries returns a snapshot of currently waiting entries in next-to-run order.
+func (s *Semaphore) WaitingEntries() []WaitInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]WaitInfo, len(s.wait))
+	for i, w := range s.wait {
+		out[i] = WaitInfo{ID: w.id, Priority: w.priority}
+	}
+	return out
 }

@@ -4,6 +4,7 @@ import (
 	"kamiyadown/util"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -537,6 +538,160 @@ func HasActiveRetryKey(key string) bool {
 		}
 	}
 	return false
+}
+
+var ErrTaskForbidden = errors.New("无权操作其他设备或主机的任务")
+
+type PrioritizeResult struct {
+	TaskID        int64 `json:"taskId"`
+	QueuePosition int   `json:"queuePosition"`
+	QueuePriority int64 `json:"queuePriority"`
+	AlreadyFirst  bool  `json:"alreadyFirst"`
+}
+
+// Prioritize moves a waiting non-direct task to the front of the download wait queue without preempting running tasks.
+func Prioritize(db *sql.DB, id int64, ownerSession string, restrictOwner bool) (PrioritizeResult, error) {
+	if id <= 0 {
+		return PrioritizeResult{}, errors.New("请提供有效的任务编号")
+	}
+	GlobalTaskMux.Lock()
+	var target *Task
+	for _, t := range GlobalTaskList {
+		if t.ID == id {
+			target = t
+			break
+		}
+	}
+	GlobalTaskMux.Unlock()
+	if target == nil {
+		return PrioritizeResult{}, errors.New("该任务不在等待队列中或已结束")
+	}
+
+	target.mu.RLock()
+	owner := target.OwnerSession
+	status := target.Status
+	mode := target.EffectiveDeliveryMode()
+	curPrio := target.QueuePriority
+	target.mu.RUnlock()
+
+	if restrictOwner && owner != ownerSession {
+		return PrioritizeResult{}, ErrTaskForbidden
+	}
+	if mode == "direct" {
+		return PrioritizeResult{}, errors.New("直传任务在设备确认领取后开始，不参与后台等待队列")
+	}
+	if status != "waiting" {
+		return PrioritizeResult{}, errors.New("该任务已在运行中或已结束，无法调整顺序")
+	}
+
+	prio, alreadyFirst, ok := GlobalDownloadSem.Promote(id)
+	if !ok {
+		target.mu.Lock()
+		if target.Status != "waiting" {
+			target.mu.Unlock()
+			return PrioritizeResult{}, errors.New("该任务已开始运行或已结束，无法调整顺序")
+		}
+		if curPrio <= 0 {
+			curPrio = 1
+		}
+		target.QueuePriority = curPrio
+		prio = curPrio
+		target.mu.Unlock()
+		if db != nil {
+			_ = UpdateQueuePriority(db, id, prio)
+		}
+		return PrioritizeResult{TaskID: id, QueuePosition: 1, QueuePriority: prio, AlreadyFirst: false}, nil
+	}
+
+	target.mu.Lock()
+	target.QueuePriority = prio
+	target.mu.Unlock()
+	if db != nil {
+		_ = UpdateQueuePriority(db, id, prio)
+	}
+
+	// Compute relative 1-based waiting position scoped to the caller's visible tasks.
+	visiblePos := 0
+	pos := 0
+	GlobalTaskMux.Lock()
+	owners := make(map[int64]string, len(GlobalTaskList))
+	for _, t := range GlobalTaskList {
+		t.mu.RLock()
+		owners[t.ID] = t.OwnerSession
+		t.mu.RUnlock()
+	}
+	GlobalTaskMux.Unlock()
+	for _, w := range GlobalDownloadSem.WaitingEntries() {
+		if restrictOwner && owners[w.ID] != ownerSession {
+			continue
+		}
+		pos++
+		if w.ID == id {
+			visiblePos = pos
+			break
+		}
+	}
+	return PrioritizeResult{
+		TaskID:        id,
+		QueuePosition: visiblePos,
+		QueuePriority: prio,
+		AlreadyFirst:  alreadyFirst,
+	}, nil
+}
+
+// ApplyQueuePositions populates relative 1-based QueuePosition and live QueuePriority for waiting tasks in list.
+// Because callers pass owner-scoped slices for LAN sessions, no other user's tasks are ever counted or exposed.
+func ApplyQueuePositions(list []TaskInDB) {
+	if len(list) == 0 {
+		return
+	}
+	idxByID := make(map[int64]int, len(list))
+	for i := range list {
+		list[i].QueuePosition = 0
+		if list[i].Status == "waiting" && list[i].EffectiveDeliveryMode() != "direct" {
+			idxByID[list[i].ID] = i
+		}
+	}
+	if len(idxByID) == 0 {
+		return
+	}
+	pos := 0
+	for _, w := range GlobalDownloadSem.WaitingEntries() {
+		if idx, ok := idxByID[w.ID]; ok {
+			pos++
+			list[idx].QueuePosition = pos
+			if w.Priority > list[idx].QueuePriority {
+				list[idx].QueuePriority = w.Priority
+			}
+		}
+	}
+}
+
+// ApplySnapshotQueuePositions populates relative 1-based QueuePosition and live QueuePriority for snapshots in list.
+func ApplySnapshotQueuePositions(list []Snapshot) {
+	if len(list) == 0 {
+		return
+	}
+	idxByID := make(map[int64]int, len(list))
+	for i := range list {
+		list[i].QueuePosition = 0
+		if list[i].Status == "waiting" && list[i].EffectiveDeliveryMode() != "direct" {
+			idxByID[list[i].ID] = i
+		}
+	}
+	if len(idxByID) == 0 {
+		return
+	}
+	pos := 0
+	for _, w := range GlobalDownloadSem.WaitingEntries() {
+		if idx, ok := idxByID[w.ID]; ok {
+			pos++
+			list[idx].QueuePosition = pos
+			if w.Priority > list[idx].QueuePriority {
+				list[idx].QueuePriority = w.Priority
+			}
+		}
+	}
 }
 
 func Cancel(id int64) bool {

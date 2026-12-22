@@ -261,6 +261,7 @@ func mustInitTables() {
 		"stage_space_status" text NOT NULL DEFAULT '',
 		"stage_size_basis" text NOT NULL DEFAULT '',
 		"stage_required_bytes" integer NOT NULL DEFAULT 0,
+		"queue_priority" integer NOT NULL DEFAULT 0,
 		"create_at" text NOT NULL DEFAULT CURRENT_TIMESTAMP
 	)`); err != nil {
 		log.Fatalln("create table task:", err)
@@ -390,6 +391,7 @@ func addMissingColumns(db *sql.DB) error {
 		{"stage_space_status", `ALTER TABLE task ADD COLUMN stage_space_status TEXT NOT NULL DEFAULT ''`},
 		{"stage_size_basis", `ALTER TABLE task ADD COLUMN stage_size_basis TEXT NOT NULL DEFAULT ''`},
 		{"stage_required_bytes", `ALTER TABLE task ADD COLUMN stage_required_bytes INTEGER NOT NULL DEFAULT 0`},
+		{"queue_priority", `ALTER TABLE task ADD COLUMN queue_priority INTEGER NOT NULL DEFAULT 0`},
 	}
 	for _, m := range migrations {
 		if !cols[m.col] {
