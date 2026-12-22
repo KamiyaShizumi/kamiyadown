@@ -79,6 +79,9 @@ func (t *Task) Start() {
 }
 
 func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
+	if t.MultiTrack != nil && len(t.MultiTrack.Tracks) > 0 {
+		return t.executeMultiTrack(db, client)
+	}
 	type mediaItem struct {
 		kind string
 		urls []string

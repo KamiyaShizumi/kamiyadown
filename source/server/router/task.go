@@ -71,9 +71,99 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 			util.Res{Message: "视频标题、发布者或封面参数错误"}.Write(w)
 			return
 		}
-		if (item.DownloadType != "video" && !util.IsValidURL(item.Audio)) || (item.DownloadType != "audio" && !util.IsValidURL(item.Video)) {
-			util.Res{Message: "媒体下载地址无效"}.Write(w)
-			return
+		if item.MultiTrack != nil && len(item.MultiTrack.Tracks) > 0 {
+			if strings.ToLower(item.OutputExt) != ".mkv" {
+				util.Res{Message: "多轨封装仅支持 MKV 容器（MP4/FLAC 不支持多轨模式）"}.Write(w)
+				return
+			}
+			if strings.ToLower(strings.TrimSpace(item.DeliveryMode)) == "direct" {
+				util.Res{Message: "直传模式暂不支持多轨 MKV 封装，请改选主机暂存或本机保存"}.Write(w)
+				return
+			}
+			if len(item.MultiTrack.Tracks) > 16 {
+				util.Res{Message: "多轨 MKV 单任务最多支持 16 条轨道"}.Write(w)
+				return
+			}
+			seenTrack := map[string]bool{}
+			dedupTracks := make([]task.TrackSpec, 0, len(item.MultiTrack.Tracks))
+			var firstVideo, firstAudio, defVideo, defAudio string
+			hasMedia := false
+			for _, tr := range item.MultiTrack.Tracks {
+				tr.Kind = strings.ToLower(strings.TrimSpace(tr.Kind))
+				tr.URL = strings.TrimSpace(tr.URL)
+				if tr.Kind != "video" && tr.Kind != "audio" && tr.Kind != "subtitle" {
+					util.Res{Message: "多轨轨道类型无效"}.Write(w)
+					return
+				}
+				if !util.IsValidURL(tr.URL) {
+					util.Res{Message: "多轨轨道地址无效"}.Write(w)
+					return
+				}
+				if fromLAN && !lan.IsAllowedLANMediaURL(tr.URL) {
+					util.Res{Message: "局域网工作台仅允许拉取受支持的轨道地址"}.Write(w)
+					return
+				}
+				for _, bu := range tr.BackupURLs {
+					if !util.IsValidURL(bu) {
+						util.Res{Message: "多轨备用地址无效"}.Write(w)
+						return
+					}
+					if fromLAN && !lan.IsAllowedLANMediaURL(bu) {
+						util.Res{Message: "局域网工作台仅允许受支持的轨道备用地址"}.Write(w)
+						return
+					}
+				}
+				dedupKey := tr.Kind + "|" + tr.URL
+				if seenTrack[dedupKey] {
+					continue
+				}
+				seenTrack[dedupKey] = true
+				dedupTracks = append(dedupTracks, tr)
+				if tr.Kind == "video" {
+					hasMedia = true
+					if firstVideo == "" {
+						firstVideo = tr.URL
+					}
+					if tr.Default && defVideo == "" {
+						defVideo = tr.URL
+					}
+				} else if tr.Kind == "audio" {
+					hasMedia = true
+					if firstAudio == "" {
+						firstAudio = tr.URL
+					}
+					if tr.Default && defAudio == "" {
+						defAudio = tr.URL
+					}
+				}
+			}
+			if !hasMedia {
+				util.Res{Message: "多轨 MKV 至少需要选择 1 条视频或音频轨"}.Write(w)
+				return
+			}
+			item.MultiTrack.Tracks = dedupTracks
+			if defVideo != "" {
+				item.Video = defVideo
+			} else if firstVideo != "" {
+				item.Video = firstVideo
+			}
+			if defAudio != "" {
+				item.Audio = defAudio
+			} else if firstAudio != "" {
+				item.Audio = firstAudio
+			}
+			if item.Video != "" && item.Audio != "" {
+				item.DownloadType = "merge"
+			} else if item.Video != "" {
+				item.DownloadType = "video"
+			} else {
+				item.DownloadType = "audio"
+			}
+		} else {
+			if (item.DownloadType != "video" && !util.IsValidURL(item.Audio)) || (item.DownloadType != "audio" && !util.IsValidURL(item.Video)) {
+				util.Res{Message: "媒体下载地址无效"}.Write(w)
+				return
+			}
 		}
 		if fromLAN {
 			if (item.DownloadType != "video" && !lan.IsAllowedLANMediaURL(item.Audio)) || (item.DownloadType != "audio" && !lan.IsAllowedLANMediaURL(item.Video)) {

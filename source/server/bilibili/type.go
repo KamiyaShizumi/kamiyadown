@@ -221,7 +221,16 @@ type PlayInfo struct {
 		Description    string             `json:"description"`
 		Codecs         []string           `json:"codecs"`
 	} `json:"support_formats"`
-	Dash *Dash `json:"dash"`
+	Dash           *Dash           `json:"dash"`
+	Subtitles      []SubtitleTrack `json:"subtitles,omitempty"`
+	SubtitleStatus string          `json:"subtitle_status,omitempty"` // ok | empty | unavailable
+}
+
+type SubtitleTrack struct {
+	Lan         string `json:"lan"`
+	LanDoc      string `json:"lan_doc"`
+	SubtitleURL string `json:"subtitle_url"`
+	IsAI        bool   `json:"is_ai,omitempty"`
 }
 
 type Dash struct {

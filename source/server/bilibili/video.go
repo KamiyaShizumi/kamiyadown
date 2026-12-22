@@ -125,7 +125,79 @@ func (client *BiliClient) GetPlayInfoWithOptions(db *sql.DB, bvid string, cid in
 		return nil, err
 	}
 	playInfo.Normalize()
+	if db != nil && client.HTTPClient == nil {
+		subs, status := client.fetchSubtitlesBestEffort(db, bvid, cid)
+		playInfo.Subtitles = subs
+		playInfo.SubtitleStatus = status
+	}
 	return &playInfo, nil
+}
+
+// fetchSubtitlesBestEffort queries the authorized player/wbi/v2 endpoint for subtitle tracks
+// using the caller's existing SESSDATA. Never alters auth/cookies and never fabricates tracks.
+func (client *BiliClient) fetchSubtitlesBestEffort(db *sql.DB, bvid string, cid int) ([]SubtitleTrack, string) {
+	if client.SESSDATA == "" || bvid == "" || cid <= 0 {
+		return nil, "unavailable"
+	}
+	params := map[string]string{
+		"bvid": bvid,
+		"cid":  strconv.Itoa(cid),
+	}
+	endpoint := "https://api.bilibili.com/x/player/v2"
+	if db != nil {
+		if mixinKey, err := client.GetMixinKey(db); err == nil && mixinKey != "" {
+			signed := WbiSign(params, mixinKey)
+			signedMap := make(map[string]string, len(signed))
+			for k, v := range signed {
+				if len(v) > 0 {
+					signedMap[k] = v[0]
+				}
+			}
+			params = signedMap
+			endpoint = "https://api.bilibili.com/x/player/wbi/v2"
+		}
+	}
+	resp, err := client.SimpleGET(endpoint, params)
+	if err != nil {
+		return nil, "unavailable"
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Code int `json:"code"`
+		Data struct {
+			Subtitle struct {
+				Subtitles []struct {
+					Lan         string `json:"lan"`
+					LanDoc      string `json:"lan_doc"`
+					SubtitleURL string `json:"subtitle_url"`
+					AIType      int    `json:"ai_type"`
+				} `json:"subtitles"`
+			} `json:"subtitle"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil || body.Code != 0 {
+		return nil, "unavailable"
+	}
+	var out []SubtitleTrack
+	for _, s := range body.Data.Subtitle.Subtitles {
+		u := strings.TrimSpace(s.SubtitleURL)
+		if strings.HasPrefix(u, "//") {
+			u = "https:" + u
+		}
+		if u == "" || (!strings.HasPrefix(u, "https://") && !strings.HasPrefix(u, "http://")) {
+			continue
+		}
+		out = append(out, SubtitleTrack{
+			Lan:         strings.TrimSpace(s.Lan),
+			LanDoc:      strings.TrimSpace(s.LanDoc),
+			SubtitleURL: u,
+			IsAI:        s.AIType != 0 || strings.HasPrefix(strings.ToLower(s.Lan), "ai-"),
+		})
+	}
+	if len(out) == 0 {
+		return nil, "empty"
+	}
+	return out, "ok"
 }
 
 func (client *BiliClient) getPGCPlayInfo(epid int, cid int) (*PlayInfo, error) {

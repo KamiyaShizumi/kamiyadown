@@ -19,6 +19,11 @@ import {
 } from '../media'
 import { formatBytes } from '../../task/transfer'
 import {
+    buildMultiTrackSpec,
+    extractMultiTrackCatalog,
+    MultiTrackCatalog,
+} from '../multitrack'
+import {
     checkDirectModeEligibility,
     checkStagingSpace,
     DeliveryMode,
@@ -79,6 +84,19 @@ export class ParseModalComp implements VanComponent {
     includeDanmaku = van.state<boolean>((() => {
         try { return localStorage.getItem('kamiyadown.includeDanmaku') === '1' } catch { return false }
     })())
+    /** 仅 MKV 多轨封装模式（默认关闭，保持普通任务行为不变） */
+    multiTrackEnabled = van.state(false)
+    mtVideoKeys = van.state<Set<string>>(new Set())
+    mtAudioKeys = van.state<Set<string>>(new Set())
+    mtSubKeys = van.state<Set<string>>(new Set())
+    mtDefaultVideo = van.state('')
+    mtDefaultAudio = van.state('')
+    mtDefaultSub = van.state('')
+    mtCatalog = van.derive<MultiTrackCatalog | null>(() => {
+        const first = this.allPlayInfo.val.find(item => item.selected.val && item.info)?.info
+        if (!first) return null
+        return extractMultiTrackCatalog(first)
+    })
     /** 交付方式：local 本机保存 | staged 主机暂存（LAN 默认） | direct 直传 */
     deliveryMode = van.state<DeliveryMode>('local')
     /** 直传主机纯内存缓冲档位：small 4 MiB | medium 16 MiB（默认） | large 48 MiB */
@@ -92,6 +110,9 @@ export class ParseModalComp implements VanComponent {
     private spaceCheckTimer?: ReturnType<typeof setTimeout>
     private spaceCheckAbort?: AbortController
     directEligibility = van.derive(() => {
+        if (this.multiTrackEnabled.val) {
+            return { ok: false, reason: '直传模式暂不支持多轨 MKV 封装，请改选「主机暂存」或「本机保存」。', suggestMkv: false, notice: '' }
+        }
         const wantDanmaku = this.downloadType.val !== 'audio' && this.includeDanmaku.val
         return checkDirectModeEligibility(this.downloadType.val, this.containerMode.val, wantDanmaku)
     })
@@ -209,7 +230,30 @@ export class ParseModalComp implements VanComponent {
         collected.sort((a, b) => a.page.page - b.page.page)
         this.allPlayInfo.val = collected
         if (errors.length) this.errorList.val = errors
+        this.multiTrackEnabled.val = false
+        this.resetMultiTrackDefaults()
         this.scheduleStagingSpaceCheck()
+    }
+
+    private resetMultiTrackDefaults() {
+        const cat = this.mtCatalog.val
+        if (!cat) {
+            this.mtVideoKeys.val = new Set()
+            this.mtAudioKeys.val = new Set()
+            this.mtSubKeys.val = new Set()
+            this.mtDefaultVideo.val = ''
+            this.mtDefaultAudio.val = ''
+            this.mtDefaultSub.val = ''
+            return
+        }
+        const vSel = cat.videos.length ? new Set([cat.videos[0].key]) : new Set<string>()
+        const aSel = cat.audios.length ? new Set([cat.audios[0].key]) : new Set<string>()
+        this.mtVideoKeys.val = vSel
+        this.mtAudioKeys.val = aSel
+        this.mtSubKeys.val = new Set()
+        this.mtDefaultVideo.val = cat.videos[0]?.key || ''
+        this.mtDefaultAudio.val = cat.audios[0]?.key || ''
+        this.mtDefaultSub.val = ''
     }
 
     private scheduleStagingSpaceCheck(immediate = false) {
@@ -314,6 +358,65 @@ export class ParseModalComp implements VanComponent {
                 if (wantDanmaku) streamParts.push(outputExt === '.mkv' ? '含弹幕' : '外挂 ASS')
 
                 const pagesLength = workRoute.videoInfoCardData.val.pages.length
+                if (this.multiTrackEnabled.val && info.info) {
+                    const cat = extractMultiTrackCatalog(info.info)
+                    const mtSpec = buildMultiTrackSpec(
+                        cat,
+                        this.mtVideoKeys.val,
+                        this.mtAudioKeys.val,
+                        this.mtSubKeys.val,
+                        this.mtDefaultVideo.val,
+                        this.mtDefaultAudio.val,
+                        this.mtDefaultSub.val,
+                    )
+                    if (!mtSpec.tracks.some(tr => tr.kind === 'video' || tr.kind === 'audio')) {
+                        throw new Error('多轨 MKV 至少需要选择 1 条视频或音频轨')
+                    }
+                    const defV = mtSpec.tracks.find(tr => tr.kind === 'video' && tr.default) || mtSpec.tracks.find(tr => tr.kind === 'video')
+                    const defA = mtSpec.tracks.find(tr => tr.kind === 'audio' && tr.default) || mtSpec.tracks.find(tr => tr.kind === 'audio')
+                    const vCount = mtSpec.tracks.filter(tr => tr.kind === 'video').length
+                    const aCount = mtSpec.tracks.filter(tr => tr.kind === 'audio').length
+                    const sCount = mtSpec.tracks.filter(tr => tr.kind === 'subtitle').length
+                    const wantDm = vCount > 0 && this.includeDanmaku.val
+                    const mtParts: string[] = [`多轨 MKV`]
+                    if (vCount) mtParts.push(`${vCount}视频`)
+                    if (aCount) mtParts.push(`${aCount}音频`)
+                    if (sCount) mtParts.push(`${sCount}字幕`)
+                    if (wantDm) mtParts.push('含弹幕')
+                    return {
+                        bvid: info.page.bvid,
+                        cid: info.page.cid,
+                        cover: workRoute.videoInfoCardData.val.cover,
+                        title: [
+                            pagesLength == 1 ? workRoute.allSection.val[workRoute.sectionTabsActiveIndex.val].title : `[${cardTitle.trim()}]`,
+                            workRoute.sectionPages.val.length == 1 ? '' : `[${info.page.badge.trim()}]`,
+                            info.page.part.trim(),
+                            '[多轨MKV]',
+                        ].filter(p => p).join(' '),
+                        format: defV?.format || formatId,
+                        owner,
+                        audio: defA?.url || '',
+                        video: defV?.url || '',
+                        audioBackupUrls: defA?.backupUrls || [],
+                        videoBackupUrls: defV?.backupUrls || [],
+                        audioCodec: defA?.codec || '',
+                        audioLabel: defA?.label || '',
+                        audioBitrate: defA?.bandwidth || 0,
+                        videoCodec: defV?.codec || '',
+                        videoLabel: defV?.label || '',
+                        videoBitrate: defV?.bandwidth || 0,
+                        outputExt: '.mkv',
+                        streamInfo: mtParts.join(' · '),
+                        includeDanmaku: wantDm,
+                        videoWidth: defV?.width || 0,
+                        videoHeight: defV?.height || 0,
+                        epid: info.page.epid || 0,
+                        multiTrack: mtSpec,
+                        ...(this.deliveryMode.val !== 'local' ? { deliveryMode: this.deliveryMode.val } : {}),
+                        duration: info.info!.dash.duration,
+                        downloadType: defV && defA ? 'merge' : defV ? 'video' : 'audio',
+                    }
+                }
                 return {
                     bvid: info.page.bvid,
                     cid: info.page.cid,
@@ -546,8 +649,10 @@ export class ParseModalComp implements VanComponent {
             p({ class: 'field-help' }, '若所选特殊音轨不可用，将自动回退至最高可用音质。')),
             div(label({ for: 'container-mode' }, '封装容器'), select({
                 id: 'container-mode', class: 'form-select', value: this.containerMode,
+                disabled: () => this.multiTrackEnabled.val,
                 oninput: syncContainer, onchange: syncContainer,
             }, option({ value: 'auto' }, '自动适配 (推荐)'), option({ value: 'mp4' }, 'MP4 容器'), option({ value: 'mkv' }, 'MKV 无损容器'))),
+            this.MultiTrackPickerBlock(),
             div({ class: 'danmaku-option-block' },
                 label({ class: 'danmaku-option-row', for: 'include-danmaku' },
                     input({
@@ -685,6 +790,127 @@ export class ParseModalComp implements VanComponent {
                     return ''
                 },
             ),
+        )
+    }
+
+    MultiTrackPickerBlock() {
+        const toggleKey = (state: State<Set<string>>, key: string, checked: boolean, defState: State<string>, allowEmptyDefault: boolean) => {
+            const next = new Set(state.val)
+            if (checked) next.add(key)
+            else next.delete(key)
+            state.val = next
+            if (checked && !allowEmptyDefault && !defState.val) {
+                defState.val = key
+            } else if (!checked && defState.val === key) {
+                defState.val = allowEmptyDefault ? '' : ([...next][0] || '')
+            }
+        }
+        return div({ class: 'danmaku-option-block multitrack-option-block' },
+            label({ class: 'danmaku-option-row', for: 'multi-track-mkv' },
+                input({
+                    id: 'multi-track-mkv',
+                    class: 'form-check-input',
+                    type: 'checkbox',
+                    checked: this.multiTrackEnabled,
+                    onchange: event => {
+                        const checked = (event.target as HTMLInputElement).checked
+                        this.multiTrackEnabled.val = checked
+                        if (checked) {
+                            this.containerMode.val = 'mkv'
+                            this.resetMultiTrackDefaults()
+                        }
+                        this.scheduleStagingSpaceCheck()
+                    },
+                }),
+                span({ class: 'danmaku-option-label' }, '多轨 MKV 封装（独立可切换轨）'),
+            ),
+            p({ class: 'field-help' }, () => this.multiTrackEnabled.val
+                ? '仅支持 MKV 容器（MP4/FLAC 不可用）；音视频一律 stream copy 无损封装，各视频轨为独立可切换轨而非拼接。直传模式暂不支持。'
+                : '默认关闭。开启后可在一个 MKV 内同时保留多分辨率视频、多音频轨与多语言字幕。'),
+            () => {
+                if (!this.multiTrackEnabled.val) return ''
+                const cat = this.mtCatalog.val
+                if (!cat) return p({ class: 'field-help' }, '请先勾选至少一项视频条目。')
+                return div({ class: 'multitrack-picker', role: 'group', 'aria-label': '多轨 MKV 轨道选择' },
+                    cat.videos.length ? div({ class: 'mt-group' },
+                        p({ class: 'mt-group-title' }, `视频轨（已选 ${this.mtVideoKeys.val.size}/${cat.videos.length}）`),
+                        cat.videos.map(v => div({ class: 'mt-track-row' },
+                            label({ class: 'mt-track-check' },
+                                input({
+                                    type: 'checkbox',
+                                    class: 'form-check-input',
+                                    checked: () => this.mtVideoKeys.val.has(v.key),
+                                    onchange: e => toggleKey(this.mtVideoKeys, v.key, (e.target as HTMLInputElement).checked, this.mtDefaultVideo, false),
+                                }),
+                                span({ class: 'mt-track-copy' },
+                                    span({ class: 'mt-track-name' }, v.displayTitle),
+                                    v.displayMeta ? span({ class: 'mt-track-meta' }, v.displayMeta) : '',
+                                ),
+                            ),
+                            button({
+                                type: 'button',
+                                class: () => `btn btn-sm mt-default-btn ${this.mtDefaultVideo.val === v.key ? 'is-default' : ''}`,
+                                disabled: () => !this.mtVideoKeys.val.has(v.key),
+                                onclick: () => { this.mtDefaultVideo.val = v.key },
+                            }, () => this.mtDefaultVideo.val === v.key ? '默认' : '设为默认'),
+                        )),
+                    ) : '',
+                    cat.audios.length ? div({ class: 'mt-group' },
+                        p({ class: 'mt-group-title' }, `音频轨（已选 ${this.mtAudioKeys.val.size}/${cat.audios.length}）`),
+                        cat.audios.map(a => div({ class: 'mt-track-row' },
+                            label({ class: 'mt-track-check' },
+                                input({
+                                    type: 'checkbox',
+                                    class: 'form-check-input',
+                                    checked: () => this.mtAudioKeys.val.has(a.key),
+                                    onchange: e => toggleKey(this.mtAudioKeys, a.key, (e.target as HTMLInputElement).checked, this.mtDefaultAudio, false),
+                                }),
+                                span({ class: 'mt-track-copy' },
+                                    span({ class: 'mt-track-name' }, a.displayTitle),
+                                    a.displayMeta ? span({ class: 'mt-track-meta' }, a.displayMeta) : '',
+                                ),
+                            ),
+                            button({
+                                type: 'button',
+                                class: () => `btn btn-sm mt-default-btn ${this.mtDefaultAudio.val === a.key ? 'is-default' : ''}`,
+                                disabled: () => !this.mtAudioKeys.val.has(a.key),
+                                onclick: () => { this.mtDefaultAudio.val = a.key },
+                            }, () => this.mtDefaultAudio.val === a.key ? '默认' : '设为默认'),
+                        )),
+                    ) : '',
+                    div({ class: 'mt-group' },
+                        div({ class: 'mt-group-head' },
+                            p({ class: 'mt-group-title' }, `语言字幕（已选 ${this.mtSubKeys.val.size}/${cat.subtitles.length}）`),
+                            cat.subtitles.length ? button({
+                                type: 'button',
+                                class: 'btn btn-link btn-sm mt-sub-off-btn',
+                                onclick: () => { this.mtDefaultSub.val = '' },
+                            }, () => this.mtDefaultSub.val === '' ? '默认已关闭' : '默认关闭字幕') : '',
+                        ),
+                        p({ class: 'field-help mt-sub-note' }, cat.subtitleNote),
+                        cat.subtitles.map(s => div({ class: 'mt-track-row' },
+                            label({ class: 'mt-track-check' },
+                                input({
+                                    type: 'checkbox',
+                                    class: 'form-check-input',
+                                    checked: () => this.mtSubKeys.val.has(s.key),
+                                    onchange: e => toggleKey(this.mtSubKeys, s.key, (e.target as HTMLInputElement).checked, this.mtDefaultSub, true),
+                                }),
+                                span({ class: 'mt-track-copy' },
+                                    span({ class: 'mt-track-name' }, s.displayTitle),
+                                    s.displayMeta ? span({ class: 'mt-track-meta' }, s.displayMeta) : '',
+                                ),
+                            ),
+                            button({
+                                type: 'button',
+                                class: () => `btn btn-sm mt-default-btn ${this.mtDefaultSub.val === s.key ? 'is-default' : ''}`,
+                                disabled: () => !this.mtSubKeys.val.has(s.key),
+                                onclick: () => { this.mtDefaultSub.val = this.mtDefaultSub.val === s.key ? '' : s.key },
+                            }, () => this.mtDefaultSub.val === s.key ? '默认' : '设为默认'),
+                        )),
+                    ),
+                )
+            },
         )
     }
 

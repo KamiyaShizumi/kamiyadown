@@ -32,6 +32,7 @@ type DownloadOptions struct {
 	MaxFileBytes      int64           // 0 = unlimited; >0 = strict file size budget enforced before Truncate and on write
 	NoOverwrite       bool            // true = refuse to overwrite an existing destination fragment
 	TaskConnSem       *util.Semaphore // optional shared per-task connection cap across audio+video tracks
+	TargetPath        string          // optional explicit output path for multi-track downloads
 }
 
 func checkLongRetryAfter(err error) error {
@@ -512,6 +513,9 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		threads = 16
 	}
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
+	if opts.TargetPath != "" {
+		fragment = opts.TargetPath
+	}
 	if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
 		return err
 	}
@@ -947,6 +951,9 @@ func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress fun
 
 func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, idleGuard *idleResetter, limiter *sharedRateLimiter, opts DownloadOptions) error {
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
+	if opts.TargetPath != "" {
+		fragment = opts.TargetPath
+	}
 	totalExpected := response.ContentLength
 	if opts.MaxFileBytes > 0 && totalExpected > opts.MaxFileBytes {
 		return fmt.Errorf("文件体积超过预算上限（%d > %d 字节）", totalExpected, opts.MaxFileBytes)

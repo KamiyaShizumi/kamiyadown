@@ -217,6 +217,34 @@ export type Media<Type = 'video' | 'audio'> = {
     codecid: number
 }
 
+export type SubtitleTrack = {
+    lan: string
+    lan_doc: string
+    subtitle_url: string
+    is_ai?: boolean
+}
+
+export type TrackSpec = {
+    key: string
+    kind: 'video' | 'audio' | 'subtitle'
+    url: string
+    backupUrls?: string[]
+    format?: number
+    codec?: string
+    label?: string
+    language?: string
+    title?: string
+    width?: number
+    height?: number
+    bandwidth?: number
+    default?: boolean
+    subFormat?: 'srt' | 'vtt' | 'ass' | 'bcc'
+}
+
+export type MultiTrackSpec = {
+    tracks: TrackSpec[]
+}
+
 export type PlayInfo = {
     accept_description?: string[]
     accept_quality: VideoFormat[]
@@ -243,6 +271,8 @@ export type PlayInfo = {
             audio: Media<'audio'> | null
         } | null
     }
+    subtitles?: SubtitleTrack[]
+    subtitle_status?: 'ok' | 'empty' | 'unavailable' | string
 }
 
 /** 创建任务时的初始数据 */
@@ -286,6 +316,7 @@ export type TaskInitData = {
     queuePriority?: number
     queuePosition?: number
     queueHeld?: boolean
+    multiTrack?: MultiTrackSpec
     estimatedBytes?: number
     knownBytes?: number
     duration: number
