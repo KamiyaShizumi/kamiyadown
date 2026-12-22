@@ -52,9 +52,6 @@ export const WORKBENCH_READY = van.state(false)
 export const HOST_OFFLINE = van.state(false)
 export const HOST_OFFLINE_REASON = van.state('')
 
-let healthTimer: ReturnType<typeof setTimeout> | undefined
-let healthStarted = false
-
 export function isLANMode(): boolean {
     return WORKBENCH_CTX.val.mode === 'lan'
 }
@@ -213,16 +210,52 @@ export async function recoverTaskByCode(recoveryCode: string): Promise<{ message
     return { message: json.message || '已找回该条任务', task: json.data }
 }
 
+let healthTimer: ReturnType<typeof setTimeout> | undefined
+let resumeHealthTimer: ReturnType<typeof setTimeout> | undefined
+let healthStarted = false
+const reconnectListeners = new Set<() => void>()
+
+export function registerHostReconnectListener(fn: () => void): () => void {
+    reconnectListeners.add(fn)
+    return () => { reconnectListeners.delete(fn) }
+}
+
+export function markHostReachable() {
+    HOST_OFFLINE.val = false
+    HOST_OFFLINE_REASON.val = ''
+}
+
+export function markHostUnreachable(reason?: string) {
+    HOST_OFFLINE.val = true
+    HOST_OFFLINE_REASON.val = reason || '主机暂时离线、已休眠或网络中断，任务将在主机恢复后保持安全状态。'
+}
+
+export async function requestHostReconnect(): Promise<boolean> {
+    const ok = await checkHostHealthNow()
+    for (const fn of reconnectListeners) {
+        try { fn() } catch {}
+    }
+    return ok
+}
+
+function scheduleResumeHealthCheck() {
+    if (resumeHealthTimer) return
+    resumeHealthTimer = setTimeout(() => {
+        resumeHealthTimer = undefined
+        void checkHostHealthNow()
+    }, 200)
+}
+
 export async function checkHostHealthNow(): Promise<boolean> {
     try {
         const res = await fetch('/api/health', { signal: AbortSignal.timeout(4000) })
         if (!res.ok) throw new Error(`HTTP ${res.status}`)
-        HOST_OFFLINE.val = false
-        HOST_OFFLINE_REASON.val = ''
+        markHostReachable()
         return true
     } catch {
-        HOST_OFFLINE.val = true
-        HOST_OFFLINE_REASON.val = '主机暂时离线、已休眠或网络中断，任务将在主机恢复后保持安全状态。'
+        markHostUnreachable(navigator.onLine
+            ? '设备已联网，但主机仍暂不可达；当前暂显示旧快照。'
+            : '当前设备已断开网络，暂显示旧快照。')
         return false
     }
 }
@@ -240,16 +273,24 @@ export function startHealthWatcher() {
     if (healthStarted) return
     healthStarted = true
     window.addEventListener('offline', () => {
-        HOST_OFFLINE.val = true
-        HOST_OFFLINE_REASON.val = '当前设备已断开网络，无法连接主机。'
+        clearTimeout(resumeHealthTimer)
+        resumeHealthTimer = undefined
+        markHostUnreachable('当前设备已断开网络，暂显示旧快照。')
     })
     window.addEventListener('online', () => {
-        void checkHostHealthNow()
+        // Do NOT clear HOST_OFFLINE here; wait for an actual host response.
+        if (HOST_OFFLINE.val) {
+            HOST_OFFLINE_REASON.val = '网络已恢复，正在确认主机可达性…'
+        }
+        scheduleResumeHealthCheck()
     })
     document.addEventListener('visibilitychange', () => {
-        if (document.hidden) clearTimeout(healthTimer)
-        else {
-            void checkHostHealthNow()
+        if (document.hidden) {
+            clearTimeout(healthTimer)
+            clearTimeout(resumeHealthTimer)
+            resumeHealthTimer = undefined
+        } else {
+            scheduleResumeHealthCheck()
             scheduleHealthCheck()
         }
     })

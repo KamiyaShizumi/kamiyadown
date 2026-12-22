@@ -591,3 +591,30 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
     .staging-space-actions .btn-secondary { min-height: 44px; flex: 1 1 auto; justify-content: center; }
     .staging-space-actions .btn-link { min-height: 44px; }
 }
+.sync-status-bar { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; margin: 0 0 14px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); background: var(--surface-soft); font-size: .875rem; }
+.sync-status-bar.is-stale, .sync-status-bar.is-syncing { border-color: var(--warn-ink); background: var(--warn-soft); }
+.sync-status-bar.is-offline, .sync-status-bar.is-unauthorized { border-color: var(--danger-ink); background: var(--danger-soft); }
+.sync-status-copy { display: grid; gap: 4px; min-width: 0; flex: 1 1 220px; }
+.sync-status-badge { font-weight: 600; color: var(--ink); }
+.sync-status-bar.is-offline .sync-status-badge, .sync-status-bar.is-unauthorized .sync-status-badge { color: var(--danger-ink); }
+.sync-status-bar.is-stale .sync-status-badge, .sync-status-bar.is-syncing .sync-status-badge { color: var(--warn-ink); }
+.sync-status-text { margin: 0; font-size: .8125rem; color: var(--ink); overflow-wrap: anywhere; }
+.sync-status-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.sync-fresh-pill { font-size: .75rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface-soft); color: var(--muted); white-space: nowrap; }
+.reconcile-summary-banner { margin: 0 0 16px; padding: 14px 16px; border-radius: 12px; border: 1px solid var(--accent); background: var(--accent-soft); display: grid; gap: 10px; }
+.reconcile-summary-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.reconcile-summary-title { margin: 0; font-size: .9375rem; font-weight: 600; color: var(--ink); }
+.reconcile-jump-list { display: grid; gap: 8px; }
+.reconcile-jump-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; text-align: left; min-height: 44px; padding: 8px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); transition: border-color var(--motion-control) var(--motion-ease), background-color var(--motion-control) var(--motion-ease); }
+.reconcile-jump-btn:hover { background: var(--surface-soft); border-color: var(--accent); }
+.reconcile-jump-btn.is-completed { border-left: 3px solid var(--success-ink); }
+.reconcile-jump-btn.is-failed, .reconcile-jump-btn.is-interrupted { border-left: 3px solid var(--danger-ink); }
+.reconcile-jump-btn.is-expired, .reconcile-jump-btn.is-cleaned { border-left: 3px solid var(--warn-ink); }
+.reconcile-jump-title { font-weight: 600; font-size: .875rem; min-width: 0; overflow-wrap: anywhere; }
+.reconcile-jump-meta { font-size: .8125rem; color: var(--muted); }
+.task-item.is-reconcile-highlight { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 12px; background: var(--accent-soft); }
+@media (max-width: 720px) {
+    .sync-status-actions { width: 100%; }
+    .sync-status-actions .btn { flex: 1 1 auto; min-height: 44px; justify-content: center; }
+    .reconcile-jump-btn { flex-direction: column; align-items: flex-start; gap: 2px; }
+}

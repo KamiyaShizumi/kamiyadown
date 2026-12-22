@@ -13,11 +13,11 @@ import './scss/index.scss'
 import { ToastRegion } from './view'
 import { now } from './router'
 import {
-    checkHostHealthNow,
     HOST_OFFLINE,
     HOST_OFFLINE_REASON,
     inferClientDevice,
     loadWorkbenchContext,
+    requestHostReconnect,
     submitLANConsent,
     WORKBENCH_CTX,
     WORKBENCH_READY,
@@ -37,7 +37,7 @@ const OfflineBanner = () => div({ class: 'host-offline-banner', role: 'alert', h
     button({
         type: 'button',
         class: 'btn btn-secondary btn-sm',
-        onclick: () => { void checkHostHealthNow() },
+        onclick: () => { void requestHostReconnect() },
     }, '立即重连'),
 )
 

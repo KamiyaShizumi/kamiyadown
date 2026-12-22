@@ -2,19 +2,49 @@ import { ResJSON } from "../mixin"
 import { csrfHeaders } from "../lan/workbench"
 import { TaskInDB, TaskStatus, VideoFormat } from "../work/type"
 
+export class TaskAPIError extends Error {
+    constructor(public status: number, message: string) {
+        super(message)
+        this.name = 'TaskAPIError'
+    }
+}
+
+export function isUnauthorizedError(error: unknown): boolean {
+    return error instanceof TaskAPIError && error.status === 401
+}
+
+async function parseTaskResponse<T>(res: Response): Promise<T> {
+    let parsed: ResJSON<T> | null = null
+    try {
+        parsed = await res.json() as ResJSON<T>
+    } catch {
+        parsed = null
+    }
+    if (res.status === 401) {
+        throw new TaskAPIError(401, parsed?.message || '当前局域网会话已过期，请重新接入工作台')
+    }
+    if (!res.ok) {
+        throw new TaskAPIError(res.status, parsed?.message || `请求失败（HTTP ${res.status}）`)
+    }
+    if (!parsed || !parsed.success) {
+        throw new TaskAPIError(res.status, parsed?.message || '请求失败')
+    }
+    return parsed.data
+}
+
 let getActiveTaskController: AbortController | undefined
 
 export const getActiveTask = async (): Promise<ActiveTask[] | null> => {
     getActiveTaskController?.abort()
-    getActiveTaskController = new AbortController()
+    const controller = new AbortController()
+    getActiveTaskController = controller
     try {
         const res = await fetch('/api/getActiveTask', {
-            signal: AbortSignal.any([getActiveTaskController.signal, AbortSignal.timeout(10000)])
-        }).then(res => res.json()) as ResJSON<ActiveTask[]>
-        if (!res.success) throw new Error(res.message)
-        return res.data
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
+        })
+        return await parseTaskResponse<ActiveTask[]>(res)
     } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') return null
+        if (controller.signal.aborted && error instanceof Error && error.name === 'AbortError') return null
         throw error
     }
 }
@@ -23,15 +53,15 @@ let getTaskListController: AbortController | undefined
 
 export const getTaskList = async (page: number, pageSize: number): Promise<TaskInDB[] | null> => {
     getTaskListController?.abort()
-    getTaskListController = new AbortController()
+    const controller = new AbortController()
+    getTaskListController = controller
     try {
         const res = await fetch(`/api/getTaskList?page=${page}&pageSize=${pageSize}`, {
-            signal: AbortSignal.any([getTaskListController.signal, AbortSignal.timeout(10000)])
-        }).then(res => res.json()) as ResJSON<TaskInDB[]>
-        if (!res.success) throw new Error(res.message)
-        return res.data
+            signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10000)])
+        })
+        return await parseTaskResponse<TaskInDB[]>(res)
     } catch (error) {
-        if (error instanceof Error && error.name === 'AbortError') return null
+        if (controller.signal.aborted && error instanceof Error && error.name === 'AbortError') return null
         throw error
     }
 }

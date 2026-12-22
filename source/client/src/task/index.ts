@@ -2,9 +2,19 @@ import van, { State } from 'vanjs-core'
 import PQueue from 'p-queue'
 import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
-import { cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, MergeSnapshot, showFile, TrackSnapshot } from './data'
+import { ActiveTask, cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, isUnauthorizedError, MergeSnapshot, showFile, TrackSnapshot } from './data'
 import { checkDirectModeEligibility, cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
-import { createTaskRecovery, getTaskRecoveryStatuses, isLANMode, recoverTaskByCode, revokeTaskRecovery, TaskRecoveryStatus } from '../lan/workbench'
+import { createTaskRecovery, getTaskRecoveryStatuses, isLANMode, markHostReachable, markHostUnreachable, recoverTaskByCode, registerHostReconnectListener, revokeTaskRecovery, TaskRecoveryStatus, WORKBENCH_CTX } from '../lan/workbench'
+import {
+    captureTaskSnapshots,
+    diffTaskSnapshots,
+    formatReconcileHeadline,
+    formatSyncClock,
+    ReconcileSummary,
+    ResumeCoalescer,
+    SyncState,
+    TaskSyncSnapshot,
+} from './reconcile'
 import { createTask, getPlayInfo } from '../work/data'
 import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
 import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../view'
@@ -78,6 +88,14 @@ export class TaskRoute {
     query = van.state('')
     error = van.state('')
     pollError = van.state('')
+    syncState = van.state<SyncState>('idle')
+    syncMessage = van.state('')
+    lastSyncedAt = van.state(0)
+    reconcileSummary = van.state<ReconcileSummary | null>(null)
+    highlightedTaskId = van.state<number | null>(null)
+    private awaySnapshot: Map<number, TaskSyncSnapshot> | null = null
+    private resumeCoalescer = new ResumeCoalescer(() => this.reconcileInPlace(), 180)
+    private highlightTimer?: ReturnType<typeof setTimeout>
     totalSpeed = van.state(0)
     downloadCount = van.state(0)
     pollInFlight?: number
@@ -109,15 +127,64 @@ export class TaskRoute {
         window.addEventListener('hashchange', () => {
             if (!this.active()) {
                 clearTimeout(this.timer)
+                this.resumeCoalescer.dispose()
                 this.generation++
                 this.issuedRecoveryCodes.val = {}
                 for (const c of this.retryControllers) c.abort()
                 this.retryControllers = []
             }
         })
-        document.addEventListener('visibilitychange', () => {
+        const markAway = (reason: 'hidden' | 'offline') => {
             clearTimeout(this.timer)
-            if (!document.hidden && this.active() && !this.loading.val) this.load()
+            if (!this.active() || this.loading.val) return
+            if (this.tasks.val.length > 0 && !this.awaySnapshot) {
+                this.awaySnapshot = this.captureCurrentSnapshots()
+            }
+            if (reason === 'offline') {
+                this.syncState.val = 'offline'
+                this.syncMessage.val = '当前设备已断开网络，列表暂显示旧快照（未同步）。'
+            } else if (this.syncState.val !== 'offline' && this.syncState.val !== 'unauthorized') {
+                this.syncState.val = 'stale'
+                this.syncMessage.val = '切回前台后将自动核对主机状态，当前为旧快照。'
+            }
+        }
+        const scheduleResume = (fromOnlineEvent = false) => {
+            if (!this.active() || this.loading.val) return
+            if (this.syncState.val === 'unauthorized' && !fromOnlineEvent) return
+            if (fromOnlineEvent) {
+                // Never treat browser 'online' as host reachable; keep honest syncing/stale wording.
+                if (this.syncState.val !== 'syncing') {
+                    this.syncState.val = 'syncing'
+                    this.syncMessage.val = '网络已恢复，正在向主机核对最新状态（当前暂显示旧快照）…'
+                }
+            } else if (this.awaySnapshot || this.syncState.val !== 'synced') {
+                if (this.syncState.val !== 'syncing') {
+                    this.syncState.val = 'syncing'
+                    this.syncMessage.val = '正在与主机重新同步，当前暂显示旧快照…'
+                }
+            } else {
+                // Already synced and no away snapshot recorded — stay calm.
+                return
+            }
+            this.resumeCoalescer.schedule()
+        }
+        document.addEventListener('visibilitychange', () => {
+            if (document.hidden) {
+                markAway('hidden')
+            } else {
+                scheduleResume(false)
+            }
+        })
+        window.addEventListener('offline', () => markAway('offline'))
+        window.addEventListener('online', () => scheduleResume(true))
+        window.addEventListener('pageshow', () => {
+            if (!document.hidden) scheduleResume(false)
+        })
+        window.addEventListener('focus', () => {
+            if (!document.hidden) scheduleResume(false)
+        })
+        registerHostReconnectListener(() => {
+            if (this.active() && !this.loading.val) this.triggerManualReconnect()
         })
         this.element = Route({
             rule: 'task',
@@ -137,6 +204,8 @@ export class TaskRoute {
                     ),
                 ),
                 this.Toolbar(),
+                this.SyncStatusBar(),
+                this.ReconcileSummaryBanner(),
                 this.LANRecoveryBar(),
                 this.RetryReportBanner(),
                 div({ class: 'task-error', role: 'alert', hidden: () => !this.error.val && !this.pollError.val },
@@ -146,6 +215,9 @@ export class TaskRoute {
                     div({ class: 'download-summary' },
                         p({ class: 'task-count', role: 'status' }, () => `已加载 ${this.tasks.val.length} 项，当前显示 ${this.filtered.val.length} 项`),
                         div({ class: 'summary-right' },
+                            () => this.syncState.val === 'synced' && this.lastSyncedAt.val > 0
+                                ? span({ class: 'sync-fresh-pill', 'data-sync-state': 'synced' }, `已同步 ${formatSyncClock(this.lastSyncedAt.val)}`)
+                                : '',
                             p({ class: 'total-download-speed', 'aria-label': '所有任务的总下载速度' }, Icon('download'), span('总下载速度'), span({ class: 'speed-value' }, () => formatSpeed(this.totalSpeed.val)),
                                 span({ class: 'download-count', hidden: () => this.downloadCount.val === 0 }, () => `${this.downloadCount.val} 项下载中`)),
                             button({
@@ -228,6 +300,291 @@ export class TaskRoute {
         for (const t of list) this.taskMap.set(t.id, t)
     }
 
+    private captureCurrentSnapshots(): Map<number, TaskSyncSnapshot> {
+        return captureTaskSnapshots(this.tasks.val.map(t => ({
+            id: t.id,
+            title: t.title,
+            status: t.state.val,
+            stageStatus: t.stageStatusState.val || '',
+            deliveryMode: t.deliveryMode || '',
+            errorMessage: t.errorText.val || '',
+        })))
+    }
+
+    private applyActiveSnapshotToTask(task: ViewTask, item: ActiveTask, preferDBStageState = false) {
+        const phase = transferPhase(item)
+        const downloading = item.status === 'running' && isDownloadPhase(phase)
+        const rawSpeed = item.downloadSpeed ?? 0
+        const speed = downloading && Number.isFinite(rawSpeed) ? Math.max(0, rawSpeed) : 0
+        if (task.state.val !== item.status) task.state.val = item.status
+        if (task.phase.val !== phase) task.phase.val = phase
+        if (task.speed.val !== speed) task.speed.val = speed
+        const received = Math.max(0, item.downloadedBytes ?? 0)
+        if (task.received.val !== received) task.received.val = received
+        const total = Math.max(0, item.totalBytes ?? 0)
+        if (task.total.val !== total) task.total.val = total
+        const known = item.progressKnown ?? true
+        if (task.known.val !== known) task.known.val = known
+        const rawProgress = phase === 'audio' ? item.audioProgress : phase === 'video' ? item.videoProgress : phase === 'merging' ? item.mergeProgress : 0
+        const pct = Math.max(0, Math.min(100, Number.isFinite(rawProgress) ? rawProgress * 100 : 0))
+        if (task.progress.val !== pct) task.progress.val = pct
+        const nextStep = phaseLabels[phase] || '正在准备下载'
+        if (task.step.val !== nextStep) task.step.val = nextStep
+        task.audioTrack.val = item.audioTrack || null
+        task.videoTrack.val = item.videoTrack || null
+        task.mergeStage.val = item.mergeStage || null
+        if (item.danmakuTrack) {
+            task.danmakuTrack.val = item.danmakuTrack
+            task.hasDanmaku.val = item.danmakuTrack.state === 'done' && item.danmakuTrack.totalCount > 0
+        }
+        task.avgSpeed.val = Math.max(0, item.avgSpeed ?? 0)
+        task.etaSeconds.val = Math.max(0, item.etaSeconds ?? 0)
+        task.elapsedSeconds.val = Math.max(0, item.elapsedSeconds ?? 0)
+        task.activeConnections.val = Math.max(0, item.activeConnections ?? 0)
+        if (item.errorMessage && (!preferDBStageState || item.status === 'waiting' || item.status === 'running')) {
+            task.errorText.val = item.errorMessage
+        }
+        if (item.streamInfo) task.streamSummary.val = item.streamInfo
+        // DB stage state is authoritative for terminal tasks (e.g. cleaned/expired while offline).
+        const keepDBStage = (preferDBStageState && !['waiting', 'running'].includes(item.status)) ||
+            (!['waiting', 'running'].includes(item.status) && ['cleaned', 'expired'].includes(task.stageStatusState.val))
+        if (!keepDBStage) {
+            if (item.stageStatus) task.stageStatusState.val = item.stageStatus
+            if (typeof item.stageBytes === 'number') task.stageBytesState.val = item.stageBytes
+            if (item.stageSpaceStatus) task.stageSpaceStatusState.val = item.stageSpaceStatus
+            if (item.stageSizeBasis) task.stageSizeBasisState.val = item.stageSizeBasis
+        }
+        return { speed, downloading }
+    }
+
+    private triggerManualReconnect() {
+        if (!this.active() || this.loading.val) return
+        if (!this.awaySnapshot && this.tasks.val.length > 0) {
+            this.awaySnapshot = this.captureCurrentSnapshots()
+        }
+        this.syncState.val = 'syncing'
+        this.syncMessage.val = '正在重新连接并核对主机状态（当前暂显示旧快照）…'
+        this.resumeCoalescer.schedule({ immediate: true })
+    }
+
+    private async reconcileInPlace() {
+        if (!this.active() || this.loading.val) return
+        clearTimeout(this.timer)
+        const version = this.generation
+        const before = this.awaySnapshot ?? this.captureCurrentSnapshots()
+        if (this.syncState.val !== 'syncing') {
+            this.syncState.val = 'syncing'
+            this.syncMessage.val = '正在与主机重新同步，当前暂显示旧快照…'
+        }
+        try {
+            const fetchSize = Math.min(200, Math.max(PAGE_SIZE, (this.page + 1) * PAGE_SIZE))
+            const [list, active, claims, recStatuses] = await Promise.all([
+                getTaskList(0, fetchSize),
+                getActiveTask(),
+                listLANClaims(0),
+                isLANMode() ? getTaskRecoveryStatuses() : Promise.resolve({} as Record<number, TaskRecoveryStatus>),
+            ])
+            if (version !== this.generation || !this.active()) return
+            if (!list) {
+                // Aborted by a newer request; keep state honest until the winner settles.
+                return
+            }
+
+            let listMutated = false
+            const updatedList: ViewTask[] = []
+            const seenIds = new Set<number>()
+            for (const item of list) {
+                seenIds.add(item.id)
+                const existing = this.taskMap.get(item.id)
+                if (existing) {
+                    if (existing.state.val !== item.status) existing.state.val = item.status
+                    if (item.stageStatus !== undefined && existing.stageStatusState.val !== item.stageStatus) {
+                        existing.stageStatusState.val = item.stageStatus
+                    }
+                    if (typeof item.stageBytes === 'number' && existing.stageBytesState.val !== item.stageBytes) {
+                        existing.stageBytesState.val = item.stageBytes
+                    }
+                    if (item.stageSpaceStatus !== undefined && existing.stageSpaceStatusState.val !== item.stageSpaceStatus) {
+                        existing.stageSpaceStatusState.val = item.stageSpaceStatus
+                    }
+                    if (item.stageSizeBasis !== undefined && existing.stageSizeBasisState.val !== item.stageSizeBasis) {
+                        existing.stageSizeBasisState.val = item.stageSizeBasis
+                    }
+                    if (item.errorMessage !== undefined && existing.errorText.val !== item.errorMessage) {
+                        existing.errorText.val = item.errorMessage
+                    }
+                    if (item.streamInfo !== undefined && item.streamInfo !== '' && existing.streamSummary.val !== item.streamInfo) {
+                        existing.streamSummary.val = item.streamInfo
+                    }
+                    updatedList.push(existing)
+                } else {
+                    const created = this.make(item)
+                    this.taskMap.set(item.id, created)
+                    updatedList.push(created)
+                    listMutated = true
+                }
+            }
+            for (const existing of this.tasks.val) {
+                if (!seenIds.has(existing.id)) {
+                    this.taskMap.delete(existing.id)
+                    listMutated = true
+                }
+            }
+            if (listMutated || updatedList.length !== this.tasks.val.length) {
+                this.tasks.val = updatedList
+            }
+
+            if (active) {
+                let totalSpeed = 0
+                let count = 0
+                const additions: ViewTask[] = []
+                for (const item of active) {
+                    let task = this.taskMap.get(item.id)
+                    if (!task && ['waiting', 'running'].includes(item.status)) {
+                        task = this.make(item)
+                        this.taskMap.set(item.id, task)
+                        additions.push(task)
+                    }
+                    if (!task) continue
+                    const { speed, downloading } = this.applyActiveSnapshotToTask(task, item, true)
+                    totalSpeed += speed
+                    if (downloading) count++
+                }
+                if (additions.length) {
+                    this.tasks.val = additions.reverse().concat(this.tasks.val)
+                }
+                this.totalSpeed.val = totalSpeed
+                this.downloadCount.val = count
+            }
+
+            this.syncClaims(claims)
+            this.recoveryStatuses.val = recStatuses
+            this.pollError.val = ''
+            this.error.val = ''
+            markHostReachable()
+
+            const changes = diffTaskSnapshots(before, Array.from(this.captureCurrentSnapshots().values()))
+            this.awaySnapshot = null
+            const nowTs = Date.now()
+            this.lastSyncedAt.val = nowTs
+            this.syncState.val = 'synced'
+            this.syncMessage.val = ''
+            if (changes.length > 0) {
+                this.reconcileSummary.val = {
+                    syncedAt: nowTs,
+                    changes,
+                    headline: formatReconcileHeadline(changes),
+                }
+            }
+            const busy = this.tasks.val.some(task => ['waiting', 'running'].includes(task.state.val))
+            this.timer = setTimeout(() => this.poll(version), busy ? 1000 : 5000)
+        } catch (err) {
+            if (version !== this.generation || !this.active()) return
+            this.totalSpeed.val = 0
+            this.downloadCount.val = 0
+            this.tasks.val.forEach(task => task.speed.val = 0)
+            if (isUnauthorizedError(err)) {
+                this.syncState.val = 'unauthorized'
+                this.syncMessage.val = '当前局域网会话已过期（401），列表仅显示旧快照（未同步）。'
+                return
+            }
+            const msg = navigator.onLine
+                ? '设备已联网，但主机仍暂不可达；当前显示旧快照（未同步）。'
+                : '当前设备已断开网络，列表显示旧快照（未同步）。'
+            this.syncState.val = 'offline'
+            this.syncMessage.val = msg
+            markHostUnreachable(msg)
+        }
+    }
+
+    private focusChangedTask(taskId: number) {
+        const target = this.taskMap.get(taskId)
+        if (!target) return
+        if (!this.visibleTasks.val.has(target)) {
+            this.filter.val = 'all'
+            this.query.val = ''
+        }
+        this.highlightedTaskId.val = taskId
+        clearTimeout(this.highlightTimer)
+        this.highlightTimer = setTimeout(() => {
+            if (this.highlightedTaskId.val === taskId) this.highlightedTaskId.val = null
+        }, 4000)
+        requestAnimationFrame(() => {
+            const el = this.element.querySelector(`[data-task-id="${taskId}"]`) as HTMLElement | null
+            if (!el) return
+            const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+            el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' })
+            const actionBtn = el.querySelector('.lan-save-local-btn, .task-switch-direct-btn, .task-retry-one-btn, .task-title:not(:disabled), .task-expand-btn') as HTMLElement | null
+            actionBtn?.focus({ preventScroll: true })
+        })
+    }
+
+    SyncStatusBar() {
+        return () => {
+            const st = this.syncState.val
+            if (st === 'idle' || st === 'synced') return ''
+            const labels: Record<string, string> = {
+                stale: '旧快照 · 待核对',
+                syncing: '正在重新同步…',
+                offline: '主机暂不可达 · 旧快照未同步',
+                unauthorized: '会话已过期（401）· 旧快照未同步',
+            }
+            return div({
+                class: `sync-status-bar is-${st}`,
+                'data-sync-state': st,
+                role: st === 'unauthorized' || st === 'offline' ? 'alert' : 'status',
+            },
+                div({ class: 'sync-status-copy' },
+                    span({ class: 'sync-status-badge' }, labels[st] || st),
+                    this.syncMessage.val ? p({ class: 'sync-status-text' }, this.syncMessage.val) : '',
+                ),
+                div({ class: 'sync-status-actions' },
+                    st === 'unauthorized' ? button({
+                        class: 'btn btn-primary btn-sm sync-reauth-btn',
+                        type: 'button',
+                        onclick: () => {
+                            WORKBENCH_CTX.val = { ...WORKBENCH_CTX.val, authorized: false }
+                        },
+                    }, '重新接入工作台') : '',
+                    button({
+                        class: st === 'unauthorized' ? 'btn btn-secondary btn-sm sync-reconnect-btn' : 'btn btn-primary btn-sm sync-reconnect-btn',
+                        type: 'button',
+                        disabled: st === 'syncing',
+                        onclick: () => this.triggerManualReconnect(),
+                    }, st === 'syncing' ? '同步中…' : '重新连接并同步'),
+                ),
+            )
+        }
+    }
+
+    ReconcileSummaryBanner() {
+        return () => {
+            const summary = this.reconcileSummary.val
+            if (!summary || !summary.changes.length) return ''
+            return div({ class: 'reconcile-summary-banner', role: 'status', 'data-reconcile-count': String(summary.changes.length) },
+                div({ class: 'reconcile-summary-head' },
+                    p({ class: 'reconcile-summary-title' }, summary.headline),
+                    button({
+                        class: 'btn btn-link btn-sm reconcile-dismiss-btn',
+                        type: 'button',
+                        onclick: () => { this.reconcileSummary.val = null },
+                    }, '知道了'),
+                ),
+                div({ class: 'reconcile-jump-list' },
+                    summary.changes.map(item => button({
+                        class: `reconcile-jump-btn is-${item.kind}`,
+                        type: 'button',
+                        'data-jump-task-id': String(item.id),
+                        onclick: () => this.focusChangedTask(item.id),
+                    },
+                        span({ class: 'reconcile-jump-title' }, item.title),
+                        span({ class: 'reconcile-jump-meta' }, `${item.label} · ${item.nextAction}`),
+                    )),
+                ),
+            )
+        }
+    }
+
     async load() {
         clearTimeout(this.timer)
         const version = ++this.generation
@@ -253,10 +610,26 @@ export class TaskRoute {
             this.lanDevices.val = lanSt?.discoveredDevices || []
             this.syncClaims(claims)
             this.recoveryStatuses.val = recStatuses
+            this.awaySnapshot = null
+            this.lastSyncedAt.val = Date.now()
+            this.syncState.val = 'synced'
+            this.syncMessage.val = ''
+            markHostReachable()
         } catch (error) {
-            if (version === this.generation) this.error.val = error instanceof Error ? error.message : '无法读取下载列表，请重试。'
+            if (version === this.generation) {
+                if (isUnauthorizedError(error)) {
+                    this.syncState.val = 'unauthorized'
+                    this.syncMessage.val = '当前局域网会话已过期（401），请重新接入工作台。'
+                    this.error.val = ''
+                } else {
+                    this.error.val = error instanceof Error ? error.message : '无法读取下载列表，请重试。'
+                }
+            }
         } finally {
-            if (version === this.generation) { this.loading.val = false; if (this.active()) this.poll(version) }
+            if (version === this.generation) {
+                this.loading.val = false
+                if (this.active() && this.syncState.val !== 'unauthorized') this.poll(version)
+            }
         }
     }
 
@@ -308,12 +681,6 @@ export class TaskRoute {
             let totalSpeed = 0
             let count = 0
             for (const item of active) {
-                const phase = transferPhase(item)
-                const downloading = item.status === 'running' && isDownloadPhase(phase)
-                const rawSpeed = item.downloadSpeed ?? 0
-                const speed = downloading && Number.isFinite(rawSpeed) ? Math.max(0, rawSpeed) : 0
-                totalSpeed += speed
-                if (downloading) count++
                 let task = this.taskMap.get(item.id)
                 if (!task && ['waiting', 'running'].includes(item.status)) {
                     task = this.make(item)
@@ -321,42 +688,19 @@ export class TaskRoute {
                     this.taskMap.set(item.id, task)
                 }
                 if (!task) continue
-                if (task.state.val !== item.status) task.state.val = item.status
-                if (task.phase.val !== phase) task.phase.val = phase
-                if (task.speed.val !== speed) task.speed.val = speed
-                const received = Math.max(0, item.downloadedBytes ?? 0)
-                if (task.received.val !== received) task.received.val = received
-                const total = Math.max(0, item.totalBytes ?? 0)
-                if (task.total.val !== total) task.total.val = total
-                const known = item.progressKnown ?? true
-                if (task.known.val !== known) task.known.val = known
-                const rawProgress = phase === 'audio' ? item.audioProgress : phase === 'video' ? item.videoProgress : phase === 'merging' ? item.mergeProgress : 0
-                const pct = Math.max(0, Math.min(100, Number.isFinite(rawProgress) ? rawProgress * 100 : 0))
-                if (task.progress.val !== pct) task.progress.val = pct
-                const nextStep = phaseLabels[phase] || '正在准备下载'
-                if (task.step.val !== nextStep) task.step.val = nextStep
-
-                task.audioTrack.val = item.audioTrack || null
-                task.videoTrack.val = item.videoTrack || null
-                task.mergeStage.val = item.mergeStage || null
-                if (item.danmakuTrack) {
-                    task.danmakuTrack.val = item.danmakuTrack
-                    task.hasDanmaku.val = item.danmakuTrack.state === 'done' && item.danmakuTrack.totalCount > 0
-                }
-                task.avgSpeed.val = Math.max(0, item.avgSpeed ?? 0)
-                task.etaSeconds.val = Math.max(0, item.etaSeconds ?? 0)
-                task.elapsedSeconds.val = Math.max(0, item.elapsedSeconds ?? 0)
-                task.activeConnections.val = Math.max(0, item.activeConnections ?? 0)
-                if (item.errorMessage) task.errorText.val = item.errorMessage
-                if (item.streamInfo) task.streamSummary.val = item.streamInfo
-                if (item.stageStatus) task.stageStatusState.val = item.stageStatus
-                if (typeof item.stageBytes === 'number') task.stageBytesState.val = item.stageBytes
-                if (item.stageSpaceStatus) task.stageSpaceStatusState.val = item.stageSpaceStatus
-                if (item.stageSizeBasis) task.stageSizeBasisState.val = item.stageSizeBasis
+                const { speed, downloading } = this.applyActiveSnapshotToTask(task, item)
+                totalSpeed += speed
+                if (downloading) count++
             }
             if (additions.length) this.tasks.val = additions.reverse().concat(this.tasks.val)
             this.totalSpeed.val = totalSpeed
             this.downloadCount.val = count
+            if (this.syncState.val !== 'syncing') {
+                this.lastSyncedAt.val = Date.now()
+                this.syncState.val = 'synced'
+                this.syncMessage.val = ''
+                markHostReachable()
+            }
             const hasActiveLAN = this.lanRunning.val && this.tasks.val.some(t =>
                 (t.deliveryMode === 'direct' || t.deliveryMode === 'staged') &&
                 ['waiting', 'running'].includes(t.state.val),
@@ -365,16 +709,30 @@ export class TaskRoute {
                 this.lastClaimPollAt = Date.now()
                 listLANClaims(0).then(c => { if (version === this.generation && this.active()) this.syncClaims(c) })
             }
-        } catch {
+        } catch (err) {
             if (version === this.generation) {
-                this.pollError.val = '进度暂时无法更新，请检查应用是否仍在运行。'
                 this.totalSpeed.val = 0
                 this.downloadCount.val = 0
                 this.tasks.val.forEach(task => task.speed.val = 0)
+                if (!this.awaySnapshot && this.tasks.val.length > 0) {
+                    this.awaySnapshot = this.captureCurrentSnapshots()
+                }
+                if (isUnauthorizedError(err)) {
+                    this.syncState.val = 'unauthorized'
+                    this.syncMessage.val = '当前局域网会话已过期（401），列表仅显示旧快照（未同步）。'
+                    this.pollError.val = ''
+                    return
+                }
+                this.syncState.val = 'offline'
+                this.syncMessage.val = navigator.onLine
+                    ? '设备已联网，但主机仍暂不可达；当前显示旧快照（未同步）。'
+                    : '当前设备已断开网络，列表显示旧快照（未同步）。'
+                this.pollError.val = ''
+                markHostUnreachable(this.syncMessage.val)
             }
         } finally {
             if (this.pollInFlight === version) this.pollInFlight = undefined
-            if (version === this.generation && this.active() && !document.hidden) {
+            if (version === this.generation && this.active() && !document.hidden && this.syncState.val !== 'unauthorized') {
                 const busy = this.tasks.val.some(task => ['waiting', 'running'].includes(task.state.val))
                 this.timer = setTimeout(() => this.poll(version), busy ? 1000 : 5000)
             }
@@ -839,7 +1197,11 @@ export class TaskRoute {
         }
         const drawerId = `task-detail-${task.id}`
 
-        return div({ class: () => `task-item ${['waiting', 'running'].includes(task.state.val) ? 'is-active' : ''}`, hidden: () => !this.visibleTasks.val.has(task) },
+        return div({
+            class: () => `task-item ${['waiting', 'running'].includes(task.state.val) ? 'is-active' : ''} ${this.highlightedTaskId.val === task.id ? 'is-reconcile-highlight' : ''}`,
+            'data-task-id': String(task.id),
+            hidden: () => !this.visibleTasks.val.has(task),
+        },
             img({ class: 'task-artwork', src: task.cover, alt: '', loading: 'lazy', referrerPolicy: 'no-referrer', onerror: event => event.target.style.visibility = 'hidden' }),
             div({ class: 'task-info' },
                 button({ class: 'task-title', disabled: () => task.state.val !== 'done', onclick: open, title: task.title }, task.title),
