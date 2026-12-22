@@ -29,6 +29,8 @@ func API() *http.ServeMux {
 	router.HandleFunc("/createTask", createTask)
 	router.HandleFunc("/cancelTask", cancelTask)
 	router.HandleFunc("/prioritizeTask", prioritizeTask)
+	router.HandleFunc("/holdTask", holdTask)
+	router.HandleFunc("/resumeTask", resumeTask)
 	router.HandleFunc("/getActiveTask", getActiveTask)
 	router.HandleFunc("/getTaskList", getTaskList)
 	router.HandleFunc("/showFile", showFile)

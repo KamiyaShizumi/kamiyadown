@@ -426,6 +426,28 @@ func LANWorkbenchAPI() http.Handler {
 		}
 		prioritizeTaskWithOwner(w, r, sess.ID, true)
 	})
+	mux.HandleFunc("/holdTask", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := requireLANAuth(w, r, true)
+		if !ok {
+			return
+		}
+		taskID, _ := strconv.Atoi(r.FormValue("id"))
+		if _, ok := verifyLANTaskOwner(w, sess, taskID); !ok {
+			return
+		}
+		holdTaskWithOwner(w, r, sess.ID, true)
+	})
+	mux.HandleFunc("/resumeTask", func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := requireLANAuth(w, r, true)
+		if !ok {
+			return
+		}
+		taskID, _ := strconv.Atoi(r.FormValue("id"))
+		if _, ok := verifyLANTaskOwner(w, sess, taskID); !ok {
+			return
+		}
+		resumeTaskWithOwner(w, r, sess.ID, true)
+	})
 	mux.HandleFunc("/deleteTask", func(w http.ResponseWriter, r *http.Request) {
 		sess, ok := requireLANAuth(w, r, true)
 		if !ok {

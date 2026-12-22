@@ -377,6 +377,9 @@ func (t *Task) Snapshot() Snapshot {
 	// Signed media URLs are unnecessary in progress responses.
 	data.Audio, data.Video = "", ""
 	data.AudioBackupURLs, data.VideoBackupURLs = nil, nil
+	if t.Status != "waiting" {
+		data.QueueHeld = false
+	}
 
 	speed := t.speed
 	stale := time.Since(t.sampledAt) > 3*time.Second
@@ -572,6 +575,7 @@ func Prioritize(db *sql.DB, id int64, ownerSession string, restrictOwner bool) (
 	status := target.Status
 	mode := target.EffectiveDeliveryMode()
 	curPrio := target.QueuePriority
+	held := target.QueueHeld
 	target.mu.RUnlock()
 
 	if restrictOwner && owner != ownerSession {
@@ -582,6 +586,9 @@ func Prioritize(db *sql.DB, id int64, ownerSession string, restrictOwner bool) (
 	}
 	if status != "waiting" {
 		return PrioritizeResult{}, errors.New("该任务已在运行中或已结束，无法调整顺序")
+	}
+	if held {
+		return PrioritizeResult{}, errors.New("该任务已暂缓排队，请先恢复排队再调整顺序")
 	}
 
 	prio, alreadyFirst, ok := GlobalDownloadSem.Promote(id)
@@ -622,6 +629,9 @@ func Prioritize(db *sql.DB, id int64, ownerSession string, restrictOwner bool) (
 	}
 	GlobalTaskMux.Unlock()
 	for _, w := range GlobalDownloadSem.WaitingEntries() {
+		if w.Held {
+			continue
+		}
 		if restrictOwner && owners[w.ID] != ownerSession {
 			continue
 		}
@@ -639,7 +649,124 @@ func Prioritize(db *sql.DB, id int64, ownerSession string, restrictOwner bool) (
 	}, nil
 }
 
-// ApplyQueuePositions populates relative 1-based QueuePosition and live QueuePriority for waiting tasks in list.
+type HoldResult struct {
+	TaskID         int64 `json:"taskId"`
+	QueueHeld      bool  `json:"queueHeld"`
+	QueuePosition  int   `json:"queuePosition"`
+	AlreadyInState bool  `json:"alreadyInState"`
+}
+
+func findTaskByID(id int64) *Task {
+	GlobalTaskMux.Lock()
+	defer GlobalTaskMux.Unlock()
+	for _, t := range GlobalTaskList {
+		if t.ID == id {
+			return t
+		}
+	}
+	return nil
+}
+
+// Hold pauses a waiting non-direct task without occupying a download slot.
+// Running tasks cannot be held and will never be falsely reported as held.
+func Hold(id int64, ownerSession string, restrictOwner bool) (HoldResult, error) {
+	if id <= 0 {
+		return HoldResult{}, errors.New("请提供有效的任务编号")
+	}
+	target := findTaskByID(id)
+	if target == nil {
+		return HoldResult{}, errors.New("该任务不在等待队列中或已结束")
+	}
+	target.mu.RLock()
+	owner := target.OwnerSession
+	status := target.Status
+	mode := target.EffectiveDeliveryMode()
+	target.mu.RUnlock()
+
+	if restrictOwner && owner != ownerSession {
+		return HoldResult{}, ErrTaskForbidden
+	}
+	if mode == "direct" {
+		return HoldResult{}, errors.New("直传任务在设备确认领取后开始，不支持暂缓排队")
+	}
+	if status != "waiting" {
+		return HoldResult{}, errors.New("该任务已在运行中或已结束，无法暂缓")
+	}
+	alreadyHeld, ok := GlobalDownloadSem.Hold(id)
+	if !ok {
+		return HoldResult{}, errors.New("该任务已拿到下载槽正在运行或已结束，无法暂缓")
+	}
+	target.mu.Lock()
+	target.QueueHeld = true
+	if target.Status == "waiting" {
+		target.phase = "held"
+	}
+	target.mu.Unlock()
+	return HoldResult{TaskID: id, QueueHeld: true, QueuePosition: 0, AlreadyInState: alreadyHeld}, nil
+}
+
+// Resume returns a held waiting task back to the active queue under its existing task ID.
+func Resume(id int64, ownerSession string, restrictOwner bool) (HoldResult, error) {
+	if id <= 0 {
+		return HoldResult{}, errors.New("请提供有效的任务编号")
+	}
+	target := findTaskByID(id)
+	if target == nil {
+		return HoldResult{}, errors.New("该任务不在等待队列中或已结束")
+	}
+	target.mu.RLock()
+	owner := target.OwnerSession
+	status := target.Status
+	mode := target.EffectiveDeliveryMode()
+	target.mu.RUnlock()
+
+	if restrictOwner && owner != ownerSession {
+		return HoldResult{}, ErrTaskForbidden
+	}
+	if mode == "direct" {
+		return HoldResult{}, errors.New("直传任务在设备确认领取后开始，无需恢复排队")
+	}
+	if status != "waiting" {
+		return HoldResult{}, errors.New("该任务已在运行中或已结束，无需恢复排队")
+	}
+	alreadyWaiting, ok := GlobalDownloadSem.Resume(id)
+	if !ok {
+		return HoldResult{}, errors.New("该任务已拿到下载槽正在运行或已结束，无需恢复排队")
+	}
+	target.mu.Lock()
+	target.QueueHeld = false
+	if target.phase == "held" {
+		target.phase = "waiting"
+	}
+	target.mu.Unlock()
+
+	visiblePos := 0
+	pos := 0
+	GlobalTaskMux.Lock()
+	owners := make(map[int64]string, len(GlobalTaskList))
+	for _, t := range GlobalTaskList {
+		t.mu.RLock()
+		owners[t.ID] = t.OwnerSession
+		t.mu.RUnlock()
+	}
+	GlobalTaskMux.Unlock()
+	for _, w := range GlobalDownloadSem.WaitingEntries() {
+		if w.Held {
+			continue
+		}
+		if restrictOwner && owners[w.ID] != ownerSession {
+			continue
+		}
+		pos++
+		if w.ID == id {
+			visiblePos = pos
+			break
+		}
+	}
+	return HoldResult{TaskID: id, QueueHeld: false, QueuePosition: visiblePos, AlreadyInState: alreadyWaiting}, nil
+}
+
+// ApplyQueuePositions populates relative 1-based QueuePosition, live QueuePriority, and QueueHeld for waiting tasks in list.
 // Because callers pass owner-scoped slices for LAN sessions, no other user's tasks are ever counted or exposed.
 func ApplyQueuePositions(list []TaskInDB) {
 	if len(list) == 0 {
@@ -648,6 +775,7 @@ func ApplyQueuePositions(list []TaskInDB) {
 	idxByID := make(map[int64]int, len(list))
 	for i := range list {
 		list[i].QueuePosition = 0
+		list[i].QueueHeld = false
 		if list[i].Status == "waiting" && list[i].EffectiveDeliveryMode() != "direct" {
 			idxByID[list[i].ID] = i
 		}
@@ -658,8 +786,14 @@ func ApplyQueuePositions(list []TaskInDB) {
 	pos := 0
 	for _, w := range GlobalDownloadSem.WaitingEntries() {
 		if idx, ok := idxByID[w.ID]; ok {
-			pos++
-			list[idx].QueuePosition = pos
+			if w.Held {
+				list[idx].QueueHeld = true
+				list[idx].QueuePosition = 0
+			} else {
+				pos++
+				list[idx].QueueHeld = false
+				list[idx].QueuePosition = pos
+			}
 			if w.Priority > list[idx].QueuePriority {
 				list[idx].QueuePriority = w.Priority
 			}
@@ -667,7 +801,7 @@ func ApplyQueuePositions(list []TaskInDB) {
 	}
 }
 
-// ApplySnapshotQueuePositions populates relative 1-based QueuePosition and live QueuePriority for snapshots in list.
+// ApplySnapshotQueuePositions populates relative 1-based QueuePosition, live QueuePriority, and QueueHeld for snapshots in list.
 func ApplySnapshotQueuePositions(list []Snapshot) {
 	if len(list) == 0 {
 		return
@@ -675,6 +809,7 @@ func ApplySnapshotQueuePositions(list []Snapshot) {
 	idxByID := make(map[int64]int, len(list))
 	for i := range list {
 		list[i].QueuePosition = 0
+		list[i].QueueHeld = false
 		if list[i].Status == "waiting" && list[i].EffectiveDeliveryMode() != "direct" {
 			idxByID[list[i].ID] = i
 		}
@@ -685,8 +820,15 @@ func ApplySnapshotQueuePositions(list []Snapshot) {
 	pos := 0
 	for _, w := range GlobalDownloadSem.WaitingEntries() {
 		if idx, ok := idxByID[w.ID]; ok {
-			pos++
-			list[idx].QueuePosition = pos
+			if w.Held {
+				list[idx].QueueHeld = true
+				list[idx].QueuePosition = 0
+				list[idx].Phase = "held"
+			} else {
+				pos++
+				list[idx].QueueHeld = false
+				list[idx].QueuePosition = pos
+			}
 			if w.Priority > list[idx].QueuePriority {
 				list[idx].QueuePriority = w.Priority
 			}

@@ -434,6 +434,84 @@ func prioritizeTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSessio
 	util.Res{Success: true, Message: msg, Data: res}.Write(w)
 }
 
+func parseTaskIDFromRequest(w http.ResponseWriter, r *http.Request) (int, bool) {
+	taskIDStr := strings.TrimSpace(r.FormValue("id"))
+	taskID, err := strconv.Atoi(taskIDStr)
+	if taskIDStr == "" || err != nil || taskID <= 0 {
+		defer r.Body.Close()
+		var body struct {
+			ID int `json:"id"`
+		}
+		if derr := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&body); derr == nil && body.ID > 0 {
+			taskID = body.ID
+			err = nil
+		}
+	}
+	if err != nil || taskID <= 0 {
+		util.Res{Success: false, Message: "请提供有效的任务编号"}.Write(w)
+		return 0, false
+	}
+	return taskID, true
+}
+
+func holdTask(w http.ResponseWriter, r *http.Request) {
+	holdTaskWithOwner(w, r, "", false)
+}
+
+func holdTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession string, restrictOwner bool) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	taskID, ok := parseTaskIDFromRequest(w, r)
+	if !ok {
+		return
+	}
+	res, herr := task.Hold(int64(taskID), ownerSession, restrictOwner)
+	if herr != nil {
+		if errors.Is(herr, task.ErrTaskForbidden) {
+			w.WriteHeader(http.StatusForbidden)
+		}
+		util.Res{Success: false, Message: herr.Error()}.Write(w)
+		return
+	}
+	msg := "已暂缓排队，不占用下载槽"
+	if res.AlreadyInState {
+		msg = "该任务已处于暂缓状态"
+	}
+	util.Res{Success: true, Message: msg, Data: res}.Write(w)
+}
+
+func resumeTask(w http.ResponseWriter, r *http.Request) {
+	resumeTaskWithOwner(w, r, "", false)
+}
+
+func resumeTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession string, restrictOwner bool) {
+	if r.Method != http.MethodPost {
+		w.WriteHeader(http.StatusMethodNotAllowed)
+		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
+		return
+	}
+	taskID, ok := parseTaskIDFromRequest(w, r)
+	if !ok {
+		return
+	}
+	res, rerr := task.Resume(int64(taskID), ownerSession, restrictOwner)
+	if rerr != nil {
+		if errors.Is(rerr, task.ErrTaskForbidden) {
+			w.WriteHeader(http.StatusForbidden)
+		}
+		util.Res{Success: false, Message: rerr.Error()}.Write(w)
+		return
+	}
+	msg := "已恢复排队"
+	if res.AlreadyInState {
+		msg = "该任务已在排队中"
+	}
+	util.Res{Success: true, Message: msg, Data: res}.Write(w)
+}
+
 func cancelTask(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)

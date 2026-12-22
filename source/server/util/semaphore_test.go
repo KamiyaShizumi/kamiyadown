@@ -98,3 +98,72 @@ func TestSemaphoreCancelWaiterSafety(t *testing.T) {
 	}
 	sem.Release()
 }
+
+func TestSemaphoreHoldAndResume(t *testing.T) {
+	sem := NewSemaphore(1)
+	if err := sem.AcquireContextWithID(context.Background(), 1, 0); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var order []int64
+	var wg sync.WaitGroup
+	enqueue := func(id int64) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := sem.AcquireContextWithID(context.Background(), id, 0); err != nil {
+				t.Errorf("task %d acquire failed: %v", id, err)
+				return
+			}
+			mu.Lock()
+			order = append(order, id)
+			mu.Unlock()
+			sem.Release()
+		}()
+	}
+	enqueue(2)
+	enqueue(3)
+	deadline := time.Now().Add(time.Second)
+	for len(sem.WaitingEntries()) < 2 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if _, ok := sem.Hold(1); ok {
+		t.Fatal("must not hold running task 1")
+	}
+	if already, ok := sem.Hold(2); !ok || already {
+		t.Fatalf("expected first Hold(2) ok=true already=false, got already=%v ok=%v", already, ok)
+	}
+	if already, ok := sem.Hold(2); !ok || !already {
+		t.Fatalf("expected repeat Hold(2) idempotent, got already=%v ok=%v", already, ok)
+	}
+	if _, _, ok := sem.Promote(2); ok {
+		t.Fatal("must not promote held task 2")
+	}
+
+	// Release task 1 -> task 3 must acquire and finish while task 2 remains held!
+	sem.Release()
+	deadline = time.Now().Add(time.Second)
+	for {
+		mu.Lock()
+		n := len(order)
+		mu.Unlock()
+		if n >= 1 || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	if len(order) != 1 || order[0] != 3 {
+		t.Fatalf("expected only task 3 to run while task 2 is held, got %v", order)
+	}
+	mu.Unlock()
+
+	// Resume task 2 -> runs immediately since slot is free.
+	if already, ok := sem.Resume(2); !ok || already {
+		t.Fatalf("expected Resume(2) ok=true already=false, got already=%v ok=%v", already, ok)
+	}
+	wg.Wait()
+	if len(order) != 2 || order[0] != 3 || order[1] != 2 {
+		t.Fatalf("expected order [3 2], got %v", order)
+	}
+}

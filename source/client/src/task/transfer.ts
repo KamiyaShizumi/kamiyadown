@@ -32,7 +32,7 @@ export function transferPhase(item: { phase?: string; downloadType: string; audi
 }
 
 export const phaseLabels: Record<string, string> = {
-    waiting: '等待下载', audio: '正在下载音频', video: '正在下载视频', waiting_merge: '等待处理媒体', merging: '正在处理媒体', done: '已完成', error: '下载失败', canceled: '已取消',
+    waiting: '等待下载', held: '已暂缓排队', audio: '正在下载音频', video: '正在下载视频', waiting_merge: '等待处理媒体', merging: '正在处理媒体', done: '已完成', error: '下载失败', canceled: '已取消',
 }
 
 export const trackStateLabels: Record<string, string> = {

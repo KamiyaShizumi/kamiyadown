@@ -9,12 +9,14 @@ import (
 type WaitInfo struct {
 	ID       int64
 	Priority int64
+	Held     bool
 }
 
 type waitEntry struct {
 	id       int64
 	priority int64
 	seq      uint64
+	held     bool
 	ch       chan struct{}
 }
 
@@ -70,8 +72,18 @@ func (s *Semaphore) sortWaitLocked() {
 
 func (s *Semaphore) notifyLocked() {
 	for s.inUse < s.limit && len(s.wait) > 0 {
-		entry := s.wait[0]
-		s.wait = s.wait[1:]
+		idx := -1
+		for i, w := range s.wait {
+			if !w.held {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return
+		}
+		entry := s.wait[idx]
+		s.wait = append(s.wait[:idx], s.wait[idx+1:]...)
 		s.inUse++
 		s.wg.Add(1)
 		close(entry.ch)
@@ -149,7 +161,7 @@ func (s *Semaphore) AcquireContextWithID(ctx context.Context, id int64, initialP
 	}
 }
 
-// Promote moves a waiting entry to the front of the queue without preempting running holders.
+// Promote moves a non-held waiting entry to the front of the queue without preempting running holders.
 // Calling Promote repeatedly on the current prioritized head is idempotent.
 func (s *Semaphore) Promote(id int64) (priority int64, alreadyFirst bool, ok bool) {
 	if id <= 0 {
@@ -158,17 +170,20 @@ func (s *Semaphore) Promote(id int64) (priority int64, alreadyFirst bool, ok boo
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	idx := -1
+	firstActiveIdx := -1
 	for i, w := range s.wait {
+		if firstActiveIdx < 0 && !w.held {
+			firstActiveIdx = i
+		}
 		if w.id == id {
 			idx = i
-			break
 		}
 	}
-	if idx < 0 {
+	if idx < 0 || s.wait[idx].held {
 		return 0, false, false
 	}
-	if idx == 0 && s.wait[0].priority > 0 {
-		return s.wait[0].priority, true, true
+	if idx == firstActiveIdx && s.wait[idx].priority > 0 {
+		return s.wait[idx].priority, true, true
 	}
 	s.promoteSeq++
 	s.wait[idx].priority = s.promoteSeq
@@ -177,13 +192,55 @@ func (s *Semaphore) Promote(id int64) (priority int64, alreadyFirst bool, ok boo
 	return prio, false, true
 }
 
+// Hold marks a waiting entry as held so it does not consume a slot or start running.
+// Returns ok=false if the entry already acquired a slot or is not waiting.
+func (s *Semaphore) Hold(id int64) (alreadyHeld bool, ok bool) {
+	if id <= 0 {
+		return false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, w := range s.wait {
+		if w.id == id {
+			if w.held {
+				return true, true
+			}
+			w.held = true
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// Resume releases a held waiting entry back into the active queue and notifies if a slot is free.
+// Returns ok=false if the entry already acquired a slot or is not waiting.
+func (s *Semaphore) Resume(id int64) (alreadyWaiting bool, ok bool) {
+	if id <= 0 {
+		return false, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, w := range s.wait {
+		if w.id == id {
+			if !w.held {
+				return true, true
+			}
+			w.held = false
+			s.sortWaitLocked()
+			s.notifyLocked()
+			return false, true
+		}
+	}
+	return false, false
+}
+
 // WaitingEntries returns a snapshot of currently waiting entries in next-to-run order.
 func (s *Semaphore) WaitingEntries() []WaitInfo {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := make([]WaitInfo, len(s.wait))
 	for i, w := range s.wait {
-		out[i] = WaitInfo{ID: w.id, Priority: w.priority}
+		out[i] = WaitInfo{ID: w.id, Priority: w.priority, Held: w.held}
 	}
 	return out
 }

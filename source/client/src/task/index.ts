@@ -2,7 +2,7 @@ import van, { State } from 'vanjs-core'
 import PQueue from 'p-queue'
 import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
-import { ActiveTask, cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, isUnauthorizedError, MergeSnapshot, prioritizeTask, showFile, TrackSnapshot } from './data'
+import { ActiveTask, cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, holdTask, isUnauthorizedError, MergeSnapshot, prioritizeTask, resumeTask, showFile, TrackSnapshot } from './data'
 import { checkDirectModeEligibility, cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
 import { createTaskRecovery, getTaskRecoveryStatuses, isLANMode, markHostReachable, markHostUnreachable, recoverTaskByCode, registerHostReconnectListener, revokeTaskRecovery, TaskRecoveryStatus, WORKBENCH_CTX } from '../lan/workbench'
 import {
@@ -68,7 +68,9 @@ type ViewTask = TaskInDB & {
     stageSizeBasisState: State<string>
     queuePositionState: State<number>
     queuePriorityState: State<number>
+    queueHeldState: State<boolean>
     prioritizing: State<boolean>
+    holdBusy: State<boolean>
 }
 
 type Filter = 'all' | 'active' | 'done' | 'error' | 'canceled'
@@ -297,7 +299,9 @@ export class TaskRoute {
             stageSizeBasisState: van.state(task.stageSizeBasis || ''),
             queuePositionState: van.state(task.queuePosition || 0),
             queuePriorityState: van.state(task.queuePriority || 0),
+            queueHeldState: van.state(task.status === 'waiting' && Boolean(task.queueHeld)),
             prioritizing: van.state(false),
+            holdBusy: van.state(false),
         }
     }
 
@@ -365,6 +369,8 @@ export class TaskRoute {
         if (typeof item.queuePriority === 'number' && task.queuePriorityState.val !== item.queuePriority) {
             task.queuePriorityState.val = item.queuePriority
         }
+        const nextHeld = item.status === 'waiting' && Boolean(item.queueHeld)
+        if (task.queueHeldState.val !== nextHeld) task.queueHeldState.val = nextHeld
         return { speed, downloading }
     }
 
@@ -432,6 +438,8 @@ export class TaskRoute {
                     if (typeof item.queuePriority === 'number' && existing.queuePriorityState.val !== item.queuePriority) {
                         existing.queuePriorityState.val = item.queuePriority
                     }
+                    const nextHeld = item.status === 'waiting' && Boolean(item.queueHeld)
+                    if (existing.queueHeldState.val !== nextHeld) existing.queueHeldState.val = nextHeld
                     updatedList.push(existing)
                 } else {
                     const created = this.make(item)
@@ -1198,7 +1206,7 @@ export class TaskRoute {
 
     TaskItem(task: ViewTask) {
         const downloading = () => task.state.val === 'running' && isDownloadPhase(task.phase.val)
-        const status = () => ({ waiting: '等待下载', running: task.step.val + (task.known.val ? ` ${task.progress.val.toFixed(0)}%` : ''), done: '已完成', error: '下载失败', canceled: '已取消' })[task.state.val]
+        const status = () => ({ waiting: task.queueHeldState.val ? '已暂缓' : '等待下载', running: task.step.val + (task.known.val ? ` ${task.progress.val.toFixed(0)}%` : ''), done: '已完成', error: '下载失败', canceled: '已取消' })[task.state.val]
         const ext = task.outputExt || (task.downloadType === 'audio' ? '.m4a' : '.mp4')
         const open = () => {
             if (task.state.val === 'done') {
@@ -1295,6 +1303,12 @@ export class TaskRoute {
                         : '',
                     () => {
                         if (task.state.val !== 'waiting' || task.deliveryMode === 'direct') return ''
+                        if (task.queueHeldState.val) {
+                            return span({
+                                class: 'queue-order-badge is-held',
+                                'data-queue-held': 'true',
+                            }, '已暂缓排队（不占槽）')
+                        }
                         const pos = task.queuePositionState.val
                         const prio = task.queuePriorityState.val
                         const isTopPrio = prio > 0 && pos === 1
@@ -1313,14 +1327,46 @@ export class TaskRoute {
                 ),
                 () => {
                     if (task.state.val !== 'waiting' || task.deliveryMode === 'direct') return ''
+                    const held = task.queueHeldState.val
                     const isTopPrio = task.queuePriorityState.val > 0 && task.queuePositionState.val === 1
+                    if (held) {
+                        return div({ class: 'task-queue-actions' },
+                            button({
+                                class: 'btn btn-primary btn-sm task-resume-btn',
+                                type: 'button',
+                                disabled: () => task.holdBusy.val || task.busy.val,
+                                onclick: async () => {
+                                    if (task.holdBusy.val || task.busy.val) return
+                                    task.holdBusy.val = true
+                                    try {
+                                        const res = await resumeTask(task.id)
+                                        if (res.data) {
+                                            task.queueHeldState.val = res.data.queueHeld
+                                            task.queuePositionState.val = res.data.queuePosition
+                                        }
+                                        await this.reconcileInPlace()
+                                        notify(res.message || '已恢复排队')
+                                    } catch (err) {
+                                        if (isUnauthorizedError(err)) {
+                                            this.syncState.val = 'unauthorized'
+                                            this.syncMessage.val = '当前局域网会话已过期（401），请重新接入工作台。'
+                                        } else {
+                                            this.error.val = err instanceof Error ? err.message : '恢复排队失败，请重试'
+                                        }
+                                    } finally {
+                                        task.holdBusy.val = false
+                                    }
+                                },
+                            }, () => task.holdBusy.val ? '恢复中…' : '恢复排队'),
+                        )
+                    }
                     return div({ class: 'task-queue-actions' },
                         button({
                             class: `btn btn-sm task-prioritize-btn ${isTopPrio ? 'btn-secondary is-top' : 'btn-secondary'}`,
                             type: 'button',
-                            disabled: () => task.prioritizing.val || task.busy.val || isTopPrio,
+                            disabled: () => task.prioritizing.val || task.holdBusy.val || task.busy.val || isTopPrio,
                             onclick: async () => {
-                                if (task.prioritizing.val || task.busy.val || (task.queuePriorityState.val > 0 && task.queuePositionState.val === 1)) return
+                                if (task.prioritizing.val || task.holdBusy.val || task.busy.val || (task.queuePriorityState.val > 0 && task.queuePositionState.val === 1)) return
                                 task.prioritizing.val = true
                                 try {
                                     const res = await prioritizeTask(task.id)
@@ -1342,6 +1388,33 @@ export class TaskRoute {
                                 }
                             },
                         }, () => task.prioritizing.val ? '调整中…' : isTopPrio ? '已是下一项优先' : '下一项优先'),
+                        button({
+                            class: 'btn btn-secondary btn-sm task-hold-btn',
+                            type: 'button',
+                            disabled: () => task.holdBusy.val || task.prioritizing.val || task.busy.val,
+                            onclick: async () => {
+                                if (task.holdBusy.val || task.prioritizing.val || task.busy.val) return
+                                task.holdBusy.val = true
+                                try {
+                                    const res = await holdTask(task.id)
+                                    if (res.data) {
+                                        task.queueHeldState.val = res.data.queueHeld
+                                        task.queuePositionState.val = res.data.queuePosition
+                                    }
+                                    await this.reconcileInPlace()
+                                    notify(res.message || '已暂缓排队')
+                                } catch (err) {
+                                    if (isUnauthorizedError(err)) {
+                                        this.syncState.val = 'unauthorized'
+                                        this.syncMessage.val = '当前局域网会话已过期（401），请重新接入工作台。'
+                                    } else {
+                                        this.error.val = err instanceof Error ? err.message : '暂缓排队失败，请重试'
+                                    }
+                                } finally {
+                                    task.holdBusy.val = false
+                                }
+                            },
+                        }, () => task.holdBusy.val ? '暂缓中…' : '暂缓排队'),
                     )
                 },
                 () => {

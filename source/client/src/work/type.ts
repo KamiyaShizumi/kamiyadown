@@ -282,6 +282,7 @@ export type TaskInitData = {
     stageRequiredBytes?: number
     queuePriority?: number
     queuePosition?: number
+    queueHeld?: boolean
     estimatedBytes?: number
     knownBytes?: number
     duration: number

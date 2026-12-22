@@ -53,6 +53,7 @@ type TaskInitOption struct {
 	StageRequiredBytes int64              `json:"stageRequiredBytes,omitempty"` // reserved peak bytes
 	QueuePriority      int64              `json:"queuePriority,omitempty"`      // higher runs next; 0 = FIFO
 	QueuePosition      int                `json:"queuePosition,omitempty"`      // live 1-based waiting position (relative to visible owner)
+	QueueHeld          bool               `json:"queueHeld,omitempty"`          // live held flag (waiting only, never holds a slot)
 	EstimatedBytes     int64              `json:"estimatedBytes,omitempty"`     // createTask input only
 	KnownBytes         int64              `json:"knownBytes,omitempty"`         // createTask input only
 	OwnerSession       string             `json:"ownerSession,omitempty"`
