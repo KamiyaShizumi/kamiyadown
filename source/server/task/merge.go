@@ -11,8 +11,58 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+const (
+	minMoovFaststartInputBytes int64 = 2 * 1024 * 1024
+	minMoovReservationBytes    int64 = 32 * 1024
+	maxMoovReservationBytes    int64 = 4 * 1024 * 1024
+)
+
+var (
+	forceMP4FaststartForTest   atomic.Bool
+	testMP4MoovReserveOverride atomic.Int64 // >0 overrides reservation in tests (e.g. tiny value to exercise fallback)
+)
+
+// estimateMP4MoovReservation returns a bounded single-pass MP4 -moov_size reservation
+// capped at both 1.0% of total input size and 4 MiB, or 0 to use +faststart.
+func estimateMP4MoovReservation(inputBytes int64, durationSec int) int64 {
+	if inputBytes < minMoovFaststartInputBytes {
+		return 0
+	}
+	est := int64(64 * 1024)
+	if durationSec > 0 {
+		byDur := int64(durationSec)*2048 + 32*1024
+		if byDur > est {
+			est = byDur
+		}
+	}
+	relCap := inputBytes / 100 // strictly <= 1.0% relative overhead
+	if est > relCap {
+		est = relCap
+	}
+	if est > maxMoovReservationBytes {
+		est = maxMoovReservationBytes
+	}
+	if est < minMoovReservationBytes {
+		return 0
+	}
+	return est
+}
+
+func sumInputFileBytes(inputs []string) int64 {
+	var total int64
+	for _, p := range inputs {
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() || info.Size() <= 0 {
+			return 0
+		}
+		total += info.Size()
+	}
+	return total
+}
 
 type tailBuffer struct{ data []byte }
 
@@ -71,90 +121,127 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 	tempPath := temporary.Name()
 	temporary.Close()
 	defer os.Remove(tempPath)
-	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y"}
-	for _, path := range inputs {
-		args = append(args, "-i", path)
+	isMP4 := ext != ".mkv" && ext != ".flac"
+	var moovReserve int64
+	if isMP4 && !forceMP4FaststartForTest.Load() {
+		if ov := testMP4MoovReserveOverride.Load(); ov > 0 {
+			moovReserve = ov
+		} else {
+			moovReserve = estimateMP4MoovReservation(sumInputFileBytes(inputs), t.Duration)
+		}
 	}
+
 	hasEmbeddedASS := danmakuASS != "" && ext == ".mkv"
-	if hasEmbeddedASS {
-		args = append(args, "-i", danmakuASS)
-	}
-	switch ext {
-	case ".mkv":
-		for i := range inputs {
-			args = append(args, "-map", strconv.Itoa(i))
+	runFFmpegMux := func(targetPath string, moovSize int64) error {
+		args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y"}
+		for _, path := range inputs {
+			args = append(args, "-i", path)
 		}
 		if hasEmbeddedASS {
-			args = append(args, "-map", strconv.Itoa(len(inputs))+":0")
+			args = append(args, "-i", danmakuASS)
 		}
-		args = append(args, "-map_metadata", "-1", "-c", "copy")
-		if hasEmbeddedASS {
-			args = append(args,
-				"-c:s", "ass",
-				"-metadata:s:s:0", "language=chi",
-				"-metadata:s:s:0", "title=danmaku",
-				"-disposition:s:0", "default",
-			)
+		switch ext {
+		case ".mkv":
+			for i := range inputs {
+				args = append(args, "-map", strconv.Itoa(i))
+			}
+			if hasEmbeddedASS {
+				args = append(args, "-map", strconv.Itoa(len(inputs))+":0")
+			}
+			args = append(args, "-map_metadata", "-1", "-c", "copy")
+			if hasEmbeddedASS {
+				args = append(args,
+					"-c:s", "ass",
+					"-metadata:s:s:0", "language=chi",
+					"-metadata:s:s:0", "title=danmaku",
+					"-disposition:s:0", "default",
+				)
+			}
+			args = append(args, "-avoid_negative_ts", "make_zero",
+				"-metadata", "description="+t.Bvid, "-metadata", "artist="+t.Owner,
+				"-progress", "pipe:1", "-f", "matroska", targetPath)
+		case ".flac":
+			args = append(args, "-map", "0:a:0", "-map_metadata", "-1", "-c", "copy",
+				"-metadata", "description="+t.Bvid, "-metadata", "artist="+t.Owner,
+				"-progress", "pipe:1", "-f", "flac", targetPath)
+		default:
+			for i := range inputs {
+				args = append(args, "-map", strconv.Itoa(i))
+			}
+			args = append(args, "-map_metadata", "-1", "-c", "copy", "-avoid_negative_ts", "make_zero")
+			if moovSize > 0 {
+				args = append(args, "-moov_size", strconv.FormatInt(moovSize, 10))
+			} else {
+				args = append(args, "-movflags", "+faststart")
+			}
+			args = append(args, "-strict", "unofficial",
+				"-metadata", "description="+t.Bvid, "-metadata", "artist="+t.Owner,
+				"-progress", "pipe:1", "-f", "mp4", targetPath)
 		}
-		args = append(args, "-avoid_negative_ts", "make_zero",
-			"-metadata", "description="+t.Bvid, "-metadata", "artist="+t.Owner,
-			"-progress", "pipe:1", "-f", "matroska", tempPath)
-	case ".flac":
-		args = append(args, "-map", "0:a:0", "-map_metadata", "-1", "-c", "copy",
-			"-metadata", "description="+t.Bvid, "-metadata", "artist="+t.Owner,
-			"-progress", "pipe:1", "-f", "flac", tempPath)
-	default:
-		for i := range inputs {
-			args = append(args, "-map", strconv.Itoa(i))
+		command := util.CommandContext(t.context(), ffmpeg, args...)
+		var stderr tailBuffer
+		command.Stderr = &stderr
+		stdout, pipeErr := command.StdoutPipe()
+		if pipeErr != nil {
+			return pipeErr
 		}
-		args = append(args, "-map_metadata", "-1", "-c", "copy", "-avoid_negative_ts", "make_zero",
-			"-movflags", "+faststart", "-strict", "unofficial",
-			"-metadata", "description="+t.Bvid, "-metadata", "artist="+t.Owner,
-			"-progress", "pipe:1", "-f", "mp4", tempPath)
-	}
-	command := util.CommandContext(t.context(), ffmpeg, args...)
-	var stderr tailBuffer
-	command.Stderr = &stderr
-	stdout, err := command.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	if err = command.Start(); err != nil {
-		return err
-	}
-	scanner := bufio.NewScanner(stdout)
-	var lastSpeed, lastOutTime string
-	var lastReport time.Time
-	for scanner.Scan() {
-		line := scanner.Text()
-		if v, ok := strings.CutPrefix(line, "speed="); ok {
-			lastSpeed = strings.TrimSpace(v)
-			continue
+		if startErr := command.Start(); startErr != nil {
+			return startErr
 		}
-		if v, ok := strings.CutPrefix(line, "out_time="); ok {
-			lastOutTime = strings.TrimSpace(v)
-			continue
-		}
-		if value, found := strings.CutPrefix(line, "out_time_us="); found {
-			if microseconds, parseErr := strconv.ParseInt(value, 10, 64); parseErr == nil {
-				now := time.Now()
-				if lastReport.IsZero() || now.Sub(lastReport) >= 100*time.Millisecond {
-					t.reportMerge(finitePercent(microseconds, int64(t.Duration)*1000000), lastSpeed, lastOutTime)
-					lastReport = now
+		scanner := bufio.NewScanner(stdout)
+		var lastSpeed, lastOutTime string
+		var lastReport time.Time
+		for scanner.Scan() {
+			line := scanner.Text()
+			if v, ok := strings.CutPrefix(line, "speed="); ok {
+				lastSpeed = strings.TrimSpace(v)
+				continue
+			}
+			if v, ok := strings.CutPrefix(line, "out_time="); ok {
+				lastOutTime = strings.TrimSpace(v)
+				continue
+			}
+			if value, found := strings.CutPrefix(line, "out_time_us="); found {
+				if microseconds, parseErr := strconv.ParseInt(value, 10, 64); parseErr == nil {
+					now := time.Now()
+					if lastReport.IsZero() || now.Sub(lastReport) >= 100*time.Millisecond {
+						t.reportMerge(finitePercent(microseconds, int64(t.Duration)*1000000), lastSpeed, lastOutTime)
+						lastReport = now
+					}
 				}
 			}
 		}
+		scanErr := scanner.Err()
+		if scanErr != nil {
+			command.Process.Kill()
+		}
+		waitErr := command.Wait()
+		if scanErr != nil {
+			return scanErr
+		}
+		if waitErr != nil {
+			return fmt.Errorf("媒体处理失败：%w，%s", waitErr, strings.TrimSpace(string(stderr.data)))
+		}
+		return nil
 	}
-	scanErr := scanner.Err()
-	if scanErr != nil {
-		command.Process.Kill()
-	}
-	waitErr := command.Wait()
-	if scanErr != nil {
-		return scanErr
-	}
-	if waitErr != nil {
-		return fmt.Errorf("媒体处理失败：%w，%s", waitErr, strings.TrimSpace(string(stderr.data)))
+
+	if err = runFFmpegMux(tempPath, moovReserve); err != nil {
+		// Safe automatic fallback: if single-pass -moov_size failed (e.g. reservation too small)
+		// and caller did not cancel, retry once with standard -movflags +faststart.
+		if isMP4 && moovReserve > 0 && t.context().Err() == nil {
+			_ = os.Remove(tempPath)
+			fbTmp, ferr := os.CreateTemp(filepath.Dir(output), ".kamiyadown-merge-*"+filepath.Ext(output))
+			if ferr != nil {
+				return err
+			}
+			tempPath = fbTmp.Name()
+			fbTmp.Close()
+			if err = runFFmpegMux(tempPath, 0); err != nil {
+				return err
+			}
+		} else {
+			return err
+		}
 	}
 	if ctxErr := t.context().Err(); ctxErr != nil {
 		return ctxErr
