@@ -25,6 +25,13 @@ import {
     TransferOverview,
 } from './overview'
 import {
+    CreateTaskResponseData,
+    formatRetryTargetStatus,
+    parseSingleRetryReceipt,
+    resolveTrackedRetryChild,
+    SingleRetryReceipt,
+} from './retryReceipt'
+import {
     buildRetryTaskInit,
     formatRetrySummary,
     planFailedTaskRetries,
@@ -75,6 +82,12 @@ type ViewTask = TaskInDB & {
     queueHeldState: State<boolean>
     prioritizing: State<boolean>
     holdBusy: State<boolean>
+    retryChildIdState: State<number>
+    retryChildStatusState: State<string>
+    retryChildStageStatusState: State<string>
+    retryReceipt: State<SingleRetryReceipt | null>
+    retryJumpNotice: State<string>
+    retryJumpFilteredOut: State<boolean>
 }
 
 type Filter = 'all' | 'active' | 'done' | 'error' | 'canceled'
@@ -309,6 +322,12 @@ export class TaskRoute {
             queueHeldState: van.state(task.status === 'waiting' && Boolean(task.queueHeld)),
             prioritizing: van.state(false),
             holdBusy: van.state(false),
+            retryChildIdState: van.state(task.retryChildId || 0),
+            retryChildStatusState: van.state(task.retryChildStatus || ''),
+            retryChildStageStatusState: van.state(task.retryChildStageStatus || ''),
+            retryReceipt: van.state<SingleRetryReceipt | null>(null),
+            retryJumpNotice: van.state(''),
+            retryJumpFilteredOut: van.state(false),
         }
     }
 
@@ -447,6 +466,16 @@ export class TaskRoute {
                     }
                     const nextHeld = item.status === 'waiting' && Boolean(item.queueHeld)
                     if (existing.queueHeldState.val !== nextHeld) existing.queueHeldState.val = nextHeld
+                    const nextRetryChildId = item.retryChildId || 0
+                    if (nextRetryChildId > 0 && existing.retryChildIdState.val !== nextRetryChildId) {
+                        existing.retryChildIdState.val = nextRetryChildId
+                    }
+                    if (item.retryChildStatus !== undefined && existing.retryChildStatusState.val !== item.retryChildStatus) {
+                        existing.retryChildStatusState.val = item.retryChildStatus
+                    }
+                    if (item.retryChildStageStatus !== undefined && existing.retryChildStageStatusState.val !== item.retryChildStageStatus) {
+                        existing.retryChildStageStatusState.val = item.retryChildStageStatus
+                    }
                     updatedList.push(existing)
                 } else {
                     const created = this.make(item)
@@ -985,14 +1014,129 @@ export class TaskRoute {
         }
     }
 
+    private getTrackedRetry(task: ViewTask) {
+        return resolveTrackedRetryChild(
+            {
+                id: task.id,
+                retryChildId: task.retryChildIdState.val,
+                retryChildStatus: task.retryChildStatusState.val,
+                retryChildStageStatus: task.retryChildStageStatusState.val,
+            },
+            this.tasks.val.map(t => ({
+                id: t.id,
+                retryOf: t.retryOf,
+                status: t.state.val,
+                stageStatus: t.stageStatusState.val,
+            })),
+            task.retryReceipt.val,
+        )
+    }
+
+    private isSingleRetryDisabled(task: ViewTask) {
+        if (task.busy.val) return true
+        if (this.retriedSourceIds.has(task.id)) return true
+        return Boolean(this.getTrackedRetry(task))
+    }
+
+    private jumpToRetryTarget(sourceTask: ViewTask, targetId: number, clearFilter = false) {
+        sourceTask.retryJumpNotice.val = ''
+        sourceTask.retryJumpFilteredOut.val = false
+        const target = this.taskMap.get(targetId)
+        if (!target) {
+            sourceTask.retryJumpNotice.val = this.hasMore.val
+                ? `重试任务 #${targetId} 不在当前已加载页，请点击底部「加载更多记录」后再查看。`
+                : `未在当前会话已加载列表中找到重试任务 #${targetId}（可能已被删除或不在当前页）。`
+            return
+        }
+        if (!this.visibleTasks.val.has(target)) {
+            if (!clearFilter) {
+                sourceTask.retryJumpFilteredOut.val = true
+                sourceTask.retryJumpNotice.val = `重试任务 #${targetId} 已被当前筛选或搜索条件隐藏。`
+                return
+            }
+            this.filter.val = 'all'
+            this.query.val = ''
+        }
+        this.highlightedTaskId.val = targetId
+        clearTimeout(this.highlightTimer)
+        this.highlightTimer = setTimeout(() => {
+            if (this.highlightedTaskId.val === targetId) this.highlightedTaskId.val = null
+        }, 4000)
+        requestAnimationFrame(() => {
+            const el = this.element.querySelector(`[data-task-id="${targetId}"]`) as HTMLElement | null
+            if (!el) return
+            const reduce = typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+            el.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth', block: 'center' })
+            const actionBtn = el.querySelector('.lan-save-local-btn, .task-switch-direct-btn, .task-retry-one-btn, .task-title:not(:disabled), .task-expand-btn') as HTMLElement | null
+            actionBtn?.focus({ preventScroll: true })
+        })
+    }
+
+    private RetryTrackerPanel(task: ViewTask) {
+        return () => {
+            const receipt = task.retryReceipt.val
+            const tracked = this.getTrackedRetry(task)
+            const notice = task.retryJumpNotice.val
+            const filteredOut = task.retryJumpFilteredOut.val
+            if (!receipt && !tracked && !notice) return ''
+            const kind = receipt?.kind || (tracked?.status === 'done' ? 'existing_done' : 'existing_retry')
+            const targetId = tracked?.targetTaskId || receipt?.targetTaskId || 0
+            const statusText = tracked
+                ? formatRetryTargetStatus(tracked.status, tracked.stageStatus)
+                : receipt?.targetStatus
+                    ? formatRetryTargetStatus(receipt.targetStatus, receipt.targetStageStatus)
+                    : ''
+            return div({ class: 'task-retry-tracker', 'data-retry-kind': kind },
+                receipt ? div({ class: `task-retry-receipt is-${receipt.kind}`, role: 'status' },
+                    p({ class: 'task-retry-receipt-head' }, receipt.headline),
+                    receipt.detail ? p({ class: 'task-retry-receipt-detail' }, receipt.detail) : '',
+                ) : '',
+                tracked ? div({ class: 'task-retry-followup' },
+                    span({ class: 'task-retry-followup-text' },
+                        `已追踪到重试任务 #${tracked.targetTaskId}${statusText ? ` · ${statusText}` : ''}${!tracked.inLoadedList ? '（不在当前已加载页）' : ''}`,
+                    ),
+                    button({
+                        class: 'btn btn-secondary btn-sm task-view-retry-btn',
+                        type: 'button',
+                        onclick: () => this.jumpToRetryTarget(task, tracked.targetTaskId, false),
+                    }, '查看重试任务'),
+                ) : '',
+                notice ? div({ class: 'task-retry-jump-notice', role: 'status' },
+                    span(notice),
+                    filteredOut && targetId > 0 ? button({
+                        class: 'btn btn-link btn-sm task-clear-filter-jump-btn',
+                        type: 'button',
+                        onclick: () => this.jumpToRetryTarget(task, targetId, true),
+                    }, '清除筛选并定位') : '',
+                ) : '',
+            )
+        }
+    }
+
     private async retrySingleTask(task: ViewTask, overrideDeliveryMode?: 'staged' | 'direct' | 'local') {
-        if (task.busy.val || this.retriedSourceIds.has(task.id)) return
+        if (task.busy.val) return
+        const existingTracked = this.getTrackedRetry(task)
+        if (existingTracked) {
+            task.retryReceipt.val = {
+                kind: existingTracked.status === 'done' ? 'existing_done' : 'existing_retry',
+                headline: existingTracked.status === 'done' ? '已有同类已完成任务，无需重复下载' : '已有重试任务，未重复新建',
+                detail: `已追踪到任务 #${existingTracked.targetTaskId}（当前状态：${formatRetryTargetStatus(existingTracked.status, existingTracked.stageStatus)}），未重复提交。`,
+                targetTaskId: existingTracked.targetTaskId,
+                targetStatus: existingTracked.status,
+                targetStageStatus: existingTracked.stageStatus,
+            }
+            this.retriedSourceIds.add(task.id)
+            notify(task.retryReceipt.val.headline)
+            return
+        }
         const issues = validateRetrySource(task)
         if (issues.length > 0) {
             this.error.val = `无法重试“${task.title}”：${issues.join('、')}`
             return
         }
         task.busy.val = true
+        task.retryJumpNotice.val = ''
+        task.retryJumpFilteredOut.val = false
         this.error.val = ''
         const controller = new AbortController()
         this.retryControllers.push(controller)
@@ -1003,12 +1147,38 @@ export class TaskRoute {
                 this.error.val = `无法重试“${task.title}”：${built.reason}`
                 return
             }
-            await createTask([built.init])
-            this.retriedSourceIds.add(task.id)
-            notify(overrideDeliveryMode === 'staged' ? '已改选「主机暂存」重新加入队列' : '已重新加入下载队列')
-            await this.load()
+            const res = await createTask([built.init])
+            const receipt = parseSingleRetryReceipt(
+                task.id,
+                (res.data || null) as CreateTaskResponseData,
+                overrideDeliveryMode,
+            )
+            task.retryReceipt.val = receipt
+            if (receipt.kind === 'created' || receipt.kind === 'existing_retry' || receipt.kind === 'existing_done') {
+                this.retriedSourceIds.add(task.id)
+            }
+            if (receipt.targetTaskId && receipt.targetTaskId > 0) {
+                task.retryChildIdState.val = receipt.targetTaskId
+                if (receipt.targetStatus) task.retryChildStatusState.val = receipt.targetStatus
+                if (receipt.targetStageStatus !== undefined) task.retryChildStageStatusState.val = receipt.targetStageStatus
+            }
+            notify(receipt.headline)
+            await this.reconcileInPlace()
         } catch (err) {
-            this.error.val = err instanceof Error ? err.message : '重试失败，请稍后重试'
+            const errMsg = err instanceof Error ? err.message : ''
+            task.retryReceipt.val = {
+                kind: 'uncertain',
+                headline: '无法确认重试是否已新建',
+                detail: errMsg
+                    ? `请求未收到完整回执（${errMsg}）。正在核对列表；若未出现重试任务可再次尝试（服务端会自动去重，不会重复拉取）。`
+                    : '请求中断或超时，未收到服务端回执。正在核对列表；若未出现重试任务可再次尝试（服务端会自动去重）。',
+            }
+            notify('未收到服务端回执，正在核对列表')
+            try {
+                await this.reconcileInPlace()
+            } catch {
+                // Keep honest uncertain receipt if follow-up reconcile also fails.
+            }
         } finally {
             task.busy.val = false
             this.retryControllers = this.retryControllers.filter(c => c !== controller)
@@ -1530,16 +1700,17 @@ export class TaskRoute {
                                 button({
                                     class: 'btn btn-primary btn-sm task-switch-staged-btn',
                                     type: 'button',
-                                    disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                    disabled: () => this.isSingleRetryDisabled(task),
                                     onclick: () => this.retrySingleTask(task, 'staged'),
                                 }, '改选主机暂存重新下载'),
                                 button({
                                     class: 'btn btn-secondary btn-sm task-retry-one-btn',
                                     type: 'button',
-                                    disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                    disabled: () => this.isSingleRetryDisabled(task),
                                     onclick: () => this.retrySingleTask(task, 'direct'),
                                 }, '重试直传'),
                             ),
+                            this.RetryTrackerPanel(task),
                         )
                     }
                     if (task.deliveryMode === 'staged' && (st === 'expired' || st === 'cleaned')) {
@@ -1572,19 +1743,20 @@ export class TaskRoute {
                                     button({
                                         class: 'btn btn-secondary btn-sm task-retry-one-btn',
                                         type: 'button',
-                                        disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                        disabled: () => this.isSingleRetryDisabled(task),
                                         onclick: () => this.retrySingleTask(task, 'staged'),
                                     }, '重新尝试暂存'),
                                     directChk.ok ? button({
                                         class: 'btn btn-primary btn-sm task-switch-direct-btn',
                                         type: 'button',
-                                        disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                        disabled: () => this.isSingleRetryDisabled(task),
                                         onclick: () => this.retrySingleTask(task, 'direct'),
                                     }, '改选直传下载') : a({
                                         class: 'btn btn-secondary btn-sm',
                                         href: `#/work/bv/${task.bvid}`,
                                     }, '重新解析调整选项'),
                                 ),
+                                this.RetryTrackerPanel(task),
                             )
                         }
                         return div({ class: 'task-next-step', role: 'alert' },
@@ -1594,10 +1766,11 @@ export class TaskRoute {
                                 button({
                                     class: 'btn btn-secondary btn-sm task-retry-one-btn',
                                     type: 'button',
-                                    disabled: () => task.busy.val || this.retriedSourceIds.has(task.id),
+                                    disabled: () => this.isSingleRetryDisabled(task),
                                     onclick: () => this.retrySingleTask(task),
                                 }, '重试此项'),
                             ),
+                            this.RetryTrackerPanel(task),
                         )
                     }
                     return ''

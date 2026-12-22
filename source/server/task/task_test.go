@@ -1108,4 +1108,26 @@ func TestCheckRetryAllowedAndEndToEndSyntheticRetry(t *testing.T) {
 	if res, err := CheckRetryAllowed(db, retryOpt); err != nil || res != RetrySkipDuplicate {
 		t.Fatalf("expected RetrySkipDuplicate after retry created, got res=%v err=%v", res, err)
 	}
+	// Detailed retry check must point at exact child ID & status
+	detail, err := CheckRetryDetail(db, retryOpt, "", false)
+	if err != nil || detail.Result != RetrySkipDuplicate || detail.Reason != "existing_retry" || detail.TargetTaskID != retryTask.ID || detail.TargetStatus != "done" {
+		t.Fatalf("unexpected existing_retry detail: err=%v detail=%+v", err, detail)
+	}
+	// Cross-session owner mismatch must not leak other session's task
+	otherDetail, err := CheckRetryDetail(db, retryOpt, "sess-other", true)
+	if err != nil || otherDetail.Result != RetrySkipNonError || otherDetail.Reason != "owner_mismatch" || otherDetail.TargetTaskID != 0 {
+		t.Fatalf("expected owner_mismatch without targetTaskId, got err=%v detail=%+v", err, otherDetail)
+	}
+	// ApplyRetryFollowups annotates failed parent strictly for matching owner
+	origCopy := orig.TaskInDB
+	origCopy.Status = "error"
+	list := []TaskInDB{origCopy}
+	ApplyRetryFollowups(db, list, "sess-other", true)
+	if list[0].RetryChildID != 0 {
+		t.Fatalf("cross-session ApplyRetryFollowups leaked child ID %d", list[0].RetryChildID)
+	}
+	ApplyRetryFollowups(db, list, "", false)
+	if list[0].RetryChildID != retryTask.ID || list[0].RetryChildStatus != "done" {
+		t.Fatalf("expected RetryChildID=%d done, got %d %s", retryTask.ID, list[0].RetryChildID, list[0].RetryChildStatus)
+	}
 }

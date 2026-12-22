@@ -42,8 +42,11 @@ type TaskInitOption struct {
 	VideoWidth      int                `json:"videoWidth,omitempty"`
 	VideoHeight     int                `json:"videoHeight,omitempty"`
 	Epid            int                `json:"epid,omitempty"`
-	RetryOf         int64              `json:"retryOf,omitempty"`
-	DeliveryMode       string             `json:"deliveryMode,omitempty"` // "" / "local" | "direct" | "staged"
+	RetryOf               int64              `json:"retryOf,omitempty"`
+	RetryChildID          int64              `json:"retryChildId,omitempty"`
+	RetryChildStatus      string             `json:"retryChildStatus,omitempty"`
+	RetryChildStageStatus string             `json:"retryChildStageStatus,omitempty"`
+	DeliveryMode          string             `json:"deliveryMode,omitempty"` // "" / "local" | "direct" | "staged"
 	DirectBufferTier   string             `json:"directBufferTier,omitempty"`
 	StageStatus        string             `json:"stageStatus,omitempty"`
 	StageExpiresAt     string             `json:"stageExpiresAt,omitempty"`
@@ -442,61 +445,207 @@ const (
 	RetrySkipNonError
 )
 
-// CheckRetryAllowed ensures only failed ("error") tasks are retried and prevents duplicate retries.
-func CheckRetryAllowed(db *sql.DB, item TaskInDB) (RetryCheckResult, error) {
+type RetryCheckDetail struct {
+	Result            RetryCheckResult
+	Reason            string // allowed | existing_retry | existing_active | existing_done | non_error | not_found | owner_mismatch
+	TargetTaskID      int64
+	TargetStatus      string
+	TargetStageStatus string
+}
+
+// CheckRetryDetail ensures only failed ("error") tasks owned by the caller are retried
+// and returns the real server-side follow-up target without leaking cross-session tasks.
+func CheckRetryDetail(db *sql.DB, item TaskInDB, ownerSession string, restrictOwner bool) (RetryCheckDetail, error) {
 	if item.RetryOf <= 0 {
-		return RetryAllowed, nil
+		return RetryCheckDetail{Result: RetryAllowed, Reason: "allowed"}, nil
 	}
 	src, err := GetTask(db, int(item.RetryOf))
 	if err == sql.ErrNoRows {
-		return RetrySkipNonError, nil
+		return RetryCheckDetail{Result: RetrySkipNonError, Reason: "not_found"}, nil
 	}
 	if err != nil {
-		return RetrySkipNonError, err
+		return RetryCheckDetail{Result: RetrySkipNonError, Reason: "non_error"}, err
+	}
+	if restrictOwner && src.OwnerSession != ownerSession {
+		return RetryCheckDetail{Result: RetrySkipNonError, Reason: "owner_mismatch"}, nil
 	}
 	if src.Status != "error" {
-		return RetrySkipNonError, nil
+		return RetryCheckDetail{Result: RetrySkipNonError, Reason: "non_error", TargetStatus: string(src.Status)}, nil
 	}
-	var count int
-	err = db.QueryRow(`SELECT COUNT(*) FROM task WHERE retry_of = ?`, item.RetryOf).Scan(&count)
-	if err != nil && !strings.Contains(err.Error(), "no such column") {
-		return RetrySkipDuplicate, err
+
+	var childID int64
+	var childStatus, childStageStatus string
+	if restrictOwner {
+		err = db.QueryRow(`SELECT id, status, COALESCE(stage_status, '') FROM task WHERE retry_of = ? AND owner_session = ? ORDER BY id DESC LIMIT 1`, item.RetryOf, ownerSession).Scan(&childID, &childStatus, &childStageStatus)
+		if err != nil && strings.Contains(err.Error(), "no such column") {
+			err = db.QueryRow(`SELECT id, status, '' FROM task WHERE retry_of = ? AND owner_session = ? ORDER BY id DESC LIMIT 1`, item.RetryOf, ownerSession).Scan(&childID, &childStatus, &childStageStatus)
+		}
+	} else {
+		err = db.QueryRow(`SELECT id, status, COALESCE(stage_status, '') FROM task WHERE retry_of = ? ORDER BY id DESC LIMIT 1`, item.RetryOf).Scan(&childID, &childStatus, &childStageStatus)
+		if err != nil && strings.Contains(err.Error(), "no such column") {
+			err = db.QueryRow(`SELECT id, status, '' FROM task WHERE retry_of = ? ORDER BY id DESC LIMIT 1`, item.RetryOf).Scan(&childID, &childStatus, &childStageStatus)
+		}
 	}
-	if err == nil && count > 0 {
-		return RetrySkipDuplicate, nil
+	if err == nil && childID > 0 {
+		if liveSt, liveStage, ok := overlayLiveTaskState(childID, ownerSession, restrictOwner); ok {
+			childStatus = liveSt
+			if liveStage != "" {
+				childStageStatus = liveStage
+			}
+		}
+		return RetryCheckDetail{
+			Result:            RetrySkipDuplicate,
+			Reason:            "existing_retry",
+			TargetTaskID:      childID,
+			TargetStatus:      childStatus,
+			TargetStageStatus: childStageStatus,
+		}, nil
+	}
+	if err != nil && err != sql.ErrNoRows && !strings.Contains(err.Error(), "no such column") {
+		return RetryCheckDetail{Result: RetrySkipDuplicate, Reason: "existing_retry"}, err
 	}
 
 	key := item.RetryKey()
-	if HasActiveRetryKey(key) {
-		return RetrySkipDuplicate, nil
+	if actID, actSt, actStage, ok := FindActiveRetryKey(key, ownerSession, restrictOwner); ok {
+		return RetryCheckDetail{
+			Result:            RetrySkipDuplicate,
+			Reason:            "existing_active",
+			TargetTaskID:      actID,
+			TargetStatus:      actSt,
+			TargetStageStatus: actStage,
+		}, nil
 	}
-	rows, err := db.Query(`SELECT bvid, cid, format, download_type, COALESCE(output_ext,''), COALESCE(include_danmaku,0) FROM task WHERE bvid = ? AND cid = ? AND format = ? AND status IN ('waiting', 'running', 'done')`,
-		item.Bvid, item.Cid, item.Format,
-	)
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		rows, err = db.Query(`SELECT bvid, cid, format, download_type, '', 0 FROM task WHERE bvid = ? AND cid = ? AND format = ? AND status IN ('waiting', 'running', 'done')`,
+
+	var rows *sql.Rows
+	if restrictOwner {
+		rows, err = db.Query(`SELECT id, status, COALESCE(stage_status,''), bvid, cid, format, download_type, COALESCE(output_ext,''), COALESCE(include_danmaku,0) FROM task WHERE bvid = ? AND cid = ? AND format = ? AND owner_session = ? AND status IN ('waiting', 'running', 'done') ORDER BY id DESC`,
+			item.Bvid, item.Cid, item.Format, ownerSession,
+		)
+		if err != nil && strings.Contains(err.Error(), "no such column") {
+			rows, err = db.Query(`SELECT id, status, '', bvid, cid, format, download_type, '', 0 FROM task WHERE bvid = ? AND cid = ? AND format = ? AND owner_session = ? AND status IN ('waiting', 'running', 'done') ORDER BY id DESC`,
+				item.Bvid, item.Cid, item.Format, ownerSession,
+			)
+		}
+	} else {
+		rows, err = db.Query(`SELECT id, status, COALESCE(stage_status,''), bvid, cid, format, download_type, COALESCE(output_ext,''), COALESCE(include_danmaku,0) FROM task WHERE bvid = ? AND cid = ? AND format = ? AND status IN ('waiting', 'running', 'done') ORDER BY id DESC`,
 			item.Bvid, item.Cid, item.Format,
 		)
+		if err != nil && strings.Contains(err.Error(), "no such column") {
+			rows, err = db.Query(`SELECT id, status, '', bvid, cid, format, download_type, '', 0 FROM task WHERE bvid = ? AND cid = ? AND format = ? AND status IN ('waiting', 'running', 'done') ORDER BY id DESC`,
+				item.Bvid, item.Cid, item.Format,
+			)
+		}
 	}
 	if err != nil {
-		return RetrySkipDuplicate, err
+		return RetryCheckDetail{Result: RetrySkipDuplicate, Reason: "existing_active"}, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var cand TaskInDB
 		var inc int
-		if scanErr := rows.Scan(&cand.Bvid, &cand.Cid, &cand.Format, &cand.DownloadType, &cand.OutputExt, &inc); scanErr != nil {
-			return RetrySkipDuplicate, scanErr
+		var st string
+		if scanErr := rows.Scan(&cand.ID, &st, &cand.StageStatus, &cand.Bvid, &cand.Cid, &cand.Format, &cand.DownloadType, &cand.OutputExt, &inc); scanErr != nil {
+			return RetryCheckDetail{Result: RetrySkipDuplicate, Reason: "existing_active"}, scanErr
 		}
 		cand.IncludeDanmaku = inc != 0
 		if cand.RetryKey() == key {
-			return RetrySkipDuplicate, nil
+			if liveSt, liveStage, ok := overlayLiveTaskState(cand.ID, ownerSession, restrictOwner); ok {
+				st = liveSt
+				if liveStage != "" {
+					cand.StageStatus = liveStage
+				}
+			}
+			reason := "existing_active"
+			if st == "done" {
+				reason = "existing_done"
+			}
+			return RetryCheckDetail{
+				Result:            RetrySkipDuplicate,
+				Reason:            reason,
+				TargetTaskID:      cand.ID,
+				TargetStatus:      st,
+				TargetStageStatus: cand.StageStatus,
+			}, nil
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return RetrySkipDuplicate, err
+		return RetryCheckDetail{Result: RetrySkipDuplicate, Reason: "existing_active"}, err
 	}
-	return RetryAllowed, nil
+	return RetryCheckDetail{Result: RetryAllowed, Reason: "allowed"}, nil
+}
+
+// CheckRetryAllowed ensures only failed ("error") tasks are retried and prevents duplicate retries.
+func CheckRetryAllowed(db *sql.DB, item TaskInDB) (RetryCheckResult, error) {
+	detail, err := CheckRetryDetail(db, item, item.OwnerSession, item.OwnerSession != "")
+	return detail.Result, err
+}
+
+// ApplyRetryFollowups annotates failed tasks in list with their latest same-owner retry child (matched strictly by retry_of).
+func ApplyRetryFollowups(db *sql.DB, list []TaskInDB, ownerSession string, restrictOwner bool) {
+	if db == nil || len(list) == 0 {
+		return
+	}
+	errorIDs := make([]int64, 0, len(list))
+	for i := range list {
+		if list[i].Status == "error" && list[i].ID > 0 {
+			errorIDs = append(errorIDs, list[i].ID)
+		}
+	}
+	if len(errorIDs) == 0 {
+		return
+	}
+	placeholders := make([]string, len(errorIDs))
+	args := make([]any, 0, len(errorIDs)+1)
+	for i, id := range errorIDs {
+		placeholders[i] = "?"
+		args = append(args, id)
+	}
+	query := `SELECT id, retry_of, status, COALESCE(stage_status, '') FROM task WHERE retry_of IN (` + strings.Join(placeholders, ",") + `)`
+	if restrictOwner {
+		query += ` AND owner_session = ?`
+		args = append(args, ownerSession)
+	}
+	query += ` ORDER BY id ASC`
+	rows, err := db.Query(query, args...)
+	if err != nil && strings.Contains(err.Error(), "no such column") {
+		fallback := `SELECT id, retry_of, status, '' FROM task WHERE retry_of IN (` + strings.Join(placeholders, ",") + `)`
+		if restrictOwner {
+			fallback += ` AND owner_session = ?`
+		}
+		fallback += ` ORDER BY id ASC`
+		rows, err = db.Query(fallback, args...)
+	}
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+	type followup struct {
+		id          int64
+		status      string
+		stageStatus string
+	}
+	latest := make(map[int64]followup, len(errorIDs))
+	for rows.Next() {
+		var id, retryOf int64
+		var st, stageSt string
+		if scanErr := rows.Scan(&id, &retryOf, &st, &stageSt); scanErr != nil {
+			continue
+		}
+		if liveSt, liveStage, ok := overlayLiveTaskState(id, ownerSession, restrictOwner); ok {
+			st = liveSt
+			if liveStage != "" {
+				stageSt = liveStage
+			}
+		}
+		latest[retryOf] = followup{id: id, status: st, stageStatus: stageSt}
+	}
+	for i := range list {
+		if f, ok := latest[list[i].ID]; ok {
+			list[i].RetryChildID = f.id
+			list[i].RetryChildStatus = f.status
+			list[i].RetryChildStageStatus = f.stageStatus
+		}
+	}
 }
 
 func UpdateStageState(db *sql.DB, taskID int64, stageStatus string, stageBytes int64, stageExpiresAt string, errMsg string) error {

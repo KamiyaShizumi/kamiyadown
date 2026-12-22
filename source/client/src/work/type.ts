@@ -272,6 +272,9 @@ export type TaskInitData = {
     videoHeight?: number
     epid?: number
     retryOf?: number
+    retryChildId?: number
+    retryChildStatus?: TaskStatus
+    retryChildStageStatus?: string
     deliveryMode?: 'local' | 'direct' | 'staged'
     directBufferTier?: 'small' | 'medium' | 'large'
     stageStatus?: string

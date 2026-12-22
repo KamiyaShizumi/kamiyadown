@@ -262,22 +262,49 @@ func TestCreateTaskRetryOnlyFailedAndIdempotent(t *testing.T) {
 		t.Fatalf("expected no new rows for non-error retries, got %d", count)
 	}
 
-	// 2. Concurrent retry on failedItem -> exactly 1 created row preserving settings
+	// 2. Concurrent retry on failedItem -> exactly 1 created row preserving settings and accurate retryResults
 	retryPayload := []task.TaskInDB{
 		{TaskInitOption: TaskRetryOptionFrom(failedItem, "http://127.0.0.1:1/a", "http://127.0.0.1:1/v")},
 	}
 	var wg sync.WaitGroup
+	var resMu sync.Mutex
+	createdCount := 0
+	dupCount := 0
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			r := requestJSON(t, "/createTask", retryPayload)
-			if !decoded(t, r).Success {
+			d := decoded(t, r)
+			if !d.Success {
 				t.Errorf("unexpected error response: %s", r.Body.String())
+				return
 			}
+			var payload struct {
+				Created          int `json:"created"`
+				SkippedDuplicate int `json:"skippedDuplicate"`
+				RetryResults     []struct {
+					RetryOf      int64  `json:"retryOf"`
+					Outcome      string `json:"outcome"`
+					TargetTaskID int64  `json:"targetTaskId"`
+				} `json:"retryResults"`
+			}
+			if raw, err := json.Marshal(d.Data); err == nil {
+				_ = json.Unmarshal(raw, &payload)
+			}
+			if len(payload.RetryResults) != 1 || payload.RetryResults[0].RetryOf != failedItem.ID || payload.RetryResults[0].TargetTaskID <= 0 {
+				t.Errorf("expected retryResults with targetTaskId, got %+v", payload)
+			}
+			resMu.Lock()
+			createdCount += payload.Created
+			dupCount += payload.SkippedDuplicate
+			resMu.Unlock()
 		}()
 	}
 	wg.Wait()
+	if createdCount != 1 || dupCount != 3 {
+		t.Fatalf("expected created=1 skippedDuplicate=3 across 4 concurrent retries, got created=%d dup=%d", createdCount, dupCount)
+	}
 
 	_ = db.QueryRow(`SELECT COUNT(*) FROM task`).Scan(&count)
 	if count != 5 {

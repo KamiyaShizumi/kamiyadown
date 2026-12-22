@@ -208,10 +208,18 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		return tok, stagedTasks, &assessment, true
 	}
 	if hasRetry {
+		type retryItemResult struct {
+			RetryOf           int64  `json:"retryOf"`
+			Outcome           string `json:"outcome"`
+			TargetTaskID      int64  `json:"targetTaskId,omitempty"`
+			TargetStatus      string `json:"targetStatus,omitempty"`
+			TargetStageStatus string `json:"targetStageStatus,omitempty"`
+		}
 		retryCreateMu.Lock()
 		deduped := make([]*task.Task, 0, len(prepared))
 		seenRetryID := make(map[int64]bool, len(prepared))
 		seenRetryKey := make(map[string]bool, len(prepared))
+		retryResults := make([]retryItemResult, 0, len(prepared))
 		skippedDuplicate := 0
 		skippedNonError := 0
 		for _, item := range prepared {
@@ -219,20 +227,38 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 				rk := item.RetryKey()
 				if seenRetryID[item.RetryOf] || seenRetryKey[rk] {
 					skippedDuplicate++
+					retryResults = append(retryResults, retryItemResult{
+						RetryOf: item.RetryOf,
+						Outcome: "existing_retry",
+					})
 					continue
 				}
-				check, checkErr := task.CheckRetryAllowed(db, item.TaskInDB)
+				detail, checkErr := task.CheckRetryDetail(db, item.TaskInDB, ownerSession, fromLAN)
 				if checkErr != nil {
 					retryCreateMu.Unlock()
 					util.Res{Message: "校验重试任务状态失败"}.Write(w)
 					return
 				}
-				if check == task.RetrySkipNonError {
+				if detail.Result == task.RetrySkipNonError {
 					skippedNonError++
+					retryResults = append(retryResults, retryItemResult{
+						RetryOf:           item.RetryOf,
+						Outcome:           detail.Reason,
+						TargetTaskID:      detail.TargetTaskID,
+						TargetStatus:      detail.TargetStatus,
+						TargetStageStatus: detail.TargetStageStatus,
+					})
 					continue
 				}
-				if check == task.RetrySkipDuplicate {
+				if detail.Result == task.RetrySkipDuplicate {
 					skippedDuplicate++
+					retryResults = append(retryResults, retryItemResult{
+						RetryOf:           item.RetryOf,
+						Outcome:           detail.Reason,
+						TargetTaskID:      detail.TargetTaskID,
+						TargetStatus:      detail.TargetStatus,
+						TargetStageStatus: detail.TargetStageStatus,
+					})
 					continue
 				}
 				seenRetryID[item.RetryOf] = true
@@ -245,10 +271,11 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 			util.Res{
 				Success: true,
 				Message: "未创建重复任务，所选失败项已在队列中、已重试或非失败状态",
-				Data: map[string]int{
+				Data: map[string]any{
 					"created":          0,
 					"skippedDuplicate": skippedDuplicate,
 					"skippedNonError":  skippedNonError,
+					"retryResults":     retryResults,
 				},
 			}.Write(w)
 			return
@@ -276,6 +303,17 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 			}
 			lan.GlobalStagingReservations.CommitBatch(batchTok, ids)
 		}
+		for _, item := range deduped {
+			if item.RetryOf > 0 {
+				retryResults = append(retryResults, retryItemResult{
+					RetryOf:           item.RetryOf,
+					Outcome:           "created",
+					TargetTaskID:      item.ID,
+					TargetStatus:      string(item.Status),
+					TargetStageStatus: item.StageStatus,
+				})
+			}
+		}
 		retryCreateMu.Unlock()
 		claims := startPreparedTasks(db, deduped)
 		if len(claims) > 0 {
@@ -286,6 +324,7 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 					"created":          len(deduped),
 					"skippedDuplicate": skippedDuplicate,
 					"skippedNonError":  skippedNonError,
+					"retryResults":     retryResults,
 					"claims":           claims,
 				},
 			}.Write(w)
@@ -294,10 +333,11 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		util.Res{
 			Success: true,
 			Message: fmt.Sprintf("已重试 %d 项任务", len(deduped)),
-			Data: map[string]int{
+			Data: map[string]any{
 				"created":          len(deduped),
 				"skippedDuplicate": skippedDuplicate,
 				"skippedNonError":  skippedNonError,
+				"retryResults":     retryResults,
 			},
 		}.Write(w)
 		return
@@ -564,6 +604,7 @@ func getTaskList(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	task.ApplyQueuePositions(tasks)
+	task.ApplyRetryFollowups(db, tasks, "", false)
 	util.Res{Success: true, Message: "获取成功", Data: tasks}.Write(w)
 }
 

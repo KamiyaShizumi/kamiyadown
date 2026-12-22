@@ -521,9 +521,9 @@ func (t *Task) wasCanceledByUser() bool {
 	return t.canceledByUser
 }
 
-func HasActiveRetryKey(key string) bool {
+func FindActiveRetryKey(key, ownerSession string, restrictOwner bool) (id int64, status string, stageStatus string, ok bool) {
 	if key == "" {
-		return false
+		return 0, "", "", false
 	}
 	GlobalTaskMux.Lock()
 	tasks := append([]*Task(nil), GlobalTaskList...)
@@ -531,16 +531,45 @@ func HasActiveRetryKey(key string) bool {
 	for _, t := range tasks {
 		t.mu.RLock()
 		active := t.Status == "waiting" || t.Status == "running"
+		ownerMatch := !restrictOwner || t.OwnerSession == ownerSession
 		rk := ""
-		if active {
+		tid := t.ID
+		st := string(t.Status)
+		stageSt := t.StageStatus
+		if active && ownerMatch {
 			rk = t.RetryKey()
 		}
 		t.mu.RUnlock()
-		if active && rk == key {
-			return true
+		if active && ownerMatch && rk == key {
+			return tid, st, stageSt, true
 		}
 	}
-	return false
+	return 0, "", "", false
+}
+
+func HasActiveRetryKey(key string) bool {
+	_, _, _, ok := FindActiveRetryKey(key, "", false)
+	return ok
+}
+
+func overlayLiveTaskState(taskID int64, ownerSession string, restrictOwner bool) (status string, stageStatus string, ok bool) {
+	GlobalTaskMux.Lock()
+	defer GlobalTaskMux.Unlock()
+	for _, t := range GlobalTaskList {
+		if t.ID != taskID {
+			continue
+		}
+		t.mu.RLock()
+		match := !restrictOwner || t.OwnerSession == ownerSession
+		st := string(t.Status)
+		stageSt := t.StageStatus
+		t.mu.RUnlock()
+		if match {
+			return st, stageSt, true
+		}
+		return "", "", false
+	}
+	return "", "", false
 }
 
 var ErrTaskForbidden = errors.New("无权操作其他设备或主机的任务")

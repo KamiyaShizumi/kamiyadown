@@ -618,6 +618,17 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .queue-order-badge.is-held { border-color: var(--warn-ink); background: var(--warn-soft); color: var(--warn-ink); }
 .task-queue-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
 .task-prioritize-btn.is-top { opacity: .75; }
+.task-retry-tracker { margin-top: 8px; display: grid; gap: 6px; font-size: .8125rem; }
+.task-retry-receipt { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); display: grid; gap: 2px; }
+.task-retry-receipt.is-created { border-color: var(--accent); background: var(--accent-soft); }
+.task-retry-receipt.is-existing_done { border-color: var(--success-ink); background: var(--success-soft); }
+.task-retry-receipt.is-existing_retry, .task-retry-receipt.is-non_error, .task-retry-receipt.is-uncertain { border-color: var(--warn-ink); background: var(--warn-soft); }
+.task-retry-receipt-head { margin: 0; font-weight: 700; color: var(--ink); }
+.task-retry-receipt-detail { margin: 0; color: var(--muted); overflow-wrap: anywhere; }
+.task-retry-followup { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface); }
+.task-retry-followup-text { color: var(--ink); overflow-wrap: anywhere; }
+.task-retry-jump-notice { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 6px 10px; border-radius: 8px; border: 1px solid var(--warn-ink); background: var(--warn-soft); color: var(--ink); }
+.task-clear-filter-jump-btn { min-height: 32px; padding: 2px 4px; font-size: .8125rem; }
 .transfer-overview { margin-bottom: 12px; padding: 14px 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--surface); display: grid; gap: 10px; }
 .transfer-overview.is-stale { border-color: var(--warn-ink); background: var(--warn-soft); }
 .overview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
@@ -658,4 +669,5 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
     .overview-counts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .overview-metrics { grid-template-columns: 1fr; }
     .transfer-overview { padding: 12px 13px; }
+    .task-view-retry-btn, .task-clear-filter-jump-btn { min-height: 44px; }
 }
