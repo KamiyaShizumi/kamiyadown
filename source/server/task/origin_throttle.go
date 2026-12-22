@@ -18,6 +18,7 @@ const (
 
 var (
 	default429BaseBackoff = time.Second
+	throttleNow           = time.Now
 	originThrottles       = newOriginThrottleRegistry()
 )
 
@@ -114,7 +115,7 @@ func (o *originLimiter) Acquire(ctx context.Context, callerMax int, onWait func(
 		if err := ctx.Err(); err != nil {
 			return 0, nil, err
 		}
-		now := time.Now()
+		now := throttleNow()
 		o.mu.Lock()
 		o.maybeResetIdleLocked(now)
 		effCap := o.effectiveCapLocked(callerMax)
@@ -125,6 +126,9 @@ func (o *originLimiter) Acquire(ctx context.Context, callerMax int, onWait func(
 			o.mu.Unlock()
 			if onWait != nil {
 				onWait(until, effCap, reason)
+			}
+			if remaining > maxWaitableRetryAfter {
+				return 0, nil, fmt.Errorf("源站仍处于限流冷却期，还需等待 %d 秒（超出自动等待上限 %d 秒），请稍后重试", int(math.Ceil(remaining.Seconds())), int(maxWaitableRetryAfter.Seconds()))
 			}
 			timer := time.NewTimer(remaining)
 			select {
@@ -162,18 +166,36 @@ func (o *originLimiter) Acquire(ctx context.Context, callerMax int, onWait func(
 	}
 }
 
-// Record429 records an HTTP 429 response after the caller has released its active permit.
+// AllowDispatch performs the final cooldown/epoch/cap gate right before issuing an HTTP request
+// (after acquiring task/global semaphore slots that may have queued).
+func (o *originLimiter) AllowDispatch(reqEpoch uint64, callerMax int) bool {
+	now := throttleNow()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.maybeResetIdleLocked(now)
+	if now.Before(o.cooldownUntil) {
+		return false
+	}
+	if reqEpoch != o.waveEpoch {
+		return false
+	}
+	if o.cap > 0 && o.active > o.effectiveCapLocked(callerMax) {
+		return false
+	}
+	return true
+}
+
+// Record429 records an HTTP 429 response BEFORE the caller releases its active permit so woken
+// waiters immediately observe the committed cooldown and reduced concurrency cap.
 // Simultaneous 429s from the same wave are coalesced into a single concurrency step-down.
-// Explicit Retry-After values exceeding maxWaitableRetryAfter are never truncated and fail fast.
+// Explicit Retry-After values exceeding maxWaitableRetryAfter are recorded in full (never truncated)
+// and then fail fast with an actionable error.
 func (o *originLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter time.Duration, hasValidRetryAfter bool) (coalesced bool, effectiveCap int, cooldownUntil time.Time, waveCount int, err error) {
 	if callerMax < 1 {
 		callerMax = 1
 	}
-	if hasValidRetryAfter && retryAfter > maxWaitableRetryAfter {
-		return false, 0, time.Time{}, 0, fmt.Errorf("源站限流（HTTP 429），要求等待 %d 秒（超出自动等待上限 %d 秒），请稍后重试", int(math.Ceil(retryAfter.Seconds())), int(maxWaitableRetryAfter.Seconds()))
-	}
 
-	now := time.Now()
+	now := throttleNow()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.maybeResetIdleLocked(now)
@@ -197,6 +219,7 @@ func (o *originLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 		}
 	}
 	candidateUntil := now.Add(waitDur)
+	tooLong := hasValidRetryAfter && retryAfter > maxWaitableRetryAfter
 
 	inCooldown := !o.cooldownUntil.IsZero() && now.Before(o.cooldownUntil)
 	inRecentWave := o.waveEpoch > 0 && now.Sub(o.last429WaveAt) <= waveCoalesceWindow && o.active > 0
@@ -207,7 +230,13 @@ func (o *originLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 		}
 		o.last429At = now
 		effCap := o.effectiveCapLocked(callerMax)
+		if tooLong {
+			o.reason = fmt.Sprintf("源站限流（HTTP 429），要求等待 %d 秒，请稍后重试", int(math.Ceil(retryAfter.Seconds())))
+		}
 		o.broadcastLocked()
+		if tooLong {
+			return true, effCap, o.cooldownUntil, o.consecutiveWaves, fmt.Errorf("源站限流（HTTP 429），要求等待 %d 秒（超出自动等待上限 %d 秒），请稍后重试", int(math.Ceil(retryAfter.Seconds())), int(maxWaitableRetryAfter.Seconds()))
+		}
 		return true, effCap, o.cooldownUntil, o.consecutiveWaves, nil
 	}
 
@@ -229,13 +258,18 @@ func (o *originLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 	if candidateUntil.After(o.cooldownUntil) {
 		o.cooldownUntil = candidateUntil
 	}
-	if hasValidRetryAfter {
+	if tooLong {
+		o.reason = fmt.Sprintf("源站限流（HTTP 429），要求等待 %d 秒，请稍后重试", int(math.Ceil(retryAfter.Seconds())))
+	} else if hasValidRetryAfter {
 		o.reason = fmt.Sprintf("源站限流（HTTP 429），已降并发至 %d 路", nextCap)
 	} else {
 		o.reason = fmt.Sprintf("源站限流（HTTP 429，保守退避），已降并发至 %d 路", nextCap)
 	}
 	o.broadcastLocked()
 
+	if tooLong {
+		return false, nextCap, o.cooldownUntil, o.consecutiveWaves, fmt.Errorf("源站限流（HTTP 429），要求等待 %d 秒（超出自动等待上限 %d 秒），请稍后重试", int(math.Ceil(retryAfter.Seconds())), int(maxWaitableRetryAfter.Seconds()))
+	}
 	if o.consecutiveWaves > maxConsecutive429Waves {
 		return false, nextCap, o.cooldownUntil, o.consecutiveWaves, fmt.Errorf("源站持续限流（HTTP 429），已停止重试，请稍后再试")
 	}
@@ -245,7 +279,7 @@ func (o *originLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 // RecordSuccess clears the consecutive-wave counter after a post-cooldown request succeeds
 // while preserving the converged adaptive concurrency cap.
 func (o *originLimiter) RecordSuccess(reqEpoch uint64) {
-	now := time.Now()
+	now := throttleNow()
 	o.mu.Lock()
 	if reqEpoch == o.waveEpoch && !o.last429WaveAt.IsZero() && now.After(o.cooldownUntil) {
 		o.consecutiveWaves = 0
@@ -255,7 +289,7 @@ func (o *originLimiter) RecordSuccess(reqEpoch uint64) {
 
 // Status returns the current effective concurrency cap, human-readable reason, and active cooldown deadline.
 func (o *originLimiter) Status(callerMax int) (effectiveCap int, reason string, cooldownUntil time.Time) {
-	now := time.Now()
+	now := throttleNow()
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.maybeResetIdleLocked(now)

@@ -455,6 +455,33 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 	return s, e, t, true
 }
 
+func acquireRequestPermits(ctx context.Context, originLim *originLimiter, threads int, taskSem *util.Semaphore, onWait func(until time.Time, effCap int, reason string)) (uint64, func(), error) {
+	for {
+		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, onWait)
+		if oerr != nil {
+			return 0, nil, oerr
+		}
+		slotRelease, aerr := acquireConnSlots(ctx, taskSem)
+		if aerr != nil {
+			originRelease()
+			return 0, nil, aerr
+		}
+		if !originLim.AllowDispatch(reqEpoch, threads) {
+			slotRelease()
+			originRelease()
+			continue
+		}
+		var once sync.Once
+		releaseAll := func() {
+			once.Do(func() {
+				slotRelease()
+				originRelease()
+			})
+		}
+		return reqEpoch, releaseAll, nil
+	}
+}
+
 func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, threads int, t *Task, media string, taskSem *util.Semaphore, gate *backoffGate, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, *originLimiter, uint64, func(), error) {
 	var lastErr error
 	targetURL := urls[attemptOffset%len(urls)]
@@ -466,22 +493,13 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 			return nil, "", nil, 0, nil, err
 		}
 		originLim := originThrottles.Get(targetURL)
-		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, func(until time.Time, effCap int, reason string) {
+		reqEpoch, release, perr := acquireRequestPermits(ctx, originLim, threads, taskSem, func(until time.Time, effCap int, reason string) {
 			if t != nil {
 				t.setTrackThrottle(media, threads, effCap, reason, until)
 			}
 		})
-		if oerr != nil {
-			return nil, "", nil, 0, nil, oerr
-		}
-		slotRelease, aerr := acquireConnSlots(ctx, taskSem)
-		if aerr != nil {
-			originRelease()
-			return nil, "", nil, 0, nil, aerr
-		}
-		release := func() {
-			slotRelease()
-			originRelease()
+		if perr != nil {
+			return nil, "", nil, 0, nil, perr
 		}
 		if t != nil {
 			effCap, reason, until := originLim.Status(threads)
@@ -492,16 +510,17 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 			originLim.RecordSuccess(reqEpoch)
 			return response, targetURL, originLim, reqEpoch, release, nil
 		}
-		release()
 		lastErr = err
 		var status *bilibili.HTTPStatusError
 		if errors.As(err, &status) && status.Code == http.StatusTooManyRequests {
 			rate429Attempts++
+			// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
 			_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+			release()
 			if t != nil {
-				reason := fmt.Sprintf("源站限流（HTTP 429），已降并发至 %d 路", effCap)
-				if effCap <= 0 {
-					reason = "源站限流（HTTP 429）"
+				_, reason, _ := originLim.Status(threads)
+				if reason == "" {
+					reason = fmt.Sprintf("源站限流（HTTP 429），已降并发至 %d 路", effCap)
 				}
 				t.setTrackThrottle(media, threads, effCap, reason, until)
 			}
@@ -511,6 +530,7 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 			// Keep the same targetURL on 429; never rotate mirrors to bypass rate limiting.
 			continue
 		}
+		release()
 		if longErr := checkLongRetryAfter(err); longErr != nil {
 			return nil, targetURL, nil, 0, nil, longErr
 		}
@@ -597,15 +617,21 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	if err != nil {
 		return err
 	}
-	defer probeRelease()
-	defer response.Body.Close()
+	var closeOnce sync.Once
+	releaseInitial := func() {
+		closeOnce.Do(func() {
+			_ = response.Body.Close()
+			probeRelease()
+		})
+	}
+	defer releaseInitial()
 
 	// Single-stream fallback when server returns 200 OK or single-thread mode is requested.
 	if response.StatusCode == http.StatusOK {
 		if response.ContentLength == 0 {
 			return errors.New("下载服务器未返回完整的媒体内容")
 		}
-		return streamSingleResponse(ctx, client, response, usedURL, t, media, threads, idleGuard, limiter, opts)
+		return streamSingleResponse(ctx, client, response, usedURL, t, media, threads, idleGuard, limiter, opts, releaseInitial)
 	}
 
 	if response.StatusCode != http.StatusPartialContent || !useRange {
@@ -626,20 +652,25 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	// otherwise, when lacking a strong ETag or below the concurrent threshold, discard only
 	// this bounded probe and perform one atomic full GET.
 	if end+1 < total && (probeETag == "" || total < minConcurrentRangeFileBytes) {
-		response.Body.Close()
-		probeRelease()
+		releaseInitial()
 		fullResp, fullURL, _, _, fullRelease, ferr := fetchWithMirrorRetry(ctx, urls, 0, threads, t, media, opts.TaskConnSem, gate, func(u string) (*http.Response, error) {
 			return client.StreamGET(ctx, u)
 		})
 		if ferr != nil {
 			return ferr
 		}
-		defer fullRelease()
-		defer fullResp.Body.Close()
+		var fullOnce sync.Once
+		releaseFull := func() {
+			fullOnce.Do(func() {
+				_ = fullResp.Body.Close()
+				fullRelease()
+			})
+		}
+		defer releaseFull()
 		if fullResp.StatusCode != http.StatusOK || fullResp.ContentLength == 0 {
 			return errors.New("下载服务器未返回完整的媒体内容")
 		}
-		return streamSingleResponse(ctx, client, fullResp, fullURL, t, media, threads, idleGuard, limiter, opts)
+		return streamSingleResponse(ctx, client, fullResp, fullURL, t, media, threads, idleGuard, limiter, opts, releaseFull)
 	}
 
 	file, err := os.CreateTemp(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
@@ -856,22 +887,13 @@ func downloadChunkWithRetry(
 			return err
 		}
 		originLim := originThrottles.Get(targetURL)
-		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, func(until time.Time, effCap int, reason string) {
+		reqEpoch, release, perr := acquireRequestPermits(ctx, originLim, threads, taskSem, func(until time.Time, effCap int, reason string) {
 			if t != nil {
 				t.setTrackThrottle(media, threads, effCap, reason, until)
 			}
 		})
-		if oerr != nil {
-			return oerr
-		}
-		slotRelease, aerr := acquireConnSlots(ctx, taskSem)
-		if aerr != nil {
-			originRelease()
-			return aerr
-		}
-		release := func() {
-			slotRelease()
-			originRelease()
+		if perr != nil {
+			return perr
 		}
 		reqStart := start + writtenForChunk
 		curActive := activeInFlight.Add(1)
@@ -881,14 +903,12 @@ func downloadChunkWithRetry(
 		resp, err := client.StreamRequest(ctx, targetURL, fmt.Sprintf("bytes=%d-%d", reqStart, end), expectedETag)
 		if err != nil {
 			activeAfter := activeInFlight.Add(-1)
-			release()
-			if t != nil {
-				t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
-			}
 			var status *bilibili.HTTPStatusError
 			if errors.As(err, &status) && status.Code == http.StatusTooManyRequests {
 				rate429Attempts++
+				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
 				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				release()
 				retries.Add(1)
 				if t != nil {
 					_, reason, _ := originLim.Status(threads)
@@ -903,6 +923,10 @@ func downloadChunkWithRetry(
 				}
 				// Stay on the same targetURL on 429; never switch mirrors to bypass rate limiting.
 				continue
+			}
+			release()
+			if t != nil {
+				t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
 			}
 			if longErr := checkLongRetryAfter(err); longErr != nil {
 				return longErr
@@ -1062,7 +1086,10 @@ func writeResponseAt(file *os.File, body io.Reader, offset int64, onProgress fun
 	}
 }
 
-func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, threads int, idleGuard *idleResetter, limiter *sharedRateLimiter, opts DownloadOptions) error {
+func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, response *http.Response, usedURL string, t *Task, media string, threads int, idleGuard *idleResetter, limiter *sharedRateLimiter, opts DownloadOptions, releaseInitial func()) error {
+	if releaseInitial != nil {
+		defer releaseInitial()
+	}
 	fragment := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media)
 	if opts.TargetPath != "" {
 		fragment = opts.TargetPath
@@ -1108,36 +1135,32 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 
 	bodyReader := wrapStreamReader(ctx, response.Body, limiter, opts.MaxFileBytes)
 	written, err := copyStream(file, bodyReader, report)
+	// Always close the initial response and release ALL initial permits (origin + task + global)
+	// before attempting a Range resume acquire (avoids self-deadlock at threads=1 or TaskConnSem=1).
+	if releaseInitial != nil {
+		releaseInitial()
+	}
 	// Transparently resume dropped single-stream downloads ONLY with a strong ETag validator (If-Range).
 	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && strongValidator != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
 		retries++
 		originLim := originThrottles.Get(usedURL)
 		t.setTrackMeta(media, host, 0, 0, 1, retries)
-		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, func(until time.Time, effCap int, reason string) {
+		reqEpoch, release, perr := acquireRequestPermits(ctx, originLim, threads, opts.TaskConnSem, func(until time.Time, effCap int, reason string) {
 			t.setTrackThrottle(media, threads, effCap, reason, until)
 		})
-		if oerr != nil {
-			err = oerr
+		if perr != nil {
+			err = perr
 			break
-		}
-		slotRelease, aerr := acquireConnSlots(ctx, opts.TaskConnSem)
-		if aerr != nil {
-			originRelease()
-			err = aerr
-			break
-		}
-		release := func() {
-			slotRelease()
-			originRelease()
 		}
 		t.setTrackMeta(media, host, 1, 0, 1, retries)
 		resumeResp, rerr := client.StreamRequest(ctx, usedURL, fmt.Sprintf("bytes=%d-", written), strongValidator)
 		if rerr != nil {
-			release()
-			t.setTrackMeta(media, host, 0, 0, 1, retries)
 			var status *bilibili.HTTPStatusError
 			if errors.As(rerr, &status) && status.Code == http.StatusTooManyRequests {
+				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
 				_, effCap, until, _, terr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				release()
+				t.setTrackMeta(media, host, 0, 0, 1, retries)
 				_, reason, _ := originLim.Status(threads)
 				t.setTrackThrottle(media, threads, effCap, reason, until)
 				if terr != nil {
@@ -1146,6 +1169,8 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				}
 				continue
 			}
+			release()
+			t.setTrackMeta(media, host, 0, 0, 1, retries)
 			if longErr := checkLongRetryAfter(rerr); longErr != nil {
 				err = longErr
 				break
