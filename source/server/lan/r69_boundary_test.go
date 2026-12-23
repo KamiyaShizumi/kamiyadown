@@ -571,4 +571,112 @@ func TestR69Boundary_DirectMuxSameOriginRealFFmpegAndLimits(t *testing.T) {
 			t.Fatalf("expected error/interrupted, got task=%q claim=%q", tStatus, cStatus)
 		}
 	})
+
+	t.Run("SameOrigin_StartedFFmpeg_Audio429StepDownTo1_AbortsFastWithStagingHint", func(t *testing.T) {
+		bilibili.OriginThrottles.ResetForTest()
+		task.SetDownloadThreads(4)
+		db, _ := lanTestDB(t)
+		seedTaskAndClaim(t, db, 305, "R69M5")
+
+		var videoReqs, audioReqs, inFlight, peak atomic.Int64
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := peak.Load()
+				if cur <= prev || peak.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			switch r.URL.Path {
+			case "/v.mp4":
+				videoReqs.Add(1)
+				w.Header().Set("Content-Type", "video/mp4")
+				w.Header().Set("Accept-Ranges", "bytes")
+				w.Header().Set("ETag", `"r69-m5-v"`)
+				w.Header().Set("Content-Length", strconv.Itoa(len(videoBytes)))
+				w.WriteHeader(http.StatusOK)
+				// Slow stream so /v.mp4 stays open holding connection #1 while FFmpeg requests /a.m4a.
+				const chunk = 64 * 1024
+				for off := 0; off < len(videoBytes); off += chunk {
+					stop := off + chunk
+					if stop > len(videoBytes) {
+						stop = len(videoBytes)
+					}
+					if _, werr := w.Write(videoBytes[off:stop]); werr != nil {
+						return
+					}
+					if fl, ok := w.(http.Flusher); ok {
+						fl.Flush()
+					}
+					select {
+					case <-r.Context().Done():
+						return
+					case <-time.After(30 * time.Millisecond):
+					}
+				}
+			case "/a.m4a":
+				n := audioReqs.Add(1)
+				if n == 1 {
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(http.StatusTooManyRequests)
+					return
+				}
+				serveMedia(w, r, audioBytes, "audio/mp4", `"r69-m5-a"`, 0)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/claim/download", nil).WithContext(ctx)
+		var counter atomic.Int64
+		t0 := time.Now()
+		StreamDirect(rec, req, &bilibili.BiliClient{}, db, 305, "R69M5", DirectSource{
+			VideoURL:     srv.URL + "/v.mp4",
+			AudioURL:     srv.URL + "/a.m4a",
+			DownloadType: "merge",
+			OutputExt:    ".mp4",
+			Filename:     "stepdown.mp4",
+			Bvid:         "BV1xx411c7mD",
+			Owner:        "owner",
+		}, &counter)
+		elapsed := time.Since(t0)
+
+		if elapsed >= 2500*time.Millisecond {
+			t.Fatalf("did not abort fast on mid-start 429 step-down to 1: elapsed=%v videoReqs=%d audioReqs=%d peak=%d",
+				elapsed, videoReqs.Load(), audioReqs.Load(), peak.Load())
+		}
+		if audioReqs.Load() != 1 {
+			t.Fatalf("expected audioReqs=1 (no retry during cooldown or waiting for video), got %d", audioReqs.Load())
+		}
+		if peak.Load() > 2 {
+			t.Fatalf("expected peak<=2, got %d", peak.Load())
+		}
+		effCap, _, until := bilibili.OriginThrottles.Get(srv.URL + "/a.m4a").Status(2)
+		if effCap != 1 || until.IsZero() {
+			t.Fatalf("expected shared origin cooldown preserved (effCap=1, until!=zero), got effCap=%d until=%v", effCap, until)
+		}
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("expected HTTP 429 before downstream headers sent, got %d body=%q", rec.Code, rec.Body.String())
+		}
+		if rec.Header().Get("Retry-After") == "" {
+			t.Fatal("expected Retry-After header on HTTP 429 response")
+		}
+		if !strings.Contains(rec.Body.String(), "主机暂存") {
+			t.Fatalf("expected actionable Host-Staging hint in response, got %q", rec.Body.String())
+		}
+		if strings.Contains(rec.Body.String(), srv.URL) {
+			t.Fatalf("leaked sensitive URL in response: %q", rec.Body.String())
+		}
+		tStatus, _, cStatus, _ := mustReadTaskAndClaim(t, db, 305, "R69M5")
+		if tStatus != "error" || cStatus != "interrupted" {
+			t.Fatalf("expected error/interrupted, got task=%q claim=%q", tStatus, cStatus)
+		}
+		t.Logf("PASS elapsed=%v videoReqs=%d audioReqs=%d peak=%d effCap=%d code=%d retryAfter=%s",
+			elapsed, videoReqs.Load(), audioReqs.Load(), peak.Load(), effCap, rec.Code, rec.Header().Get("Retry-After"))
+	})
 }

@@ -265,6 +265,14 @@ func streamDirectMux(
 		rangeHdr := strings.TrimSpace(br.Header.Get("Range"))
 		resp, _, release, err := openUpstreamWithRetry(upCtx, client, urls, rangeHdr, "", muxCallerMax, func(until time.Time, effCap int, reason string) {
 			task.ReportTaskOriginThrottle(taskID, muxCallerMax, effCap, reason, until)
+			if dualSameOrigin && effCap <= 1 {
+				msg := "源站限流已降为 1 路，无法安全同时流式直传同源音视频，请改选「主机暂存」"
+				if !until.IsZero() {
+					msg = fmt.Sprintf("源站限流已降为 1 路，请于 %s 后重试或改选「主机暂存」", until.Local().Format("15:04:05"))
+				}
+				recordFatal(http.StatusTooManyRequests, msg, until)
+				upCancel()
+			}
 		})
 		if err != nil || resp == nil {
 			var rlErr *bilibili.RateLimitError
