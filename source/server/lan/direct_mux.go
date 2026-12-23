@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -45,6 +47,18 @@ func (b *tailStderr) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return strings.TrimSpace(string(b.data))
+}
+
+func sameOriginURLs(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	ua, ea := url.Parse(strings.TrimSpace(a[0]))
+	ub, eb := url.Parse(strings.TrimSpace(b[0]))
+	if ea != nil || eb != nil || ua.Scheme == "" || ua.Host == "" || ub.Scheme == "" || ub.Host == "" {
+		return false
+	}
+	return strings.EqualFold(ua.Scheme, ub.Scheme) && strings.EqualFold(ua.Host, ub.Host)
 }
 
 func streamDirectMux(
@@ -164,21 +178,78 @@ func streamDirectMux(
 		return
 	}
 
+	videoURLs := make([]string, 0, 1+len(src.VideoBackupURLs))
+	if u := strings.TrimSpace(src.VideoURL); u != "" {
+		videoURLs = append(videoURLs, u)
+	}
+	videoURLs = append(videoURLs, src.VideoBackupURLs...)
+	audioURLs := make([]string, 0, 1+len(src.AudioBackupURLs))
+	if u := strings.TrimSpace(src.AudioURL); u != "" {
+		audioURLs = append(audioURLs, u)
+	}
+	audioURLs = append(audioURLs, src.AudioBackupURLs...)
+
+	muxInputs := 0
+	if dt != "audio" && len(videoURLs) > 0 {
+		muxInputs++
+	}
+	if dt != "video" && len(audioURLs) > 0 {
+		muxInputs++
+	}
+	configuredThreads := task.GetDownloadThreads()
+	if configuredThreads < 1 {
+		configuredThreads = 1
+	} else if configuredThreads > 16 {
+		configuredThreads = 16
+	}
+	muxCallerMax := 1
+	if muxInputs == 2 && configuredThreads >= 2 {
+		muxCallerMax = 2
+	}
+	dualSameOrigin := muxInputs == 2 && sameOriginURLs(videoURLs, audioURLs)
+	// When both video and audio share the same origin and concurrency is limited to 1
+	// (either Normal tier or adaptive 429 step-down to 1), FFmpeg cannot safely hold both
+	// inputs open without risking deadlock. Fail fast with an actionable Host-Staging prompt.
+	if dualSameOrigin {
+		effCap, _, until := bilibili.OriginThrottles.Get(videoURLs[0]).Status(muxCallerMax)
+		if configuredThreads <= 1 || effCap <= 1 {
+			msg := "当前单连接上限（1 路）下无法同时流式直传同源音视频，为避免互等超时请改选「主机暂存」"
+			if !until.IsZero() {
+				secs := int(math.Ceil(time.Until(until).Seconds()))
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+				msg = fmt.Sprintf("源站限流已降为 1 路，请于 %s 后重试或改选「主机暂存」", until.Local().Format("15:04:05"))
+				UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, msg)
+				_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
+				http.Error(w, msg, http.StatusTooManyRequests)
+				return
+			}
+			UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, msg)
+			_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
+			http.Error(w, msg, http.StatusConflict)
+			return
+		}
+	}
+
 	var fatalMu sync.Mutex
 	var fatalStatus int
 	var fatalErrMsg string
-	recordFatal := func(status int, msg string) {
+	var fatalRetryUntil time.Time
+	recordFatal := func(status int, msg string, retryUntil time.Time) {
 		fatalMu.Lock()
 		defer fatalMu.Unlock()
 		if fatalStatus == 0 {
 			fatalStatus = status
 			fatalErrMsg = msg
+			fatalRetryUntil = retryUntil
 		}
 	}
-	getFatal := func() (int, string) {
+	getFatal := func() (int, string, time.Time) {
 		fatalMu.Lock()
 		defer fatalMu.Unlock()
-		return fatalStatus, fatalErrMsg
+		return fatalStatus, fatalErrMsg, fatalRetryUntil
 	}
 
 	proxyStream := func(bw http.ResponseWriter, br *http.Request, label string, urls []string) {
@@ -187,19 +258,20 @@ func streamDirectMux(
 			return
 		}
 		if len(urls) == 0 {
-			recordFatal(http.StatusBadGateway, label+"来源地址为空")
+			recordFatal(http.StatusBadGateway, label+"来源地址为空", time.Time{})
 			http.Error(bw, "missing upstream", http.StatusBadGateway)
 			return
 		}
 		rangeHdr := strings.TrimSpace(br.Header.Get("Range"))
-		resp, _, release, err := openUpstreamWithRetry(upCtx, client, urls, rangeHdr, "", func(until time.Time, effCap int, reason string) {
-			task.ReportTaskOriginThrottle(taskID, 1, effCap, reason, until)
+		resp, _, release, err := openUpstreamWithRetry(upCtx, client, urls, rangeHdr, "", muxCallerMax, func(until time.Time, effCap int, reason string) {
+			task.ReportTaskOriginThrottle(taskID, muxCallerMax, effCap, reason, until)
 		})
 		if err != nil || resp == nil {
 			var rlErr *bilibili.RateLimitError
 			if errors.As(err, &rlErr) {
-				recordFatal(http.StatusTooManyRequests, rlErr.Message)
+				recordFatal(http.StatusTooManyRequests, rlErr.Message, rlErr.Until)
 				http.Error(bw, rlErr.Message, http.StatusTooManyRequests)
+				upCancel()
 				return
 			}
 			var stErr *bilibili.HTTPStatusError
@@ -212,13 +284,15 @@ func streamDirectMux(
 					return
 				}
 				if isTerminalAuthStatus(stErr.Code) {
-					recordFatal(stErr.Code, fmt.Sprintf("%s上游授权链接已失效（HTTP %d），请重新解析并创建任务", label, stErr.Code))
+					recordFatal(stErr.Code, fmt.Sprintf("%s上游授权链接已失效（HTTP %d），请重新解析并创建任务", label, stErr.Code), time.Time{})
 					http.Error(bw, stErr.Error(), stErr.Code)
+					upCancel()
 					return
 				}
 			}
-			recordFatal(http.StatusBadGateway, fmt.Sprintf("%s上游连接失败：%v", label, err))
+			recordFatal(http.StatusBadGateway, fmt.Sprintf("%s上游连接失败：%v", label, err), time.Time{})
 			http.Error(bw, "upstream error", http.StatusBadGateway)
+			upCancel()
 			return
 		}
 		defer func() {
@@ -243,19 +317,21 @@ func streamDirectMux(
 
 		bufPtr := directBufferPool.Get().(*[]byte)
 		defer directBufferPool.Put(bufPtr)
-		_, _ = io.CopyBuffer(bw, resp.Body, *bufPtr)
+		copied, copyErr := io.CopyBuffer(bw, resp.Body, *bufPtr)
+		// Distinguish normal FFmpeg probe/seek cancellation from genuine upstream short-read truncation.
+		if br.Context().Err() == nil && upCtx.Err() == nil {
+			if copyErr != nil {
+				recordFatal(http.StatusBadGateway, fmt.Sprintf("%s上游读取中断：%v", label, copyErr), time.Time{})
+				upCancel()
+				return
+			}
+			if resp.ContentLength >= 0 && copied < resp.ContentLength {
+				recordFatal(http.StatusBadGateway, fmt.Sprintf("%s上游数据不完整（已读 %d / 预期 %d 字节）", label, copied, resp.ContentLength), time.Time{})
+				upCancel()
+				return
+			}
+		}
 	}
-
-	videoURLs := make([]string, 0, 1+len(src.VideoBackupURLs))
-	if u := strings.TrimSpace(src.VideoURL); u != "" {
-		videoURLs = append(videoURLs, u)
-	}
-	videoURLs = append(videoURLs, src.VideoBackupURLs...)
-	audioURLs := make([]string, 0, 1+len(src.AudioBackupURLs))
-	if u := strings.TrimSpace(src.AudioURL); u != "" {
-		audioURLs = append(audioURLs, u)
-	}
-	audioURLs = append(audioURLs, src.AudioBackupURLs...)
 
 	bridgeMux := http.NewServeMux()
 	bridgeMux.HandleFunc("/v", func(bw http.ResponseWriter, br *http.Request) {
@@ -398,7 +474,20 @@ func streamDirectMux(
 			_ = cmd.Process.Kill()
 		}
 		waitErr := cmd.Wait()
-		fCode, fMsg := getFatal()
+		fCode, fMsg, fUntil := getFatal()
+		if fCode == http.StatusTooManyRequests {
+			if !fUntil.IsZero() {
+				secs := int(math.Ceil(time.Until(fUntil).Seconds()))
+				if secs < 1 {
+					secs = 1
+				}
+				w.Header().Set("Retry-After", strconv.Itoa(secs))
+			}
+			UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, fMsg)
+			_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, fMsg)
+			http.Error(w, fMsg, http.StatusTooManyRequests)
+			return
+		}
 		if isTerminalAuthStatus(fCode) {
 			GlobalManager.RemoveDirectSource(taskID)
 			UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, fMsg)
@@ -438,7 +527,7 @@ func streamDirectMux(
 		}
 	}
 	waitErr := cmd.Wait()
-	fCode, fMsg := getFatal()
+	fCode, fMsg, _ := getFatal()
 
 	if copyErr == nil && waitErr == nil && upCtx.Err() == nil && fCode == 0 {
 		UpdateClaimTransfer(db, code, "completed", written, written, false, "")

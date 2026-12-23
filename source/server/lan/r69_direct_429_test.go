@@ -195,7 +195,7 @@ func TestR69_DirectMidStreamTruncationResumeVsNoDuplicateAppend(t *testing.T) {
 				return
 			}
 			rng := r.Header.Get("Range")
-			if rng != fmt.Sprintf("bytes=%d-", dropAt) {
+			if rng != fmt.Sprintf("bytes=%d-%d", dropAt, len(payload)-1) {
 				t.Errorf("unexpected resume Range: %q", rng)
 			}
 			slice := payload[dropAt:]

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
 	"net/url"
@@ -180,8 +181,12 @@ func openUpstreamWithRetry(
 	client *bilibili.BiliClient,
 	urls []string,
 	rangeHeader, ifRangeHeader string,
+	callerMax int,
 	onWait func(until time.Time, effectiveCap int, reason string),
 ) (*http.Response, string, func(), error) {
+	if callerMax < 1 {
+		callerMax = 1
+	}
 	var lastErr error
 	non429Attempts := 0
 	rate429Attempts := 0
@@ -190,7 +195,7 @@ func openUpstreamWithRetry(
 
 	for non429Attempts < 2 && rate429Attempts < max429Attempts && urlIdx < len(urls) {
 		targetURL := urls[urlIdx]
-		originLim, reqEpoch, release, perr := task.AcquireOriginPermits(ctx, targetURL, 1, nil, onWait)
+		originLim, reqEpoch, release, perr := task.AcquireOriginPermits(ctx, targetURL, callerMax, nil, onWait)
 		if perr != nil {
 			return nil, targetURL, nil, perr
 		}
@@ -203,10 +208,10 @@ func openUpstreamWithRetry(
 		if errors.As(err, &stErr) && stErr.Code == http.StatusTooManyRequests {
 			rate429Attempts++
 			// Commit full cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
-			_, effCap, until, _, rerr := originLim.Record429(reqEpoch, 1, stErr.RetryAfter, stErr.RetryAfterValid)
+			_, effCap, until, _, rerr := originLim.Record429(reqEpoch, callerMax, stErr.RetryAfter, stErr.RetryAfterValid)
 			release()
 			if onWait != nil {
-				_, reason, _ := originLim.Status(1)
+				_, reason, _ := originLim.Status(callerMax)
 				onWait(until, effCap, reason)
 			}
 			if rerr != nil {
@@ -290,7 +295,7 @@ func StreamDirect(
 		return
 	}
 
-	hasRange, reqStart, _, rErr := parseSingleByteRange(r.Header.Get("Range"))
+	hasRange, reqStart, reqEnd, rErr := parseSingleByteRange(r.Header.Get("Range"))
 	if rErr != nil {
 		http.Error(w, "无效的 Range 请求", http.StatusRequestedRangeNotSatisfiable)
 		return
@@ -327,7 +332,7 @@ func StreamDirect(
 		}
 		UpdateClaimTransfer(db, code, "streaming", 0, src.TotalBytes, src.KnownResumable != nil && *src.KnownResumable, msg)
 	}
-	resp, usedURL, initialPermitRelease, lastErr := openUpstreamWithRetry(upCtx, client, urls, rangeHeader, ifRangeHeader, onWait)
+	resp, usedURL, initialPermitRelease, lastErr := openUpstreamWithRetry(upCtx, client, urls, rangeHeader, ifRangeHeader, 1, onWait)
 	if lastErr != nil || resp == nil {
 		var rlErr *bilibili.RateLimitError
 		if errors.As(lastErr, &rlErr) {
@@ -396,16 +401,24 @@ func StreamDirect(
 	}
 	totalBytes := expectedBytes
 	actualStart := int64(0)
+	actualEnd := int64(-1)
+	if expectedBytes > 0 {
+		actualEnd = expectedBytes - 1
+	}
 
 	if hasRange && resp.StatusCode == http.StatusPartialContent {
-		s, _, tot, ok := parseContentRange(resp.Header.Get("Content-Range"))
-		if !ok || s != reqStart {
+		s, e, tot, ok := parseContentRange(resp.Header.Get("Content-Range"))
+		rangeLen := e - s + 1
+		if !ok || s != reqStart || (reqEnd >= 0 && e > reqEnd) || (tot > 0 && e >= tot) || (resp.ContentLength >= 0 && resp.ContentLength != rangeLen) {
 			msg := "上游返回了不匹配的 Range 响应，无法安全断点续传，请从头重新下载"
 			UpdateClaimTransfer(db, code, "interrupted", 0, src.TotalBytes, false, msg)
+			_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
 			http.Error(w, msg, http.StatusPreconditionFailed)
 			return
 		}
 		actualStart = s
+		actualEnd = e
+		expectedBytes = rangeLen
 		if tot > 0 {
 			totalBytes = tot
 		}
@@ -417,6 +430,7 @@ func StreamDirect(
 				msg := "上游媒体内容已变更，无法安全断点续传，请从头重新下载"
 				GlobalManager.UpdateDirectSourceMeta(taskID, respETag, respLastMod, totalBytes, upstreamResumable)
 				UpdateClaimTransfer(db, code, "interrupted", 0, totalBytes, false, msg)
+				_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
 				http.Error(w, msg, http.StatusPreconditionFailed)
 				return
 			}
@@ -425,6 +439,11 @@ func StreamDirect(
 		// Upstream ignored Range and returned the full representation from byte 0.
 		upstreamResumable = false
 		actualStart = 0
+		if expectedBytes > 0 {
+			actualEnd = expectedBytes - 1
+		} else {
+			actualEnd = -1
+		}
 	}
 
 	GlobalManager.UpdateDirectSourceMeta(taskID, respETag, respLastMod, totalBytes, upstreamResumable)
@@ -471,23 +490,34 @@ func StreamDirect(
 		w.WriteHeader(http.StatusOK)
 	}
 
-	bstats := StreamViaDirectBuffer(upCtx, w, resp.Body, resp.Body, tier, nil, func(n int64) {
+	var initReader io.Reader = resp.Body
+	if expectedBytes > 0 {
+		initReader = io.LimitReader(resp.Body, expectedBytes)
+	}
+	bstats := StreamViaDirectBuffer(upCtx, w, initReader, resp.Body, tier, nil, func(n int64) {
 		if counter != nil {
 			counter.Store(actualStart + n)
 		}
 	})
 	written, copyErr := bstats.Written, bstats.CopyErr
+	downstreamWriteErr := copyErr != nil && bstats.ReadErr == nil
 	releaseInitial()
 
-	// Mid-stream truncation safety: ONLY resume in-place when we have a strong ETag validator,
-	// known total length, upstream Range support, and the resume response strictly matches the
-	// exact byte offset (206 Partial Content + matching ETag). Never append byte-0 data to a partial stream.
-	for resumeAttempt := 0; resumeAttempt < 2 && expectedBytes > 0 && written > 0 && written < expectedBytes && upCtx.Err() == nil && !isClaimOrTaskRevoked(db, code, taskID); resumeAttempt++ {
+	// Mid-stream truncation safety: ONLY resume in-place when client write succeeded, we have a
+	// strong ETag validator, known total length, upstream Range support, and the resume response
+	// strictly matches the exact byte offset, bounded end, total length, and strong ETag.
+	// Never append byte-0 or unvalidated data to a partial stream, and never resume after client cancel/write error.
+	for resumeAttempt := 0; resumeAttempt < 2 && !downstreamWriteErr && expectedBytes > 0 && written > 0 && written < expectedBytes && upCtx.Err() == nil && !isClaimOrTaskRevoked(db, code, taskID); resumeAttempt++ {
 		if !upstreamResumable || !isStrongETag(respETag) || totalBytes <= 0 {
 			break
 		}
 		resumeOffset := actualStart + written
-		rResp, _, rRelease, rErr := openUpstreamWithRetry(upCtx, client, []string{usedURL}, fmt.Sprintf("bytes=%d-", resumeOffset), respETag, onWait)
+		remaining := expectedBytes - written
+		resumeRange := fmt.Sprintf("bytes=%d-", resumeOffset)
+		if actualEnd >= resumeOffset {
+			resumeRange = fmt.Sprintf("bytes=%d-%d", resumeOffset, actualEnd)
+		}
+		rResp, _, rRelease, rErr := openUpstreamWithRetry(upCtx, client, []string{usedURL}, resumeRange, respETag, 1, onWait)
 		if rErr != nil || rResp == nil {
 			copyErr = rErr
 			break
@@ -504,22 +534,24 @@ func StreamDirect(
 			upstreamResumable = false
 			break
 		}
-		rs, _, rtot, rok := parseContentRange(rResp.Header.Get("Content-Range"))
-		if !rok || rs != resumeOffset || (rtot > 0 && rtot != totalBytes) {
+		rs, re, rtot, rok := parseContentRange(rResp.Header.Get("Content-Range"))
+		resumeLen := re - rs + 1
+		if !rok || rs != resumeOffset || rtot != totalBytes || re < rs || (actualEnd >= 0 && re > actualEnd) || resumeLen > remaining || (rResp.ContentLength >= 0 && rResp.ContentLength != resumeLen) {
 			closeResume()
-			copyErr = errors.New("上游续传偏移量不匹配，已中止以防内容错位")
+			copyErr = errors.New("上游续传范围与总长不匹配，已中止以防内容错位")
 			upstreamResumable = false
 			break
 		}
 		rETag := strings.TrimSpace(rResp.Header.Get("ETag"))
-		if rETag != "" && (!isStrongETag(rETag) || rETag != respETag) {
+		if !isStrongETag(rETag) || rETag != respETag {
 			closeResume()
-			copyErr = errors.New("上游媒体内容已变更，已中止以防混拼")
+			copyErr = errors.New("上游续传缺少匹配的强 ETag 验证符，已中止以防混拼")
 			upstreamResumable = false
 			break
 		}
 		baseWritten := written
-		rstats := StreamViaDirectBuffer(upCtx, w, rResp.Body, rResp.Body, tier, nil, func(n int64) {
+		rReader := io.LimitReader(rResp.Body, resumeLen)
+		rstats := StreamViaDirectBuffer(upCtx, w, rReader, rResp.Body, tier, nil, func(n int64) {
 			if counter != nil {
 				counter.Store(actualStart + baseWritten + n)
 			}
@@ -527,16 +559,21 @@ func StreamDirect(
 		closeResume()
 		written += rstats.Written
 		copyErr = rstats.CopyErr
-		if copyErr != nil {
+		downstreamWriteErr = copyErr != nil && rstats.ReadErr == nil
+		if copyErr != nil || downstreamWriteErr {
 			break
 		}
 	}
 	totalTransferred := actualStart + written
 
-	if copyErr == nil && (expectedBytes < 0 || written == expectedBytes) && upCtx.Err() == nil {
+	if copyErr == nil && !downstreamWriteErr && (expectedBytes < 0 || written == expectedBytes) && upCtx.Err() == nil {
 		if hasRange && totalBytes > 0 && totalTransferred < totalBytes {
 			// Clean intermediate Range chunk: remain confirmed/resumable for subsequent chunks.
 			UpdateClaimTransfer(db, code, "confirmed", totalTransferred, totalBytes, true, "")
+			return
+		}
+		if hasRange && actualStart > 0 && (totalBytes <= 0 || totalTransferred != totalBytes) {
+			UpdateClaimTransfer(db, code, "confirmed", totalTransferred, totalBytes, upstreamResumable, "")
 			return
 		}
 		UpdateClaimTransfer(db, code, "completed", totalTransferred, totalBytes, upstreamResumable, "")
