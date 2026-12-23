@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"sync"
+	"time"
 )
 
 func (t *Task) Start() {
@@ -169,7 +170,7 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 				}
 			}
 			if t.IncludeDanmaku && t.DownloadType != "audio" {
-				assPath, dmErr := t.prepareDanmaku(client)
+				assPath, dmErr := t.prepareDanmakuWithOptions(client, threads, taskConnSem)
 				if dmErr != nil {
 					setErr(dmErr)
 					return firstErr
@@ -197,7 +198,7 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				assPath, dmErr := t.prepareDanmaku(client)
+				assPath, dmErr := t.prepareDanmakuWithOptions(client, threads, taskConnSem)
 				if dmErr != nil {
 					setErr(dmErr)
 					return
@@ -259,12 +260,32 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 }
 
 func (t *Task) prepareDanmaku(client *bilibili.BiliClient) (string, error) {
+	return t.prepareDanmakuWithOptions(client, GetDownloadThreads(), nil)
+}
+
+func (t *Task) prepareDanmakuWithOptions(client *bilibili.BiliClient, threads int, taskConnSem *util.Semaphore) (string, error) {
 	mode := "sidecar"
 	if t.EffectiveOutputExt() == ".mkv" {
 		mode = "embedded"
 	}
+	if threads < 1 {
+		threads = 1
+	}
+	dmWorkers := 4
+	if threads < dmWorkers {
+		dmWorkers = threads
+	}
 	t.reportDanmaku("fetching", 0.05, 0, 0, 0, 0, mode, "正在拉取弹幕分段…")
-	elems, fstats, err := danmaku.FetchAll(t.context(), client, t.Bvid, t.Cid, t.Duration, func(doneSegs, totalSegs, count int) {
+	elems, fstats, err := danmaku.FetchAllWithOptions(t.context(), client, t.Bvid, t.Cid, t.Duration, danmaku.FetchOptions{
+		MaxWorkers: dmWorkers,
+		AcquireSlot: func(ctx context.Context) (func(), error) {
+			return acquireConnSlots(ctx, taskConnSem)
+		},
+		OnThrottle: func(until time.Time, effectiveCap int, reason string) {
+			t.SetOriginThrottle(threads, effectiveCap, reason, until)
+			t.reportDanmaku("fetching", 0.05, 0, 0, 0, 0, mode, reason)
+		},
+	}, func(doneSegs, totalSegs, count int) {
 		pct := 0.1
 		if totalSegs > 0 {
 			pct = 0.1 + 0.7*float64(doneSegs)/float64(totalSegs)

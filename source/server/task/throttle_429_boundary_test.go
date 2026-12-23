@@ -359,10 +359,7 @@ func TestR68Boundary_QueuedWaiterAnd429ReleaseOrderNoCooldownLeak(t *testing.T) 
 		limA := originThrottles.Get(srvA.URL + "/a1.bin")
 		deadline := time.Now().Add(2 * time.Second)
 		for time.Now().Before(deadline) {
-			limA.mu.Lock()
-			act := limA.active
-			limA.mu.Unlock()
-			if act >= 2 {
+			if limA.ActiveCountForTest() >= 2 {
 				break
 			}
 			time.Sleep(5 * time.Millisecond)

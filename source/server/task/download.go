@@ -455,33 +455,6 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 	return s, e, t, true
 }
 
-func acquireRequestPermits(ctx context.Context, originLim *originLimiter, threads int, taskSem *util.Semaphore, onWait func(until time.Time, effCap int, reason string)) (uint64, func(), error) {
-	for {
-		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, threads, onWait)
-		if oerr != nil {
-			return 0, nil, oerr
-		}
-		slotRelease, aerr := acquireConnSlots(ctx, taskSem)
-		if aerr != nil {
-			originRelease()
-			return 0, nil, aerr
-		}
-		if !originLim.AllowDispatch(reqEpoch, threads) {
-			slotRelease()
-			originRelease()
-			continue
-		}
-		var once sync.Once
-		releaseAll := func() {
-			once.Do(func() {
-				slotRelease()
-				originRelease()
-			})
-		}
-		return reqEpoch, releaseAll, nil
-	}
-}
-
 func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, threads int, t *Task, media string, taskSem *util.Semaphore, gate *backoffGate, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, *originLimiter, uint64, func(), error) {
 	var lastErr error
 	targetURL := urls[attemptOffset%len(urls)]
@@ -492,8 +465,7 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 		if err := gate.Wait(ctx); err != nil {
 			return nil, "", nil, 0, nil, err
 		}
-		originLim := originThrottles.Get(targetURL)
-		reqEpoch, release, perr := acquireRequestPermits(ctx, originLim, threads, taskSem, func(until time.Time, effCap int, reason string) {
+		originLim, reqEpoch, release, perr := AcquireOriginPermits(ctx, targetURL, threads, taskSem, func(until time.Time, effCap int, reason string) {
 			if t != nil {
 				t.setTrackThrottle(media, threads, effCap, reason, until)
 			}
@@ -886,8 +858,7 @@ func downloadChunkWithRetry(
 		if err := gate.Wait(ctx); err != nil {
 			return err
 		}
-		originLim := originThrottles.Get(targetURL)
-		reqEpoch, release, perr := acquireRequestPermits(ctx, originLim, threads, taskSem, func(until time.Time, effCap int, reason string) {
+		originLim, reqEpoch, release, perr := AcquireOriginPermits(ctx, targetURL, threads, taskSem, func(until time.Time, effCap int, reason string) {
 			if t != nil {
 				t.setTrackThrottle(media, threads, effCap, reason, until)
 			}
@@ -1143,9 +1114,8 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 	// Transparently resume dropped single-stream downloads ONLY with a strong ETag validator (If-Range).
 	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && strongValidator != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
 		retries++
-		originLim := originThrottles.Get(usedURL)
 		t.setTrackMeta(media, host, 0, 0, 1, retries)
-		reqEpoch, release, perr := acquireRequestPermits(ctx, originLim, threads, opts.TaskConnSem, func(until time.Time, effCap int, reason string) {
+		originLim, reqEpoch, release, perr := AcquireOriginPermits(ctx, usedURL, threads, opts.TaskConnSem, func(until time.Time, effCap int, reason string) {
 			t.setTrackThrottle(media, threads, effCap, reason, until)
 		})
 		if perr != nil {

@@ -120,15 +120,82 @@ func convertBCCToSRT(raw []byte) ([]byte, error) {
 	return []byte(sb.String()), nil
 }
 
-func downloadSubtitleTrack(ctx context.Context, client *bilibili.BiliClient, tr TrackSpec, basePath string) (string, string, error) {
-	resp, err := client.StreamGET(ctx, tr.URL)
-	if err != nil {
-		return "", "", err
+func downloadSubtitleTrack(ctx context.Context, client *bilibili.BiliClient, tr TrackSpec, basePath string, t *Task, threads int, taskSem *util.Semaphore) (string, string, error) {
+	if threads < 1 {
+		threads = 1
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
-	if err != nil {
-		return "", "", err
+	c := *client
+	c.Context = ctx
+	var data []byte
+	var lastErr error
+	non429Attempts := 0
+	rate429Attempts := 0
+	const max429Attempts = bilibili.MaxConsecutive429Waves + 2
+
+	for non429Attempts < 3 && rate429Attempts < max429Attempts {
+		if err := ctx.Err(); err != nil {
+			return "", "", err
+		}
+		originLim, reqEpoch, release, perr := AcquireOriginPermits(ctx, tr.URL, threads, taskSem, func(until time.Time, effCap int, reason string) {
+			if t != nil {
+				t.SetOriginThrottle(threads, effCap, reason, until)
+			}
+		})
+		if perr != nil {
+			return "", "", perr
+		}
+		resp, err := c.StreamGET(ctx, tr.URL)
+		if err != nil {
+			var status *bilibili.HTTPStatusError
+			if errors.As(err, &status) && status.Code == 429 {
+				rate429Attempts++
+				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
+				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				release()
+				if t != nil {
+					_, reason, _ := originLim.Status(threads)
+					t.SetOriginThrottle(threads, effCap, reason, until)
+				}
+				if rerr != nil {
+					return "", "", rerr
+				}
+				lastErr = err
+				// Stay on exact same tr.URL on 429; never switch mirrors/identities.
+				continue
+			}
+			release()
+			if errors.As(err, &status) && status.Code >= 400 && status.Code < 500 {
+				return "", "", err
+			}
+			lastErr = err
+			non429Attempts++
+			if non429Attempts >= 3 {
+				break
+			}
+			timer := time.NewTimer(time.Duration(non429Attempts) * 200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", "", ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		originLim.RecordSuccess(reqEpoch)
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
+		_ = resp.Body.Close()
+		release()
+		if rerr != nil {
+			lastErr = rerr
+			non429Attempts++
+			continue
+		}
+		data = body
+		lastErr = nil
+		break
+	}
+	if lastErr != nil {
+		return "", "", lastErr
 	}
 	if len(data) == 0 {
 		return "", "", errors.New("字幕文件为空")
@@ -174,14 +241,29 @@ func downloadSubtitleTrack(ctx context.Context, client *bilibili.BiliClient, tr 
 		outExt = ".srt"
 	}
 	dst := basePath + outExt
-	if err := os.WriteFile(dst, outBytes, 0644); err != nil {
-		return "", "", err
+	tmpFile, terr := os.CreateTemp(filepath.Dir(dst), filepath.Base(dst)+".part-*")
+	if terr != nil {
+		return "", "", terr
+	}
+	tmpPath := tmpFile.Name()
+	if _, werr := tmpFile.Write(outBytes); werr != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", "", werr
+	}
+	if cerr := tmpFile.Close(); cerr != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", cerr
 	}
 	if codec == "ass" {
-		if _, err := danmaku.ValidateASSFile(dst); err != nil {
-			_ = os.Remove(dst)
+		if _, err := danmaku.ValidateASSFile(tmpPath); err != nil {
+			_ = os.Remove(tmpPath)
 			return "", "", err
 		}
+	}
+	if rerr := os.Rename(tmpPath, dst); rerr != nil {
+		_ = os.Remove(tmpPath)
+		return "", "", rerr
 	}
 	return dst, codec, nil
 }
@@ -303,7 +385,7 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 					return err
 				}
 				base := filepath.Join(t.Folder, fmt.Sprintf("%d.mt.s%d", t.ID, i))
-				subPath, subCodec, err := downloadSubtitleTrack(t.context(), client, s, base)
+				subPath, subCodec, err := downloadSubtitleTrack(t.context(), client, s, base, t, threads, taskConnSem)
 				if err != nil {
 					return fmt.Errorf("下载字幕轨 %d 失败：%w", i+1, err)
 				}
@@ -312,7 +394,7 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 				dlSubs[i] = downloadedTrack{spec: s, path: subPath}
 			}
 			if t.IncludeDanmaku && len(videos) > 0 {
-				assPath, dmErr := t.prepareDanmaku(client)
+				assPath, dmErr := t.prepareDanmakuWithOptions(client, threads, taskConnSem)
 				if dmErr != nil {
 					return dmErr
 				}

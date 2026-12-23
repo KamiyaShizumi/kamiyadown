@@ -101,9 +101,24 @@ func streamDirectMux(
 		if src.DanmakuFetcher != nil {
 			elems, fstats, derr = src.DanmakuFetcher(upCtx, client)
 		} else {
-			elems, fstats, derr = danmaku.FetchAll(upCtx, client, src.Bvid, src.Cid, src.Duration, nil)
+			elems, fstats, derr = danmaku.FetchAllWithOptions(upCtx, client, src.Bvid, src.Cid, src.Duration, danmaku.FetchOptions{
+				MaxWorkers: 4,
+				AcquireSlot: func(ctx context.Context) (func(), error) {
+					return task.AcquireGlobalConnSlot(ctx, nil)
+				},
+				OnThrottle: func(until time.Time, effCap int, reason string) {
+					task.ReportTaskOriginThrottle(taskID, 4, effCap, reason, until)
+				},
+			}, nil)
 		}
 		if derr != nil {
+			var rlErr *bilibili.RateLimitError
+			if errors.As(derr, &rlErr) {
+				UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, rlErr.Message)
+				_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, rlErr.Message)
+				http.Error(w, rlErr.Message, http.StatusTooManyRequests)
+				return
+			}
 			msg := fmt.Sprintf("直传弹幕获取失败：%v（如需无字幕直传，请取消勾选「包含弹幕」）", derr)
 			UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, msg)
 			_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
@@ -177,8 +192,16 @@ func streamDirectMux(
 			return
 		}
 		rangeHdr := strings.TrimSpace(br.Header.Get("Range"))
-		resp, err := openUpstreamWithRetry(upCtx, client, urls, rangeHdr, "")
+		resp, _, release, err := openUpstreamWithRetry(upCtx, client, urls, rangeHdr, "", func(until time.Time, effCap int, reason string) {
+			task.ReportTaskOriginThrottle(taskID, 1, effCap, reason, until)
+		})
 		if err != nil || resp == nil {
+			var rlErr *bilibili.RateLimitError
+			if errors.As(err, &rlErr) {
+				recordFatal(http.StatusTooManyRequests, rlErr.Message)
+				http.Error(bw, rlErr.Message, http.StatusTooManyRequests)
+				return
+			}
 			var stErr *bilibili.HTTPStatusError
 			if errors.As(err, &stErr) {
 				if stErr.Code == http.StatusRequestedRangeNotSatisfiable {
@@ -198,7 +221,12 @@ func streamDirectMux(
 			http.Error(bw, "upstream error", http.StatusBadGateway)
 			return
 		}
-		defer resp.Body.Close()
+		defer func() {
+			_ = resp.Body.Close()
+			if release != nil {
+				release()
+			}
+		}()
 		if ct := resp.Header.Get("Content-Type"); ct != "" {
 			bw.Header().Set("Content-Type", ct)
 		}

@@ -1,6 +1,7 @@
 package task
 
 import (
+	"kamiyadown/bilibili"
 	"kamiyadown/util"
 	"context"
 	"database/sql"
@@ -71,6 +72,9 @@ type Task struct {
 	mergeStage            *MergeSnapshot
 	danmakuTrack          *DanmakuSnapshot
 	configuredConnections int
+	throttleEffective     int
+	throttleReason        string
+	throttleUntil         time.Time
 	ctx                   context.Context
 	cancel         context.CancelFunc
 	canceledByUser bool
@@ -241,6 +245,44 @@ func (t *Task) setConfiguredConnections(n int) {
 	t.mu.Lock()
 	t.configuredConnections = n
 	t.mu.Unlock()
+}
+
+// SetOriginThrottle records task-level origin rate-limit state (used by subtitle, danmaku, and direct paths).
+func (t *Task) SetOriginThrottle(configured, effective int, reason string, cooldownUntil time.Time) {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if configured > 0 && t.configuredConnections == 0 {
+		t.configuredConnections = configured
+	}
+	t.throttleEffective = effective
+	t.throttleReason = reason
+	if !cooldownUntil.IsZero() && bilibili.ThrottleNow().Before(cooldownUntil) {
+		t.throttleUntil = cooldownUntil
+	} else {
+		t.throttleUntil = time.Time{}
+	}
+}
+
+// ReportTaskOriginThrottle updates origin rate-limit telemetry on an active task by ID.
+func ReportTaskOriginThrottle(taskID int64, configured, effective int, reason string, cooldownUntil time.Time) {
+	if taskID <= 0 {
+		return
+	}
+	GlobalTaskMux.Lock()
+	var target *Task
+	for _, tk := range GlobalTaskList {
+		if tk.ID == taskID {
+			target = tk
+			break
+		}
+	}
+	GlobalTaskMux.Unlock()
+	if target != nil {
+		target.SetOriginThrottle(configured, effective, reason, cooldownUntil)
+	}
 }
 
 func (t *Task) setTrackThrottle(media string, configured, effective int, reason string, cooldownUntil time.Time) {
@@ -520,6 +562,15 @@ func (t *Task) Snapshot() Snapshot {
 		}
 	}
 	configuredConns := t.configuredConnections
+	if t.throttleEffective > 0 && (effectiveConns == 0 || t.throttleEffective < effectiveConns) {
+		effectiveConns = t.throttleEffective
+	}
+	if throttleReason == "" && t.throttleReason != "" {
+		throttleReason = t.throttleReason
+	}
+	if !t.throttleUntil.IsZero() && now.Before(t.throttleUntil) && t.throttleUntil.After(latestCooldown) {
+		latestCooldown = t.throttleUntil
+	}
 	if effectiveConns == 0 && configuredConns > 0 {
 		effectiveConns = configuredConns
 	}

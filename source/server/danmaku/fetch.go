@@ -3,7 +3,6 @@ package danmaku
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"kamiyadown/bilibili"
 	"sort"
@@ -14,42 +13,131 @@ import (
 	"time"
 )
 
-const (
+var (
 	dmWebViewURL = "https://api.bilibili.com/x/v2/dm/web/view"
 	dmWebSegURL  = "https://api.bilibili.com/x/v2/dm/web/seg.so"
 )
 
-func fetchBytes(ctx context.Context, client *bilibili.BiliClient, rawURL string, params map[string]string) ([]byte, int, error) {
+// SetEndpointsForTest temporarily overrides the danmaku view and segment endpoints for isolated tests.
+func SetEndpointsForTest(viewURL, segURL string) func() {
+	prevView, prevSeg := dmWebViewURL, dmWebSegURL
+	dmWebViewURL = viewURL
+	dmWebSegURL = segURL
+	return func() {
+		dmWebViewURL = prevView
+		dmWebSegURL = prevSeg
+	}
+}
+
+// FetchOptions configures shared origin rate-limiting and concurrency for danmaku fetching.
+type FetchOptions struct {
+	MaxWorkers  int
+	AcquireSlot func(ctx context.Context) (func(), error)
+	OnThrottle  func(until time.Time, effectiveCap int, reason string)
+}
+
+func acquireDanmakuPermits(ctx context.Context, originLim *bilibili.OriginLimiter, callerMax int, opts FetchOptions) (uint64, func(), error) {
+	for {
+		reqEpoch, originRelease, oerr := originLim.Acquire(ctx, callerMax, opts.OnThrottle)
+		if oerr != nil {
+			return 0, nil, oerr
+		}
+		var slotRelease func()
+		if opts.AcquireSlot != nil {
+			var aerr error
+			slotRelease, aerr = opts.AcquireSlot(ctx)
+			if aerr != nil {
+				originRelease()
+				return 0, nil, aerr
+			}
+		} else {
+			slotRelease = func() {}
+		}
+		if !originLim.AllowDispatch(reqEpoch, callerMax) {
+			slotRelease()
+			originRelease()
+			continue
+		}
+		var once sync.Once
+		releaseAll := func() {
+			once.Do(func() {
+				slotRelease()
+				originRelease()
+			})
+		}
+		return reqEpoch, releaseAll, nil
+	}
+}
+
+func fetchBytes(ctx context.Context, client *bilibili.BiliClient, rawURL string, params map[string]string, opts FetchOptions) ([]byte, int, error) {
 	c := *client
 	c.Context = ctx
+	callerMax := opts.MaxWorkers
+	if callerMax < 1 {
+		callerMax = 1
+	}
+	originLim := bilibili.OriginThrottles.Get(rawURL)
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	non429Attempts := 0
+	rate429Attempts := 0
+	const max429Attempts = bilibili.MaxConsecutive429Waves + 2
+
+	for non429Attempts < 3 && rate429Attempts < max429Attempts {
 		if ctx.Err() != nil {
 			return nil, 0, ctx.Err()
+		}
+		reqEpoch, release, perr := acquireDanmakuPermits(ctx, originLim, callerMax, opts)
+		if perr != nil {
+			return nil, 0, perr
 		}
 		resp, err := c.SimpleGET(rawURL, params)
 		if err != nil {
 			var statusErr *bilibili.HTTPStatusError
+			if errors.As(err, &statusErr) && statusErr.Code == 429 {
+				rate429Attempts++
+				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
+				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, callerMax, statusErr.RetryAfter, statusErr.RetryAfterValid)
+				release()
+				if opts.OnThrottle != nil {
+					_, reason, _ := originLim.Status(callerMax)
+					opts.OnThrottle(until, effCap, reason)
+				}
+				if rerr != nil {
+					return nil, 429, rerr
+				}
+				lastErr = err
+				continue
+			}
+			release()
 			if errors.As(err, &statusErr) {
 				if statusErr.Code == 304 {
 					return nil, 304, nil
 				}
-				if statusErr.Code >= 400 && statusErr.Code < 500 && statusErr.Code != 429 {
+				if statusErr.Code >= 400 && statusErr.Code < 500 {
 					return nil, statusErr.Code, err
 				}
 			}
 			lastErr = err
+			non429Attempts++
+			if non429Attempts >= 3 {
+				break
+			}
+			timer := time.NewTimer(time.Duration(non429Attempts) * 250 * time.Millisecond)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return nil, 0, ctx.Err()
-			case <-time.After(time.Duration(attempt+1) * 250 * time.Millisecond):
+			case <-timer.C:
 			}
 			continue
 		}
+		originLim.RecordSuccess(reqEpoch)
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, 32*1024*1024))
 		resp.Body.Close()
+		release()
 		if rerr != nil {
 			lastErr = rerr
+			non429Attempts++
 			continue
 		}
 		return body, resp.StatusCode, nil
@@ -90,15 +178,37 @@ func FetchAll(
 	durationSec int,
 	onProgress func(doneSegs, totalSegs, count int),
 ) ([]Elem, FetchStats, error) {
+	return FetchAllWithOptions(ctx, client, bvid, cid, durationSec, FetchOptions{MaxWorkers: 4}, onProgress)
+}
+
+// FetchAllWithOptions fetches all danmaku segments while sharing the process-wide origin throttle coordinator.
+func FetchAllWithOptions(
+	ctx context.Context,
+	client *bilibili.BiliClient,
+	bvid string,
+	cid int,
+	durationSec int,
+	opts FetchOptions,
+	onProgress func(doneSegs, totalSegs, count int),
+) ([]Elem, FetchStats, error) {
 	if client == nil {
 		return nil, FetchStats{}, errors.New("danmaku client is nil")
 	}
 	if cid <= 0 {
 		return nil, FetchStats{}, errors.New("invalid cid for danmaku")
 	}
+	workers := opts.MaxWorkers
+	if workers <= 0 {
+		workers = 4
+	} else if workers > 4 {
+		workers = 4
+	}
+	opts.MaxWorkers = workers
+
 	var stats FetchStats
 
-	// 1. Fetch web/view metadata (gracefully fall back to duration calculation if unavailable).
+	// 1. Fetch web/view metadata (gracefully fall back to duration calculation on non-fatal errors,
+	//    but immediately propagate cancelation and fatal rate-limit errors).
 	var meta ViewMeta
 	viewParams := map[string]string{
 		"type": "1",
@@ -107,8 +217,13 @@ func FetchAll(
 	if aid := BVToAid(bvid); aid > 0 {
 		viewParams["pid"] = strconv.FormatInt(aid, 10)
 	}
-	viewRaw, _, viewErr := fetchBytes(ctx, client, dmWebViewURL, viewParams)
-	if viewErr == nil && len(viewRaw) > 0 {
+	viewRaw, _, viewErr := fetchBytes(ctx, client, dmWebViewURL, viewParams, opts)
+	if viewErr != nil {
+		var rlErr *bilibili.RateLimitError
+		if errors.Is(viewErr, context.Canceled) || errors.Is(viewErr, context.DeadlineExceeded) || errors.As(viewErr, &rlErr) {
+			return nil, stats, viewErr
+		}
+	} else if len(viewRaw) > 0 {
 		if decoded, err := DecodeWebViewReply(viewRaw); err == nil {
 			meta = decoded
 		}
@@ -144,7 +259,7 @@ func FetchAll(
 		onProgress(0, totalSegs, 0)
 	}
 
-	// 2. Fetch seg.so segments concurrently.
+	// 2. Fetch seg.so segments concurrently (strictly bounded by opts.MaxWorkers and origin throttle).
 	type segResult struct {
 		elems []Elem
 		err   error
@@ -156,9 +271,11 @@ func FetchAll(
 	}
 	close(jobs)
 
+	segCtx, segCancel := context.WithCancel(ctx)
+	defer segCancel()
+
 	var doneSegs atomic.Int32
 	var totalItems atomic.Int32
-	workers := 4
 	if totalSegs < workers {
 		workers = totalSegs
 	}
@@ -168,11 +285,21 @@ func FetchAll(
 		go func() {
 			defer wg.Done()
 			for seg := range jobs {
-				raw, status, err := fetchBytes(ctx, client, dmWebSegURL, map[string]string{
+				if segCtx.Err() != nil {
+					results[seg-1] = segResult{err: segCtx.Err()}
+					continue
+				}
+				raw, status, err := fetchBytes(segCtx, client, dmWebSegURL, map[string]string{
 					"type":          "1",
 					"oid":           strconv.Itoa(cid),
 					"segment_index": strconv.Itoa(seg),
-				})
+				}, opts)
+				var rlErr *bilibili.RateLimitError
+				if errors.As(err, &rlErr) {
+					results[seg-1] = segResult{err: err}
+					segCancel()
+					continue
+				}
 				var elems []Elem
 				if err == nil && status != 304 && len(raw) > 0 {
 					var state int32
@@ -194,13 +321,18 @@ func FetchAll(
 
 	// 3. Fetch specialDms .bin packages (Mode 9 BAS / special danmaku).
 	for idx, rawURL := range meta.SpecialDMs {
+		if ctx.Err() != nil {
+			results[totalSegs+idx] = segResult{err: ctx.Err()}
+			continue
+		}
 		target := strings.TrimSpace(rawURL)
 		if strings.HasPrefix(target, "http://") {
 			target = "https://" + strings.TrimPrefix(target, "http://")
 		}
-		raw, status, err := fetchBytes(ctx, client, target, nil)
-		if err != nil && strings.HasPrefix(rawURL, "http://") {
-			raw, status, err = fetchBytes(ctx, client, rawURL, nil)
+		raw, status, err := fetchBytes(ctx, client, target, nil, opts)
+		var rlErr *bilibili.RateLimitError
+		if err != nil && status != 429 && !errors.As(err, &rlErr) && strings.HasPrefix(rawURL, "http://") {
+			raw, status, err = fetchBytes(ctx, client, rawURL, nil, opts)
 		}
 		var elems []Elem
 		if err == nil && status != 304 && len(raw) > 0 {
@@ -249,26 +381,21 @@ func FetchAll(
 				stats.Mode7Count++
 			case 9:
 				stats.Mode9Count++
-			case 8:
-				stats.SkippedCode++
 			default:
 				stats.NormalCount++
 			}
 		}
 	}
-	if len(all) == 0 && segErrors > 0 && firstErr != nil {
-		return nil, stats, fmt.Errorf("弹幕分段拉取失败：%w", firstErr)
+	if len(all) == 0 && firstErr != nil {
+		return nil, stats, firstErr
 	}
-	if segErrors > 0 && len(all) > 0 {
-		stats.Warning = fmt.Sprintf("部分弹幕分段拉取失败（%d 个分段）", segErrors)
+	if segErrors > 0 && firstErr != nil {
+		stats.Warning = firstErr.Error()
 	}
 
 	sort.SliceStable(all, func(i, j int) bool {
 		if all[i].Progress != all[j].Progress {
 			return all[i].Progress < all[j].Progress
-		}
-		if all[i].CTime != all[j].CTime {
-			return all[i].CTime < all[j].CTime
 		}
 		return all[i].ID < all[j].ID
 	})

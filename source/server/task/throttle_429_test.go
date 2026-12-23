@@ -225,9 +225,9 @@ func TestAdaptive429_CoalescingAndMultiStepDown(t *testing.T) {
 // (never retrying early) and conservative backoff when Retry-After is invalid.
 func TestAdaptive429_RetryAfterHTTPDateAndInvalidFallback(t *testing.T) {
 	resetOriginThrottlesForTest()
-	origBase := default429BaseBackoff
-	default429BaseBackoff = 200 * time.Millisecond
-	defer func() { default429BaseBackoff = origBase }()
+	origBase := bilibili.Default429BaseBackoff
+	bilibili.Default429BaseBackoff = 200 * time.Millisecond
+	defer func() { bilibili.Default429BaseBackoff = origBase }()
 
 	payload, wantSHA := buildDeterministicPayload(2*1024*1024, uint64(r67Seed+77))
 	var reqCount atomic.Int32
@@ -304,9 +304,9 @@ func TestAdaptive429_LongRetryAfterNoTruncate(t *testing.T) {
 // stay on the same URL (never rotate mirrors to bypass) and abort after bounded waves.
 func TestAdaptive429_ContinuousRejectionStopsCleanlyAndNoMirrorBypass(t *testing.T) {
 	resetOriginThrottlesForTest()
-	origBase := default429BaseBackoff
-	default429BaseBackoff = 50 * time.Millisecond
-	defer func() { default429BaseBackoff = origBase }()
+	origBase := bilibili.Default429BaseBackoff
+	bilibili.Default429BaseBackoff = 50 * time.Millisecond
+	defer func() { bilibili.Default429BaseBackoff = origBase }()
 
 	var hitA, hitB atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
