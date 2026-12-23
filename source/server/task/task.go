@@ -58,6 +58,12 @@ type TaskInitOption struct {
 	QueuePriority         int64              `json:"queuePriority,omitempty"`      // higher runs next; 0 = FIFO
 	QueuePosition         int                `json:"queuePosition,omitempty"`      // live 1-based waiting position (relative to visible owner)
 	QueueHeld             bool               `json:"queueHeld,omitempty"`          // live held flag (waiting only, never holds a slot)
+	ConfiguredConnections int                `json:"configuredConnections,omitempty"` // response-enriched (non-DB)
+	EffectiveConnections  int                `json:"effectiveConnections,omitempty"`  // response-enriched (non-DB)
+	ActiveConnections     int                `json:"activeConnections,omitempty"`     // response-enriched (non-DB)
+	ThrottleReason        string             `json:"throttleReason,omitempty"`        // response-enriched (non-DB, sanitized)
+	CooldownUntil         string             `json:"cooldownUntil,omitempty"`         // response-enriched (non-DB, RFC3339Nano, retained past expiry)
+	DirectDualTrackAbort  bool               `json:"directDualTrackAbort,omitempty"`  // response-enriched (non-DB)
 	MultiTrack            *MultiTrackSpec    `json:"multiTrack,omitempty"`         // opt-in MKV-only multi-track manifest
 	EstimatedBytes        int64              `json:"estimatedBytes,omitempty"`     // createTask input only
 	KnownBytes         int64              `json:"knownBytes,omitempty"`         // createTask input only

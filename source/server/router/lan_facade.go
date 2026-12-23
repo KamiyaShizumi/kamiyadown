@@ -386,6 +386,7 @@ func LANWorkbenchAPI() http.Handler {
 		sanitized := sanitizeTasks(tasks)
 		task.ApplyQueuePositions(sanitized)
 		task.ApplyRetryFollowups(util.MustGetDB(), sanitized, sess.ID, true)
+		task.ApplyThrottleOutcomes(sanitized)
 		util.Res{Success: true, Message: "获取成功", Data: sanitized}.Write(w)
 	})
 	mux.HandleFunc("/getActiveTask", func(w http.ResponseWriter, r *http.Request) {

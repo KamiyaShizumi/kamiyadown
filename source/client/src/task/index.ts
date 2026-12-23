@@ -50,8 +50,9 @@ import {
     trackStateLabels,
     transferPhase,
 } from './transfer'
+import { resolveDirectThrottleView } from './directThrottle'
 
-type ViewTask = TaskInDB & {
+type ViewTask = Omit<TaskInDB, 'activeConnections' | 'configuredConnections' | 'effectiveConnections' | 'throttleReason' | 'cooldownUntil' | 'directDualTrackAbort'> & {
     state: State<TaskStatus>
     progress: State<number>
     step: State<string>
@@ -75,6 +76,7 @@ type ViewTask = TaskInDB & {
     effectiveConnections: State<number>
     throttleReason: State<string>
     cooldownUntil: State<string>
+    directDualTrackAbort: State<boolean>
     errorText: State<string>
     streamSummary: State<string>
     stageStatusState: State<string>
@@ -316,11 +318,12 @@ export class TaskRoute {
             avgSpeed: van.state(0),
             etaSeconds: van.state(0),
             elapsedSeconds: van.state(0),
-            activeConnections: van.state(0),
-            configuredConnections: van.state(0),
-            effectiveConnections: van.state(0),
-            throttleReason: van.state(''),
-            cooldownUntil: van.state(''),
+            activeConnections: van.state(task.status === 'running' ? Math.max(0, task.activeConnections || 0) : 0),
+            configuredConnections: van.state(Math.max(0, task.configuredConnections || 0)),
+            effectiveConnections: van.state(Math.max(0, task.effectiveConnections || 0)),
+            throttleReason: van.state(task.throttleReason || ''),
+            cooldownUntil: van.state(task.cooldownUntil || ''),
+            directDualTrackAbort: van.state(Boolean(task.directDualTrackAbort)),
             errorText: van.state(task.errorMessage || ''),
             streamSummary: van.state(task.streamInfo || ''),
             stageStatusState: van.state(task.stageStatus || ''),
@@ -353,23 +356,24 @@ export class TaskRoute {
         return `冷却等待 ${remainSec}s（至 ${hh}:${mm}:${ss}）`
     }
 
+    private needsCooldownTick(t: ViewTask, nowMs: number): boolean {
+        if (!t.cooldownUntil.val) return false
+        const isActive = t.state.val === 'running'
+        const isDirectInterrupted = t.deliveryMode === 'direct' && (t.state.val === 'error' || t.stageStatusState.val === 'interrupted')
+        if (!isActive && !isDirectInterrupted) return false
+        const ms = Date.parse(t.cooldownUntil.val)
+        return Number.isFinite(ms) && ms > nowMs
+    }
+
     private ensureCooldownClock() {
         const now = Date.now()
-        const hasActiveCooldown = this.tasks.val.some(t => {
-            if (t.state.val !== 'running' || !t.cooldownUntil.val) return false
-            const ms = Date.parse(t.cooldownUntil.val)
-            return Number.isFinite(ms) && ms > now
-        })
+        const hasActiveCooldown = this.tasks.val.some(t => this.needsCooldownTick(t, now))
         if (hasActiveCooldown && !this.cooldownTimer) {
             this.clockNow.val = now
             this.cooldownTimer = setInterval(() => {
                 const tick = Date.now()
                 this.clockNow.val = tick
-                const stillWaiting = this.tasks.val.some(t => {
-                    if (t.state.val !== 'running' || !t.cooldownUntil.val) return false
-                    const ms = Date.parse(t.cooldownUntil.val)
-                    return Number.isFinite(ms) && ms > tick
-                })
+                const stillWaiting = this.tasks.val.some(t => this.needsCooldownTick(t, tick))
                 if (!stillWaiting && this.cooldownTimer) {
                     clearInterval(this.cooldownTimer)
                     this.cooldownTimer = undefined
@@ -517,6 +521,25 @@ export class TaskRoute {
                     if (item.errorMessage !== undefined && existing.errorText.val !== item.errorMessage) {
                         existing.errorText.val = item.errorMessage
                     }
+                    if (typeof item.configuredConnections === 'number' && item.configuredConnections > 0 && existing.configuredConnections.val !== item.configuredConnections) {
+                        existing.configuredConnections.val = item.configuredConnections
+                    }
+                    if (typeof item.effectiveConnections === 'number' && item.effectiveConnections > 0 && existing.effectiveConnections.val !== item.effectiveConnections) {
+                        existing.effectiveConnections.val = item.effectiveConnections
+                    }
+                    if (item.status !== 'running' && existing.activeConnections.val !== 0) {
+                        existing.activeConnections.val = 0
+                    }
+                    if (item.throttleReason !== undefined && existing.throttleReason.val !== item.throttleReason) {
+                        existing.throttleReason.val = item.throttleReason
+                    }
+                    if (item.cooldownUntil !== undefined && existing.cooldownUntil.val !== item.cooldownUntil) {
+                        existing.cooldownUntil.val = item.cooldownUntil
+                    }
+                    const nextDirectAbort = Boolean(item.directDualTrackAbort)
+                    if (nextDirectAbort && !existing.directDualTrackAbort.val) {
+                        existing.directDualTrackAbort.val = true
+                    }
                     if (item.streamInfo !== undefined && item.streamInfo !== '' && existing.streamSummary.val !== item.streamInfo) {
                         existing.streamSummary.val = item.streamInfo
                     }
@@ -580,6 +603,7 @@ export class TaskRoute {
 
             this.syncClaims(claims)
             this.recoveryStatuses.val = recStatuses
+            this.ensureCooldownClock()
             this.pollError.val = ''
             this.error.val = ''
             markHostReachable()
@@ -813,6 +837,7 @@ export class TaskRoute {
             this.lanDevices.val = lanSt?.discoveredDevices || []
             this.syncClaims(claims)
             this.recoveryStatuses.val = recStatuses
+            this.ensureCooldownClock()
             this.awaySnapshot = null
             this.lastSyncedAt.val = Date.now()
             this.syncState.val = 'synced'
@@ -910,7 +935,18 @@ export class TaskRoute {
             )
             if (hasActiveLAN && Date.now() - this.lastClaimPollAt >= 2000) {
                 this.lastClaimPollAt = Date.now()
-                listLANClaims(0).then(c => { if (version === this.generation && this.active()) this.syncClaims(c) })
+                listLANClaims(0).then(c => {
+                    if (version !== this.generation || !this.active()) return
+                    this.syncClaims(c)
+                    const shouldReconcile = c.some(cl => {
+                        if (!['interrupted', 'completed', 'revoked', 'error'].includes(cl.status)) return false
+                        const t = this.taskMap.get(cl.taskId)
+                        return Boolean(t && t.deliveryMode === 'direct' && ['waiting', 'running'].includes(t.state.val))
+                    })
+                    if (shouldReconcile) {
+                        this.resumeCoalescer.schedule({ immediate: true })
+                    }
+                })
             }
         } catch (err) {
             if (version === this.generation) {
@@ -1659,6 +1695,25 @@ export class TaskRoute {
                         }
                         : '',
                     () => {
+                        const direct429 = resolveDirectThrottleView({
+                            deliveryMode: task.deliveryMode,
+                            status: task.state.val,
+                            stageStatus: task.stageStatusState.val,
+                            errorText: task.errorText.val,
+                            configuredConnections: task.configuredConnections.val,
+                            effectiveConnections: task.effectiveConnections.val,
+                            throttleReason: task.throttleReason.val,
+                            cooldownUntil: task.cooldownUntil.val,
+                            directDualTrackAbort: task.directDualTrackAbort.val,
+                        }, this.clockNow.val)
+                        if (direct429.isDirect429Abort) {
+                            const text = direct429.cooldownState === 'cooling'
+                                ? `429 降为 ${direct429.effectiveConnections} 路 · 剩余 ${direct429.remainingSeconds}s`
+                                : direct429.cooldownState === 'expired'
+                                    ? '429 已中断 · 冷却已到期'
+                                    : '429 限流中断'
+                            return span({ class: 'throttle-badge', role: 'status' }, text)
+                        }
                         if (task.state.val !== 'running') return ''
                         const reason = task.throttleReason.val
                         const cd = this.formatCooldown(task.cooldownUntil.val, this.clockNow.val)
@@ -1802,6 +1857,53 @@ export class TaskRoute {
                     const st = task.stageStatusState.val
                     const state = task.state.val
                     if (task.deliveryMode === 'direct' && (state === 'error' || st === 'interrupted')) {
+                        const direct429 = resolveDirectThrottleView({
+                            deliveryMode: task.deliveryMode,
+                            status: state,
+                            stageStatus: st,
+                            errorText: task.errorText.val,
+                            configuredConnections: task.configuredConnections.val,
+                            effectiveConnections: task.effectiveConnections.val,
+                            throttleReason: task.throttleReason.val,
+                            cooldownUntil: task.cooldownUntil.val,
+                            directDualTrackAbort: task.directDualTrackAbort.val,
+                        }, this.clockNow.val)
+                        if (direct429.isDirect429Abort) {
+                            return div({
+                                class: 'task-next-step is-direct-429',
+                                role: 'alert',
+                                'data-direct-429': 'true',
+                                'data-cooldown-state': direct429.cooldownState,
+                            },
+                                p({ class: 'direct-throttle-why' }, direct429.whyStopped),
+                                div({ class: 'direct-throttle-metrics' },
+                                    span({ class: 'direct-throttle-metric' }, `当前活跃：${direct429.activeConnections} 路`),
+                                    span({ class: 'direct-throttle-metric' }, `限流后上限：${direct429.effectiveConnections} 路`),
+                                    direct429.configuredConnections > 0
+                                        ? span({ class: 'direct-throttle-metric' }, `已选档位上限：${direct429.configuredConnections} 路`)
+                                        : '',
+                                ),
+                                p({ class: `direct-throttle-cooldown is-${direct429.cooldownState}`, role: 'status' }, direct429.cooldownNotice),
+                                p({ class: 'task-next-step-hint' }, direct429.nextStepNotice),
+                                div({ class: 'task-next-step-actions' },
+                                    button({
+                                        class: 'btn btn-primary btn-sm task-switch-staged-btn',
+                                        type: 'button',
+                                        disabled: () => this.isSingleRetryDisabled(task),
+                                        onclick: () => this.retrySingleTask(task, 'staged'),
+                                    }, '改选主机暂存重新下载'),
+                                    button({
+                                        class: 'btn btn-secondary btn-sm task-retry-one-btn',
+                                        type: 'button',
+                                        disabled: () => this.isSingleRetryDisabled(task) || !direct429.canManualDirectRetry,
+                                        onclick: () => this.retrySingleTask(task, 'direct'),
+                                    }, direct429.cooldownState === 'cooling'
+                                        ? `冷却中（${direct429.remainingSeconds}s 后可重试直传）`
+                                        : '手动重试直传'),
+                                ),
+                                this.RetryTrackerPanel(task),
+                            )
+                        }
                         return div({ class: 'task-next-step', role: 'alert' },
                             p(task.errorText.val || '直传中断且主机未保留副本，无法直接续传。'),
                             p({ class: 'task-next-step-hint' }, '下一步：可改选「主机暂存」下载一次后再保存，或显式重试直传。'),

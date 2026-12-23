@@ -676,7 +676,20 @@ func TestR69Boundary_DirectMuxSameOriginRealFFmpegAndLimits(t *testing.T) {
 		if tStatus != "error" || cStatus != "interrupted" {
 			t.Fatalf("expected error/interrupted, got task=%q claim=%q", tStatus, cStatus)
 		}
-		t.Logf("PASS elapsed=%v videoReqs=%d audioReqs=%d peak=%d effCap=%d code=%d retryAfter=%s",
-			elapsed, videoReqs.Load(), audioReqs.Load(), peak.Load(), effCap, rec.Code, rec.Header().Get("Retry-After"))
+		rows := []task.TaskInDB{{ID: 305, TaskInitOption: task.TaskInitOption{Status: task.TaskStatus(tStatus)}}}
+		task.ApplyThrottleOutcomes(rows)
+		if !rows[0].DirectDualTrackAbort || rows[0].ConfiguredConnections != 4 || rows[0].EffectiveConnections != 1 || rows[0].ActiveConnections != 0 {
+			t.Fatalf("unexpected throttle outcome metadata: %+v", rows[0])
+		}
+		if rows[0].CooldownUntil == "" || strings.Contains(rows[0].ThrottleReason, srv.URL) || strings.Contains(rows[0].ThrottleReason, "http://") {
+			t.Fatalf("bad throttle cooldown/reason: until=%q reason=%q", rows[0].CooldownUntil, rows[0].ThrottleReason)
+		}
+		if _, perr := time.Parse(time.RFC3339Nano, rows[0].CooldownUntil); perr != nil {
+			t.Fatalf("cooldownUntil not RFC3339Nano: %q (%v)", rows[0].CooldownUntil, perr)
+		}
+		task.ClearTaskThrottleOutcome(305)
+		t.Logf("PASS elapsed=%v videoReqs=%d audioReqs=%d peak=%d effCap=%d code=%d retryAfter=%s configured=%d effective=%d active=%d until=%s",
+			elapsed, videoReqs.Load(), audioReqs.Load(), peak.Load(), effCap, rec.Code, rec.Header().Get("Retry-After"),
+			rows[0].ConfiguredConnections, rows[0].EffectiveConnections, rows[0].ActiveConnections, rows[0].CooldownUntil)
 	})
 }

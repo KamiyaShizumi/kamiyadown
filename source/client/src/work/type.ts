@@ -330,6 +330,12 @@ export type TaskInDB = TaskInitData & {
     createAt: string
     status: TaskStatus
     errorMessage?: string
+    configuredConnections?: number
+    effectiveConnections?: number
+    activeConnections?: number
+    throttleReason?: string
+    cooldownUntil?: string
+    directDualTrackAbort?: boolean
 }
 
 export type TaskStatus = 'done' | 'waiting' | 'running' | 'error' | 'canceled'

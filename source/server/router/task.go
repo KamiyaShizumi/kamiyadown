@@ -695,6 +695,7 @@ func getTaskList(w http.ResponseWriter, r *http.Request) {
 	}
 	task.ApplyQueuePositions(tasks)
 	task.ApplyRetryFollowups(db, tasks, "", false)
+	task.ApplyThrottleOutcomes(tasks)
 	util.Res{Success: true, Message: "获取成功", Data: tasks}.Write(w)
 }
 

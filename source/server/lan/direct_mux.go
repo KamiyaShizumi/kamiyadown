@@ -221,10 +221,14 @@ func streamDirectMux(
 				}
 				w.Header().Set("Retry-After", strconv.Itoa(secs))
 				msg = fmt.Sprintf("源站限流已降为 1 路，请于 %s 后重试或改选「主机暂存」", until.Local().Format("15:04:05"))
+				task.RecordTaskThrottleOutcome(taskID, configuredThreads, 1, "HTTP 429 源站限流降为 1 路", until, true)
 				UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, msg)
 				_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
 				http.Error(w, msg, http.StatusTooManyRequests)
 				return
+			}
+			if effCap <= 1 && configuredThreads > 1 {
+				task.RecordTaskThrottleOutcome(taskID, configuredThreads, 1, "HTTP 429 源站限流降为 1 路", time.Time{}, true)
 			}
 			UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, msg)
 			_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, msg)
@@ -264,12 +268,13 @@ func streamDirectMux(
 		}
 		rangeHdr := strings.TrimSpace(br.Header.Get("Range"))
 		resp, _, release, err := openUpstreamWithRetry(upCtx, client, urls, rangeHdr, "", muxCallerMax, func(until time.Time, effCap int, reason string) {
-			task.ReportTaskOriginThrottle(taskID, muxCallerMax, effCap, reason, until)
+			task.ReportTaskOriginThrottle(taskID, configuredThreads, effCap, reason, until)
 			if dualSameOrigin && effCap <= 1 {
 				msg := "源站限流已降为 1 路，无法安全同时流式直传同源音视频，请改选「主机暂存」"
 				if !until.IsZero() {
 					msg = fmt.Sprintf("源站限流已降为 1 路，请于 %s 后重试或改选「主机暂存」", until.Local().Format("15:04:05"))
 				}
+				task.RecordTaskThrottleOutcome(taskID, configuredThreads, 1, "HTTP 429 源站限流降为 1 路", until, true)
 				recordFatal(http.StatusTooManyRequests, msg, until)
 				upCancel()
 			}
@@ -491,6 +496,7 @@ func streamDirectMux(
 				}
 				w.Header().Set("Retry-After", strconv.Itoa(secs))
 			}
+			task.RecordTaskThrottleOutcome(taskID, configuredThreads, 1, "HTTP 429 源站限流降为 1 路", fUntil, dualSameOrigin)
 			UpdateClaimTransfer(db, code, "interrupted", 0, 0, false, fMsg)
 			_ = task.UpdateTaskStatusAndStage(db, taskID, "error", "interrupted", 0, fMsg)
 			http.Error(w, fMsg, http.StatusTooManyRequests)
@@ -535,12 +541,16 @@ func streamDirectMux(
 		}
 	}
 	waitErr := cmd.Wait()
-	fCode, fMsg, _ := getFatal()
+	fCode, fMsg, fUntil := getFatal()
 
 	if copyErr == nil && waitErr == nil && upCtx.Err() == nil && fCode == 0 {
 		UpdateClaimTransfer(db, code, "completed", written, written, false, "")
 		_ = task.UpdateTaskStatusAndStage(db, taskID, "done", "completed", 0, "")
 		return
+	}
+
+	if fCode == http.StatusTooManyRequests {
+		task.RecordTaskThrottleOutcome(taskID, configuredThreads, 1, "HTTP 429 源站限流降为 1 路", fUntil, dualSameOrigin)
 	}
 
 	if isClaimOrTaskRevoked(db, code, taskID) {

@@ -580,6 +580,12 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .task-next-step p { margin: 0; overflow-wrap: anywhere; }
 .task-next-step-hint { color: var(--ink); }
 .task-next-step-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 2px; }
+.task-next-step.is-direct-429 { gap: 8px; }
+.direct-throttle-why { color: var(--danger-ink); font-weight: 600; line-height: 1.5; }
+.direct-throttle-metrics { display: flex; flex-wrap: wrap; gap: 6px; font-variant-numeric: tabular-nums; }
+.direct-throttle-metric { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); color: var(--ink); font-size: .75rem; font-weight: 600; }
+.direct-throttle-cooldown { color: var(--warning-ink, var(--ink)); font-variant-numeric: tabular-nums; font-weight: 600; line-height: 1.5; }
+.direct-throttle-cooldown.is-expired { color: var(--ink); }
 .lan-save-local-btn.is-saving { opacity: .75; pointer-events: none; }
 @media (max-width: 720px) {
     .lan-task-actions .btn-primary { flex: 1 1 100%; justify-content: center; min-height: 44px; }

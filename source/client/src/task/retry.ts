@@ -1,7 +1,7 @@
 import { AudioPreference, estimateSizeBytes, getFormatLabel, resolveOutputExt, selectAudio, selectVideo } from '../work/media'
 import type { PlayInfo, TaskInDB, TaskInitData, TaskStatus } from '../work/type'
 
-export type RetryCandidateTask = TaskInDB & { liveStatus?: TaskStatus }
+export type RetryCandidateTask = Omit<TaskInDB, 'activeConnections' | 'configuredConnections' | 'effectiveConnections' | 'throttleReason' | 'cooldownUntil' | 'directDualTrackAbort'> & { liveStatus?: TaskStatus }
 
 export type RetryUnretryableItem = {
     id: number

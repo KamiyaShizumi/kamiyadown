@@ -285,6 +285,138 @@ func ReportTaskOriginThrottle(taskID int64, configured, effective int, reason st
 	}
 }
 
+const maxTaskThrottleOutcomes = 512
+
+type taskThrottleOutcome struct {
+	ConfiguredConnections int
+	EffectiveConnections  int
+	ThrottleReason        string
+	CooldownUntil         string
+	DirectDualTrackAbort  bool
+	UpdatedAt             time.Time
+}
+
+var (
+	taskThrottleOutcomesMu sync.RWMutex
+	taskThrottleOutcomes   = make(map[int64]taskThrottleOutcome)
+)
+
+func sanitizeThrottleReason(reason string) string {
+	s := strings.TrimSpace(reason)
+	if s == "" {
+		return ""
+	}
+	// Strip any URLs or query strings so raw origins/tokens never leak to UI responses.
+	for _, scheme := range []string{"https://", "http://"} {
+		for {
+			idx := strings.Index(strings.ToLower(s), scheme)
+			if idx < 0 {
+				break
+			}
+			end := idx + len(scheme)
+			for end < len(s) && s[end] != ' ' && s[end] != '\t' && s[end] != '\n' && s[end] != '\r' && s[end] != ')' && s[end] != '"' && s[end] != '\'' {
+				end++
+			}
+			s = strings.TrimSpace(s[:idx] + "[已隐藏地址]" + s[end:])
+		}
+	}
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
+}
+
+// RecordTaskThrottleOutcome stores a bounded, sanitized per-task throttle outcome
+// (used especially by direct-stream tasks that do not reside in GlobalTaskList).
+// CooldownUntil is retained even after expiry so the UI can distinguish an expired
+// cooldown from a non-throttled failure without falsely claiming auto-resume.
+func RecordTaskThrottleOutcome(taskID int64, configured, effective int, reason string, cooldownUntil time.Time, directDualTrackAbort bool) {
+	if taskID <= 0 {
+		return
+	}
+	cleanReason := sanitizeThrottleReason(reason)
+	untilStr := ""
+	if !cooldownUntil.IsZero() {
+		untilStr = cooldownUntil.UTC().Format(time.RFC3339Nano)
+	}
+	now := time.Now()
+	taskThrottleOutcomesMu.Lock()
+	defer taskThrottleOutcomesMu.Unlock()
+	if prev, ok := taskThrottleOutcomes[taskID]; ok {
+		if configured <= 0 {
+			configured = prev.ConfiguredConnections
+		}
+		if effective <= 0 {
+			effective = prev.EffectiveConnections
+		}
+		if cleanReason == "" {
+			cleanReason = prev.ThrottleReason
+		}
+		if untilStr == "" {
+			untilStr = prev.CooldownUntil
+		}
+		directDualTrackAbort = directDualTrackAbort || prev.DirectDualTrackAbort
+	} else if len(taskThrottleOutcomes) >= maxTaskThrottleOutcomes {
+		var oldestID int64
+		var oldestAt time.Time
+		first := true
+		for id, entry := range taskThrottleOutcomes {
+			if first || entry.UpdatedAt.Before(oldestAt) {
+				oldestID = id
+				oldestAt = entry.UpdatedAt
+				first = false
+			}
+		}
+		if !first {
+			delete(taskThrottleOutcomes, oldestID)
+		}
+	}
+	taskThrottleOutcomes[taskID] = taskThrottleOutcome{
+		ConfiguredConnections: configured,
+		EffectiveConnections:  effective,
+		ThrottleReason:        cleanReason,
+		CooldownUntil:         untilStr,
+		DirectDualTrackAbort:  directDualTrackAbort,
+		UpdatedAt:             now,
+	}
+}
+
+// ApplyThrottleOutcomes enriches task list rows with recorded throttle metadata.
+// Non-running tasks always report ActiveConnections = 0.
+func ApplyThrottleOutcomes(tasks []TaskInDB) {
+	if len(tasks) == 0 {
+		return
+	}
+	taskThrottleOutcomesMu.RLock()
+	defer taskThrottleOutcomesMu.RUnlock()
+	if len(taskThrottleOutcomes) == 0 {
+		return
+	}
+	for i := range tasks {
+		out, ok := taskThrottleOutcomes[tasks[i].ID]
+		if !ok {
+			continue
+		}
+		tasks[i].ConfiguredConnections = out.ConfiguredConnections
+		tasks[i].EffectiveConnections = out.EffectiveConnections
+		tasks[i].ThrottleReason = out.ThrottleReason
+		tasks[i].CooldownUntil = out.CooldownUntil
+		tasks[i].DirectDualTrackAbort = out.DirectDualTrackAbort
+		if tasks[i].Status != "running" {
+			tasks[i].ActiveConnections = 0
+		}
+	}
+}
+
+func ClearTaskThrottleOutcome(taskID int64) {
+	if taskID <= 0 {
+		return
+	}
+	taskThrottleOutcomesMu.Lock()
+	delete(taskThrottleOutcomes, taskID)
+	taskThrottleOutcomesMu.Unlock()
+}
+
 func (t *Task) setTrackThrottle(media string, configured, effective int, reason string, cooldownUntil time.Time) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1037,6 +1169,7 @@ func Cancel(id int64) bool {
 }
 
 func Forget(id int64) {
+	ClearTaskThrottleOutcome(id)
 	GlobalTaskMux.Lock()
 	defer GlobalTaskMux.Unlock()
 	for i, t := range GlobalTaskList {
