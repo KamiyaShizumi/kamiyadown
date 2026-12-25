@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/skip2/go-qrcode"
+	_ "modernc.org/sqlite"
 )
 
 func pickFreePort(t *testing.T) int {
@@ -401,4 +403,317 @@ func mustJSONData(t *testing.T, v any) string {
 func sha256Hex(b []byte) string {
 	s := sha256.Sum256(b)
 	return hex.EncodeToString(s[:])
+}
+
+func TestAstraAuditRegressions_RealBinary(t *testing.T) {
+	if os.Getenv("KAMIYADOWN_R72_E2E") != "1" {
+		t.Skip("set KAMIYADOWN_R72_E2E=1 to run real binary Astra regressions")
+	}
+	serverExe := os.Getenv("KAMIYADOWN_QA_EXE")
+	cliExe := os.Getenv("KAMIYADOWN_CLI_EXE")
+	ffmpegExe := os.Getenv("KAMIYADOWN_FFMPEG_EXE")
+	if serverExe == "" || cliExe == "" || ffmpegExe == "" {
+		t.Fatal("missing KAMIYADOWN_QA_EXE / KAMIYADOWN_CLI_EXE / KAMIYADOWN_FFMPEG_EXE")
+	}
+
+	tmpDir := t.TempDir()
+	vPath := filepath.Join(tmpDir, "synth_v.mp4")
+	a64Path := filepath.Join(tmpDir, "synth_a64.m4a")
+	a132Path := filepath.Join(tmpDir, "synth_a132.m4a")
+	a192Path := filepath.Join(tmpDir, "synth_a192.m4a")
+	for _, spec := range []struct {
+		args []string
+	}{
+		{[]string{"-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=30", "-t", "2", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-movflags", "+faststart", vPath}},
+		{[]string{"-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-c:a", "aac", "-b:a", "64k", "-movflags", "+faststart", a64Path}},
+		{[]string{"-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=520:duration=2", "-c:a", "aac", "-b:a", "132k", "-movflags", "+faststart", a132Path}},
+		{[]string{"-y", "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=660:duration=2", "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", a192Path}},
+	} {
+		if out, err := exec.Command(ffmpegExe, spec.args...).CombinedOutput(); err != nil {
+			t.Fatalf("ffmpeg synth failed: %v %s", err, out)
+		}
+	}
+	vBytes, _ := os.ReadFile(vPath)
+	a64Bytes, _ := os.ReadFile(a64Path)
+	a132Bytes, _ := os.ReadFile(a132Path)
+	a192Bytes, _ := os.ReadFile(a192Path)
+
+	const mockSess = "ASTRA_MOCK_SESS_9988"
+	var failPlayInfo atomic.Bool
+	var partialPlayInfo atomic.Bool
+	var failMedia atomic.Bool
+	var provide30232 atomic.Bool
+	provide30232.Store(true)
+	var lastAudioHit atomic.Value
+	lastAudioHit.Store("")
+
+	var mockSrv *httptest.Server
+	mockSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/x/space/myinfo":
+			w.Header().Set("Content-Type", "application/json")
+			if strings.Contains(r.Header.Get("Cookie"), mockSess) {
+				_, _ = w.Write([]byte(`{"code":0,"message":"0","data":{"mid":1}}`))
+			} else {
+				_, _ = w.Write([]byte(`{"code":-101,"message":"账号未登录"}`))
+			}
+		case "/x/passport-login/web/qrcode/generate":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"url":"https://passport.bilibili.com/scan?qrcode_key=ASTRA_QR","qrcode_key":"ASTRA_QR"}}`))
+		case "/x/passport-login/web/qrcode/poll":
+			w.Header().Set("Content-Type", "application/json")
+			http.SetCookie(w, &http.Cookie{Name: "SESSDATA", Value: mockSess, Path: "/"})
+			_, _ = w.Write([]byte(`{"code":0,"data":{"code":0,"message":"","refresh_token":"ASTRA_RT"}}`))
+		case "/x/web-interface/nav":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png","sub_url":"https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png"}}}`))
+		case "/x/web-interface/wbi/view":
+			w.Header().Set("Content-Type", "application/json")
+			bvid := r.URL.Query().Get("bvid")
+			_, _ = w.Write([]byte(`{"code":0,"data":{"bvid":"` + bvid + `","title":"Astra 回归样本","pic":"https://example.com/c.jpg","owner":{"mid":1,"name":"AstraUP"},"duration":2,"pages":[{"cid":101,"page":1,"part":"P1","duration":2,"dimension":{"width":640,"height":360}},{"cid":102,"page":2,"part":"P2","duration":2,"dimension":{"width":640,"height":360}}]}}`))
+		case "/x/player/wbi/playurl", "/x/player/playurl":
+			w.Header().Set("Content-Type", "application/json")
+			if failPlayInfo.Load() {
+				_, _ = w.Write([]byte(`{"code":-404,"message":"playurl unavailable"}`))
+				return
+			}
+			if partialPlayInfo.Load() && r.URL.Query().Get("cid") == "102" {
+				_, _ = w.Write([]byte(`{"code":-404,"message":"cid 102 unavailable"}`))
+				return
+			}
+			a32 := ""
+			if provide30232.Load() {
+				a32 = fmt.Sprintf(`,{"id":30232,"baseUrl":"%s/a132.m4a","backupUrl":[],"bandwidth":132000,"codecs":"mp4a.40.2"}`, mockSrv.URL)
+			}
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"code":0,"data":{"accept_quality":[80],"timelength":2000,"dash":{"duration":2,"video":[{"id":80,"baseUrl":"%s/v.mp4","backupUrl":[],"bandwidth":500000,"codecid":7,"codecs":"avc1.64001e","width":640,"height":360,"frameRate":"30"}],"audio":[{"id":30216,"baseUrl":"%s/a64.m4a","backupUrl":[],"bandwidth":64000,"codecs":"mp4a.40.2"}%s,{"id":30280,"baseUrl":"%s/a192.m4a","backupUrl":[],"bandwidth":192000,"codecs":"mp4a.40.2"}]}}}`, mockSrv.URL, mockSrv.URL, a32, mockSrv.URL)))
+		case "/v.mp4":
+			if failMedia.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("ETag", `"a-v"`)
+			_, _ = w.Write(vBytes)
+		case "/a64.m4a":
+			lastAudioHit.Store("30216")
+			w.Header().Set("Content-Type", "audio/mp4")
+			_, _ = w.Write(a64Bytes)
+		case "/a132.m4a":
+			lastAudioHit.Store("30232")
+			w.Header().Set("Content-Type", "audio/mp4")
+			_, _ = w.Write(a132Bytes)
+		case "/a192.m4a":
+			lastAudioHit.Store("30280")
+			w.Header().Set("Content-Type", "audio/mp4")
+			_, _ = w.Write(a192Bytes)
+		case "/x/v2/dm/web/seg.so":
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer mockSrv.Close()
+
+	srvPort := pickFreePort(t)
+	lanPort := pickFreePort(t)
+	dataDir := filepath.Join(tmpDir, "data")
+	dlDir := filepath.Join(tmpDir, "dl")
+	_ = os.MkdirAll(dataDir, 0755)
+	_ = os.MkdirAll(dlDir, 0755)
+
+	srvCmd := exec.Command(serverExe, "--headless", "--port="+strconv.Itoa(srvPort), "--data-dir="+dataDir, "--allow-loopback-media")
+	srvCmd.Dir = filepath.Dir(serverExe)
+	srvCmd.Env = append(os.Environ(), "KAMIYADOWN_QA_BILI_UPSTREAM="+mockSrv.URL)
+	var srvLog bytes.Buffer
+	srvCmd.Stdout = &srvLog
+	srvCmd.Stderr = &srvLog
+	if err := srvCmd.Start(); err != nil {
+		t.Fatalf("start qa server: %v", err)
+	}
+	defer func() {
+		_ = srvCmd.Process.Kill()
+		_ = srvCmd.Wait()
+	}()
+
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", srvPort)
+	lanURL := fmt.Sprintf("http://127.0.0.1:%d", lanPort)
+	for i := 0; i < 40; i++ {
+		if resp, err := http.Get(baseURL + "/api/health"); err == nil {
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 {
+				break
+			}
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	// Login & configure folder + loopback LAN
+	if env, out, errS, code := runCLIExe(t, cliExe, "", "--server", baseURL, "--no-color", "auth", "login", "--force-qr-tty", "--poll-ms", "15"); code != 0 || !env.OK {
+		t.Fatalf("login failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	if _, out, errS, code := runCLIExe(t, cliExe, "", "--server", baseURL, "config", "set", "--folder", dlDir, "--tier", "fast"); code != 0 {
+		t.Fatalf("config set failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	if _, out, errS, code := runCLIExe(t, cliExe, "", "--server", baseURL, "lan", "config", "--enable", "--bind-ip", "127.0.0.1", "--port", strconv.Itoa(lanPort), "--stage-ttl-hours", "24", "--stage-max-mb", "1024", "--claim-ttl-minutes", "30"); code != 0 {
+		t.Fatalf("lan config failed: code=%d out=%s err=%s", code, out, errS)
+	}
+
+	// --- Item 3: inspect all-fail / partial-fail & exact AAC track selection (30216 / 30232 / 30280 / key / absent) ---
+	failPlayInfo.Store(true)
+	env, out, _, code := runCLIExe(t, cliExe, "", "--server", baseURL, "inspect", "BV1ASTRA0001")
+	if code != 1 || env.Error == nil || env.Error.Code != "INSPECT_FAILED" {
+		t.Fatalf("Item3 all-fail inspect expected exit 1 INSPECT_FAILED, got code=%d out=%s", code, out)
+	}
+	failPlayInfo.Store(false)
+	partialPlayInfo.Store(true)
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "inspect", "BV1ASTRA0001", "--episodes", "all")
+	if code != 1 || env.Error == nil || env.Error.Code != "PARTIAL_FAILURE" {
+		t.Fatalf("Item3 partial inspect expected exit 1 PARTIAL_FAILURE, got code=%d out=%s", code, out)
+	}
+	partialPlayInfo.Store(false)
+
+	// Exact audio 30216 & key a:30232:mp4a.40.2:aac & absent 30299
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "download", "BV1ASTRA0001", "--episodes", "1", "--quality", "80", "--audio", "a:30232:mp4a.40.2:aac", "--container", "mkv", "--wait")
+	if code != 0 || !env.OK || lastAudioHit.Load().(string) != "30232" {
+		t.Fatalf("Item3 exact audio key 30232 failed: code=%d hit=%v out=%s", code, lastAudioHit.Load(), out)
+	}
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "plan", "BV1ASTRA0001", "--episodes", "1", "--quality", "80", "--audio", "30299")
+	if code != 1 || env.Error == nil || env.Error.Code != "STREAM_UNAVAILABLE" {
+		t.Fatalf("Item3 absent audio 30299 must fail: code=%d out=%s", code, out)
+	}
+
+	// --- Item 1: exact task ID tracking when media fails, strict retry refusing done & missing audio, >205 pagination ---
+	failMedia.Store(true)
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "download", "BV1ASTRA0001", "--episodes", "1", "--quality", "80", "--audio", "30232", "--container", "mkv", "--wait")
+	if code != 1 || env.Error == nil || (env.Error.Code != "TASK_FAILED" && env.Error.Code != "PARTIAL_FAILURE") {
+		t.Fatalf("Item1 failed download --wait expected exit 1 TASK_FAILED, got code=%d out=%s", code, out)
+	}
+	var failData struct {
+		TaskIDs []int64 `json:"task_ids"`
+	}
+	_ = json.Unmarshal([]byte(mustJSONData(t, env.Data)), &failData)
+	if len(failData.TaskIDs) != 1 {
+		t.Fatalf("Item1 expected exact 1 task_id, got %+v", failData)
+	}
+	failedID := failData.TaskIDs[0]
+
+	// Retry on done task #1 MUST be refused with NON_ERROR_TASK
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "queue", "retry", "1")
+	if code != 1 || env.Error == nil || env.Error.Code != "NON_ERROR_TASK" {
+		t.Fatalf("Item1 retry done task must fail NON_ERROR_TASK: code=%d out=%s", code, out)
+	}
+	// Retry when original audio 30232 removed MUST fail UNRETRYABLE
+	provide30232.Store(false)
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "queue", "retry", strconv.FormatInt(failedID, 10))
+	if code != 1 || env.Error == nil || env.Error.Code != "UNRETRYABLE" {
+		t.Fatalf("Item1 retry missing audio 30232 must fail UNRETRYABLE: code=%d out=%s", code, out)
+	}
+	provide30232.Store(true)
+	failMedia.Store(false)
+
+	// Seed 205 historical rows directly into isolated test DB so total > 205 and verify full pagination
+	dbPath := filepath.Join(dataDir, "data.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open isolated test db: %v", err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		_ = db.Close()
+		t.Fatalf("begin tx: %v", err)
+	}
+	for i := 0; i < 205; i++ {
+		if _, ierr := tx.Exec(`INSERT INTO task(bvid,cid,format,title,owner,cover,status,folder,duration,download_type) VALUES('BV1OLD000001',101,80,?,'UP','https://example.com/c.jpg','done',?,2,'merge')`, fmt.Sprintf("old-%d", i), dlDir); ierr != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			t.Fatalf("seed row %d: %v", i, ierr)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		_ = db.Close()
+		t.Fatalf("commit seed: %v", err)
+	}
+	_ = db.Close()
+
+	// Pre-existing CSV MUST be preserved without --overwrite; then export-csv --overwrite must contain ALL >205 rows!
+	csvPath := filepath.Join(tmpDir, "preexisting.csv")
+	const sentinel = "KEEP_ME_INTACT_CSV"
+	_ = os.WriteFile(csvPath, []byte(sentinel), 0644)
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "queue", "export-csv", "--out", csvPath)
+	gotCSV, _ := os.ReadFile(csvPath)
+	if code != 1 || env.Error == nil || env.Error.Code != "FILE_EXISTS" || string(gotCSV) != sentinel {
+		t.Fatalf("Item4 pre-existing CSV clobbered: code=%d got=%q out=%s", code, string(gotCSV), out)
+	}
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "queue", "export-csv", "--out", csvPath, "--overwrite")
+	var expData struct {
+		Rows int `json:"rows"`
+	}
+	_ = json.Unmarshal([]byte(mustJSONData(t, env.Data)), &expData)
+	if code != 0 || expData.Rows < 207 {
+		t.Fatalf("Item1 export-csv pagination expected >=207 rows, got code=%d rows=%d out=%s", code, expData.Rows, out)
+	}
+
+	// --- Item 2: Real isolated LAN server single JSONL session (NO --server!) ---
+	lanSessIn := strings.Join([]string{
+		`{"id":"pre","command":"download","args":["BV1ASTRA0001","--episodes","1","--quality","80","--delivery","staged"]}`,
+		`{"id":"c1","command":"lan workbench consent","args":["--label","astra-cli"]}`,
+		`{"id":"dl","command":"download","args":["BV1ASTRA0001","--episodes","1","--quality","80","--audio","30216","--container","mkv","--delivery","staged","--wait"]}`,
+		`{"id":"cfg","command":"config get","args":[]}`,
+		`{"id":"out","command":"lan workbench logout","args":[]}`,
+		`{"id":"post","command":"queue list","args":[]}`,
+		`{"id":"end","command":"exit","args":[]}`,
+	}, "\n") + "\n"
+	_, out, errS, code := runCLIExe(t, cliExe, lanSessIn, "--lan-server", lanURL, "--timeout", "15s", "session")
+	if code != 0 {
+		t.Fatalf("Item2 LAN session failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 7 {
+		t.Fatalf("Item2 expected exact 7 pure JSON lines, got %d:\n%s", len(lines), out)
+	}
+	byID := map[string]Envelope{}
+	for _, l := range lines {
+		var e Envelope
+		if err := json.Unmarshal([]byte(l), &e); err != nil {
+			t.Fatalf("Item2 non-JSON line in session: %q", l)
+		}
+		if id, ok := e.ID.(string); ok {
+			byID[id] = e
+		}
+	}
+	if byID["pre"].ExitCode != ExitAuthOrConfirm || !byID["c1"].OK || !byID["dl"].OK || byID["cfg"].Error == nil || byID["cfg"].Error.Code != "HOST_ADMIN_REQUIRED" || !byID["out"].OK || byID["post"].ExitCode != ExitAuthOrConfirm {
+		t.Fatalf("Item2 LAN consent/write/isolation/logout contract failed: %+v", byID)
+	}
+
+	// --- Item 4: JSONL exact 3-line cloud repro (auth status, help, exit) + nested guard ---
+	in3 := strings.Join([]string{
+		`{"id":"1","command":"auth status","args":[]}`,
+		`{"id":"2","command":"help","args":[]}`,
+		`{"id":"3","command":"exit","args":[]}`,
+	}, "\n") + "\n"
+	_, out, _, code = runCLIExe(t, cliExe, in3, "--server", baseURL, "session")
+	lines = strings.Split(strings.TrimSpace(out), "\n")
+	if code != 0 || len(lines) != 3 {
+		t.Fatalf("Item4 3-line repro expected 3 pure JSON lines, got code=%d count=%d:\n%s", code, len(lines), out)
+	}
+	for i, l := range lines {
+		var e Envelope
+		if err := json.Unmarshal([]byte(l), &e); err != nil {
+			t.Fatalf("Item4 line %d not pure JSON: %q", i, l)
+		}
+	}
+	inNested := strings.Join([]string{
+		`{"id":"n1","command":"session","args":[]}`,
+		`{"id":"n2","command":"interactive","args":[]}`,
+		`{"id":"n3","command":"version","args":[]}`,
+		`{"id":"n4","command":"exit","args":[]}`,
+	}, "\n") + "\n"
+	_, out, _, code = runCLIExe(t, cliExe, inNested, "--server", baseURL, "session")
+	lines = strings.Split(strings.TrimSpace(out), "\n")
+	if code != 0 || len(lines) != 4 || !strings.Contains(lines[0], "NESTED_SESSION_FORBIDDEN") || !strings.Contains(lines[1], "NESTED_SESSION_FORBIDDEN") || !strings.Contains(lines[2], `"id":"n3"`) {
+		t.Fatalf("Item4 nested guard failed: code=%d lines=%v", code, lines)
+	}
+
+	t.Logf("PASS TestAstraAuditRegressions_RealBinary (failedID=%d, csvRows=%d, lanLines=7, jsonl3=3)", failedID, expData.Rows)
 }

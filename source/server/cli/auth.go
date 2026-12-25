@@ -37,10 +37,18 @@ type QRLoginResult struct {
 }
 
 func (r *Runner) checkLogin(ctx context.Context) (bool, error) {
-	api, err := r.client.DoJSON(ctx, false, "GET", "/api/checkLogin", nil, nil, nil)
+	useLAN := r.useLANWorkbench()
+	api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/checkLogin", nil, nil, nil)
 	if err != nil {
 		var authErr *AuthRequiredError
 		if errors.As(err, &authErr) {
+			if useLAN {
+				msg := authErr.Message
+				if msg == "" {
+					msg = "局域网会话未授权；请先在当前会话执行 lan workbench consent"
+				}
+				return false, &AuthRequiredError{Message: msg}
+			}
 			return false, nil
 		}
 		return false, err
@@ -49,12 +57,16 @@ func (r *Runner) checkLogin(ctx context.Context) (bool, error) {
 }
 
 func (r *Runner) ensureLoggedIn(ctx context.Context, cmd string) error {
+	useLAN := r.useLANWorkbench()
 	ok, err := r.checkLogin(ctx)
 	if err != nil {
 		return err
 	}
 	if ok {
 		return nil
+	}
+	if useLAN {
+		return &AuthRequiredError{Message: "主机尚未登录哔哩哔哩账号，请先在主机端登录"}
 	}
 	if !r.isInteractive() {
 		return &AuthRequiredError{Message: "需要登录哔哩哔哩账号；请在交互终端运行 kdown auth login 扫码登录，或通过 GUI 登录后重试"}

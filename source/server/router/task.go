@@ -297,6 +297,17 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		}
 		return tok, stagedTasks, &assessment, true
 	}
+	type taskCreateReceipt struct {
+		ID           int64  `json:"id"`
+		Bvid         string `json:"bvid"`
+		Cid          int    `json:"cid"`
+		Title        string `json:"title,omitempty"`
+		Status       string `json:"status"`
+		StageStatus  string `json:"stageStatus,omitempty"`
+		DeliveryMode string `json:"deliveryMode,omitempty"`
+		RetryOf      int64  `json:"retryOf,omitempty"`
+		Reused       bool   `json:"reused,omitempty"`
+	}
 	if hasRetry {
 		type retryItemResult struct {
 			RetryOf           int64  `json:"retryOf"`
@@ -304,6 +315,44 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 			TargetTaskID      int64  `json:"targetTaskId,omitempty"`
 			TargetStatus      string `json:"targetStatus,omitempty"`
 			TargetStageStatus string `json:"targetStageStatus,omitempty"`
+		}
+		buildRetryReceipts := func(created []*task.Task, results []retryItemResult) ([]int64, []taskCreateReceipt) {
+			seen := make(map[int64]bool, len(created)+len(results))
+			ids := make([]int64, 0, len(created)+len(results))
+			recs := make([]taskCreateReceipt, 0, len(created)+len(results))
+			for _, item := range created {
+				if item.ID <= 0 || seen[item.ID] {
+					continue
+				}
+				seen[item.ID] = true
+				ids = append(ids, item.ID)
+				recs = append(recs, taskCreateReceipt{
+					ID:           item.ID,
+					Bvid:         item.Bvid,
+					Cid:          item.Cid,
+					Title:        item.Title,
+					Status:       string(item.Status),
+					StageStatus:  item.StageStatus,
+					DeliveryMode: item.DeliveryMode,
+					RetryOf:      item.RetryOf,
+					Reused:       false,
+				})
+			}
+			for _, rr := range results {
+				if rr.TargetTaskID <= 0 || seen[rr.TargetTaskID] {
+					continue
+				}
+				seen[rr.TargetTaskID] = true
+				ids = append(ids, rr.TargetTaskID)
+				recs = append(recs, taskCreateReceipt{
+					ID:          rr.TargetTaskID,
+					Status:      rr.TargetStatus,
+					StageStatus: rr.TargetStageStatus,
+					RetryOf:     rr.RetryOf,
+					Reused:      true,
+				})
+			}
+			return ids, recs
 		}
 		retryCreateMu.Lock()
 		deduped := make([]*task.Task, 0, len(prepared))
@@ -358,6 +407,7 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		}
 		if len(deduped) == 0 {
 			retryCreateMu.Unlock()
+			taskIDs, receipts := buildRetryReceipts(nil, retryResults)
 			util.Res{
 				Success: true,
 				Message: "未创建重复任务，所选失败项已在队列中、已重试或非失败状态",
@@ -366,6 +416,8 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 					"skippedDuplicate": skippedDuplicate,
 					"skippedNonError":  skippedNonError,
 					"retryResults":     retryResults,
+					"taskIds":          taskIDs,
+					"tasks":            receipts,
 				},
 			}.Write(w)
 			return
@@ -406,29 +458,22 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		}
 		retryCreateMu.Unlock()
 		claims := startPreparedTasks(db, deduped)
+		taskIDs, receipts := buildRetryReceipts(deduped, retryResults)
+		respData := map[string]any{
+			"created":          len(deduped),
+			"skippedDuplicate": skippedDuplicate,
+			"skippedNonError":  skippedNonError,
+			"retryResults":     retryResults,
+			"taskIds":          taskIDs,
+			"tasks":            receipts,
+		}
 		if len(claims) > 0 {
-			util.Res{
-				Success: true,
-				Message: fmt.Sprintf("已重试 %d 项任务", len(deduped)),
-				Data: map[string]any{
-					"created":          len(deduped),
-					"skippedDuplicate": skippedDuplicate,
-					"skippedNonError":  skippedNonError,
-					"retryResults":     retryResults,
-					"claims":           claims,
-				},
-			}.Write(w)
-			return
+			respData["claims"] = claims
 		}
 		util.Res{
 			Success: true,
 			Message: fmt.Sprintf("已重试 %d 项任务", len(deduped)),
-			Data: map[string]any{
-				"created":          len(deduped),
-				"skippedDuplicate": skippedDuplicate,
-				"skippedNonError":  skippedNonError,
-				"retryResults":     retryResults,
-			},
+			Data:    respData,
 		}.Write(w)
 		return
 	}
@@ -454,11 +499,29 @@ func createTaskWithOwner(w http.ResponseWriter, r *http.Request, ownerSession st
 		lan.GlobalStagingReservations.CommitBatch(batchTok, ids)
 	}
 	claims := startPreparedTasks(db, prepared)
-	if len(claims) > 0 {
-		util.Res{Success: true, Message: "创建成功", Data: map[string]any{"claims": claims}}.Write(w)
-		return
+	taskIDs := make([]int64, 0, len(prepared))
+	receipts := make([]taskCreateReceipt, 0, len(prepared))
+	for _, item := range prepared {
+		taskIDs = append(taskIDs, item.ID)
+		receipts = append(receipts, taskCreateReceipt{
+			ID:           item.ID,
+			Bvid:         item.Bvid,
+			Cid:          item.Cid,
+			Title:        item.Title,
+			Status:       string(item.Status),
+			StageStatus:  item.StageStatus,
+			DeliveryMode: item.DeliveryMode,
+			RetryOf:      item.RetryOf,
+		})
 	}
-	util.Res{Success: true, Message: "创建成功"}.Write(w)
+	respData := map[string]any{
+		"taskIds": taskIDs,
+		"tasks":   receipts,
+	}
+	if len(claims) > 0 {
+		respData["claims"] = claims
+	}
+	util.Res{Success: true, Message: "创建成功", Data: respData}.Write(w)
 }
 
 func startPreparedTasks(db *sql.DB, items []*task.Task) []*lan.Claim {

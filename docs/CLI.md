@@ -17,6 +17,8 @@
 4. 默认值 `http://127.0.0.1:8098`
 
 局域网工作台或独立领取码命令通过 `--lan-server URL` 显式指定目标私网/回环地址。
+- 当仅指定 `--lan-server`（未显式指定 `--server` 与 `KAMIYADOWN_SERVER`）时，所有工作台命令（`health`、`auth status`、`parse`、`inspect`、`plan`、`download`、`queue *`、`lan space-check`、`lan claim *`、`lan workbench *`、`lan recovery *`）**严格路由到已授权的 LAN 工作台**，绝不会静默回退到本机管理员后端；受保护写操作统一发送 `X-Kamiya-CSRF` 令牌。
+- 仅限主机本机管理员的命令（`config`、`startup`、`auth login/logout`、`popular`、`queue reveal`、`lan status/config/devices/handoff/stage/sessions`、`server quit`）在纯 `--lan-server` 模式下直接返回退出码 `3`（`HOST_ADMIN_REQUIRED`）。
 
 ---
 
@@ -75,11 +77,11 @@ kdown download --batch batch.txt --quality 80 --delivery local --max-parallel 2 
 | 退出码 | 含义 |
 | --- | --- |
 | `0` | 成功（若含显式回退提示，见 `data.warnings`） |
-| `1` | 操作失败、批次部分失败或源站不提供所选规格（`STREAM_UNAVAILABLE`） |
-| `2` | 命令参数、链接/编号格式或 JSON 输入错误 |
-| `3` | 需要登录（`AUTH_REQUIRED`）或危险/系统变更未传 `--yes`（`CONFIRMATION_REQUIRED`） |
+| `1` | 操作失败、批次部分失败、目标文件已存在（`FILE_EXISTS`）或源站不提供所选规格（`STREAM_UNAVAILABLE`） |
+| `2` | 命令参数、链接/编号格式、嵌套 `session`/`interactive` 或 JSON 输入错误 |
+| `3` | 需要登录/授权（`AUTH_REQUIRED`）、纯 LAN 模式拒访问本机管理（`HOST_ADMIN_REQUIRED`）或危险/系统变更未传 `--yes`（`CONFIRMATION_REQUIRED`） |
 | `4` | 后端不可达或环境错误（`BACKEND_UNREACHABLE`） |
-| `5` | 用户取消（`Ctrl-C` / `SIGINT`）或请求超时 |
+| `5` | 用户取消（`Ctrl-C` / `SIGINT`）、任务已取消（`TASK_CANCELED`）或请求超时 |
 
 ---
 
@@ -93,26 +95,33 @@ kdown download --batch batch.txt --quality 80 --delivery local --max-parallel 2 
 
 ---
 
-## 5. 显式规格选择（拒绝静默降档）
+## 5. 显式规格选择、精确任务追踪与安全写入
 
-- `kdown inspect <input>` 真实列出源站提供的画质代码、分辨率、帧率、编码、音轨（Hi-Res FLAC / 杜比全景声 / AAC）、普通语言字幕（诚实标注 `subtitle_status: ok | empty | unavailable`）、高规格标签与镜像数量。
+- `kdown inspect <input>` 真实列出源站提供的画质代码、分辨率、帧率、编码、音轨（Hi-Res FLAC / 杜比全景声 / AAC 各码率）、普通语言字幕（诚实标注 `subtitle_status: ok | empty | unavailable`）、高规格标签与镜像数量。全部探测失败返回退出码 `1`（`INSPECT_FAILED`），无可用流返回 `1`（`NO_STREAMS_AVAILABLE`），部分失败返回 `1`（`PARTIAL_FAILURE`）。
 - `kdown plan` 与 `kdown download` 对显式指定的 `--quality`、`--codec`、`--audio`、`--mt-subtitles` **默认严格校验**：若源站未提供则返回退出码 `1`（`STREAM_UNAVAILABLE`）并列出可用选项，绝不静默降档。
-- 仅当调用方显式传入 `--allow-fallback` 时才回退到可用最高规格，并在 `data.items[].warnings` 中披露。
+  - `--audio` 支持家族名（`hires` / `dolby` / `aac`）、**精确音轨 ID**（如 `30280` / `30232` / `30216` / `30251`）以及 **`inspect` 输出的完整 key**（如 `a:30216:mp4a.40.2:aac`），可精准选取同一 AAC 家族内的 64K/132K/192K 任一音轨。
+- **精确任务 ID 追踪（`--wait`）**：`/api/createTask` 返回向后兼容的 `taskIds` 与 `tasks` 回执；`kdown download --wait` 严格按本次返回的精确 `taskIds` 轮询（自动跨页查找），绝不按 `BV|CID` 猜测，避免同视频并发或历史成功任务遮盖失败/取消结果。全部成功退出 `0`，仅取消退出 `5`，存在失败退出 `1`。
+- **严格重试与完整分页**：`queue retry` 默认 `AllowFallback: false`，拒绝重试非 `error`（如 `done`）任务（`NON_ERROR_TASK`，0 写入），重解析过期流时完整保留音轨 ID/编码、视频编码、容器、弹幕、多轨清单与直传缓冲档位。`queue retry --failed`、`queue export-csv` 与 `queue list --all` 均自动完整分页（不会漏掉第 201 条及后续任务）。
+- **安全原子写文件**：`queue save`、`queue danmaku`、`queue export-csv`、`lan claim download` 默认**保留已有目标文件**（已存在直接返回退出码 `1` / `FILE_EXISTS`，不截断、不覆盖），仅在显式传入 `--overwrite` 时原子替换。所有下载/导出先写入同目录唯一临时文件并校验响应类型/非空/内容特征（媒体拒绝 HTML/JSON 错误体，弹幕校验 ASS 头部），`Sync` + `Close` 后提交；任何失败均清理临时文件并保留旧文件。
+- **交互式引导下载**：在交互终端运行 `kdown` 选择 `[1]`，依次完成「输入链接→列出实际分集→选择分集→列出实际视频/音轨（含码率 kbps）→选择规格与去向→预览确认（`y/N`）→创建并按精确 ID 跟踪」，取消时创建 0 条任务。
 
 ---
 
 ## 6. JSONL 长连接会话（`kdown session`）
 
-`kdown session` 从 `stdin` 逐行读取 JSON 请求，在同一进程内复用 HTTP 连接、LAN 会话 Cookie 与 CSRF 令牌，在 `stdout` 逐行返回带相同 `id` 与独立 `exit_code` 的严格 UTF-8 `Envelope`：
+`kdown session` 从 `stdin` 逐行读取 JSON 请求，在同一进程内复用 HTTP 连接、LAN 会话 Cookie 与 `X-Kamiya-CSRF` 令牌，在 `stdout` 逐行返回带相同 `id` 与独立 `exit_code` 的严格 UTF-8 `Envelope`：
 
 ```json
 {"id":1,"command":"health","args":[]}
-{"id":2,"command":"queue list","args":["--status","active"]}
+{"id":2,"command":"help","args":[]}
 {"id":3,"command":"lan workbench consent","args":["--label","agent-01"]}
 {"id":4,"command":"exit","args":[]}
 ```
 
-单行格式错误仅返回 `exit_code: 2`，不会中断会话；收到 `EOF` 或 `Ctrl-C` 后优雅退出。
+- `help` 在会话内返回纯 JSON 结构化帮助，绝不输出非 JSON 文本污染输出流。
+- 会话内禁止嵌套 `session` 或 `interactive`，立即返回 `exit_code: 2`（`NESTED_SESSION_FORBIDDEN`）且不会偷读后续输入行。
+- 全局 `--timeout` 在 `session` 中按**单条请求**生效，空闲等待输入不会被默认 60 秒超时强杀；等待输入时收到 `Ctrl-C`（`SIGINT`）立即返回退出码 `5`。
+- 单行格式错误仅返回 `exit_code: 2`，不会中断会话；收到 `EOF` 或 `exit` 后输出唯一一行响应并优雅退出。
 
 ---
 
@@ -138,60 +147,74 @@ kdown download --batch batch.txt --quality 80 --delivery local --max-parallel 2 
 
 ---
 
-## 8. 构建、可选 PATH 安装与撤回（不改动本机实际 PATH）
+## 8. 免编译用户级安装、验证与撤回（不改动系统 PATH）
 
-所有构建均为纯 Go（`CGO_ENABLED=0`，无 `kamiyadown_qa` 标签）：
+所有发布二进制均为纯 Go（`CGO_ENABLED=0`，无 `kamiyadown_qa` 标签）。仓库同时提供跨平台辅助脚本 `scripts/install-kdown.ps1` 与 `scripts/install-kdown.sh`（默认不改系统 PATH，按需显式操作用户级 PATH）。
 
 ### Windows (`amd64`)
 
+发布产物为 `kdown-windows-amd64.exe`，安装时需**复制并重命名为 `kdown.exe`**：
+
 ```powershell
-cd source\server
-$env:CGO_ENABLED = "0"; $env:GOOS = "windows"; $env:GOARCH = "amd64"
-go build -o kdown-windows-amd64.exe ./cmd/kdown
+# 1) 用户级安装并验证（默认不修改 User PATH，可安全用于临时目录验证）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-kdown.ps1 -Binary .\kdown-windows-amd64.exe -InstallDir "$env:LOCALAPPDATA\kamiyadown\bin" -Verify
+
+# 2) 如需在任意终端直接运行 kdown，再显式加入 User PATH（绝不改 System PATH）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-kdown.ps1 -InstallDir "$env:LOCALAPPDATA\kamiyadown\bin" -AddToUserPath -Verify
+
+# 仅当前 PowerShell 会话临时启用：
+$env:PATH = "$env:LOCALAPPDATA\kamiyadown\bin;$env:PATH"
+kdown --version
+
+# 撤回与卸载：
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-kdown.ps1 -InstallDir "$env:LOCALAPPDATA\kamiyadown\bin" -RemoveFromUserPath -Uninstall
 ```
 
-- **仅当前 PowerShell 会话启用**：
-  ```powershell
-  $env:PATH = "C:\Tools\kdown;$env:PATH"
-  kdown --version
-  ```
-- **仅当前 CMD 会话启用**：
-  ```cmd
-  set "PATH=C:\Tools\kdown;%PATH%"
-  kdown --version
-  ```
-- **可选永久写入用户 PATH**（不修改系统 PATH）：
-  ```powershell
-  $old = [Environment]::GetEnvironmentVariable("Path", "User")
-  [Environment]::SetEnvironmentVariable("Path", "$old;C:\Tools\kdown", "User")
-  ```
-- **撤回用户 PATH**：
-  ```powershell
-  $parts = ([Environment]::GetEnvironmentVariable("Path", "User") -split ';') | Where-Object { $_ -and $_ -ne "C:\Tools\kdown" }
-  [Environment]::SetEnvironmentVariable("Path", ($parts -join ';'), "User")
-  ```
+手动等效命令（无需脚本）：
 
-### macOS Apple Silicon (`arm64`)
+```powershell
+New-Item -ItemType Directory -Force -Path "$env:LOCALAPPDATA\kamiyadown\bin" | Out-Null
+Copy-Item -LiteralPath .\kdown-windows-amd64.exe -Destination "$env:LOCALAPPDATA\kamiyadown\bin\kdown.exe" -Force
+& "$env:LOCALAPPDATA\kamiyadown\bin\kdown.exe" --version
+```
+
+### macOS Apple Silicon (`arm64`) & Linux (`amd64`)
+
+发布产物为 `kdown-darwin-arm64` / `kdown-linux-amd64`，安装时需**复制并重命名为 `kdown` 且赋予可执行权限**：
+
+```sh
+# 1) 用户级安装并验证（默认安装到 ~/.local/bin/kdown）
+sh ./scripts/install-kdown.sh --binary ./kdown-darwin-arm64 --verify
+
+# 2) 如需持久加入 PATH（仅写入受标记保护的 rc 区块，macOS 默认 ~/.zshrc，Linux 默认 ~/.profile）
+sh ./scripts/install-kdown.sh --update-shell-rc
+
+# 仅当前会话临时启用：
+export PATH="$HOME/.local/bin:$PATH"
+kdown --version
+
+# 撤回与卸载：
+sh ./scripts/install-kdown.sh --update-shell-rc --uninstall
+```
+
+手动等效命令：
+
+```sh
+mkdir -p "$HOME/.local/bin"
+install -m 755 ./kdown-darwin-arm64 "$HOME/.local/bin/kdown"
+"$HOME/.local/bin/kdown" --version
+```
+
+- **说明**：交叉编译产物供独立 Apple Silicon Mac 或 Linux 环境运行验收；在 Windows 上完成的交叉编译**不等同于** macOS/Linux 真机实测。
+
+### 自行构建命令
 
 ```sh
 cd source/server
+# Windows amd64
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o kdown-windows-amd64.exe ./cmd/kdown
+# macOS arm64
 CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o kdown-darwin-arm64 ./cmd/kdown
-```
-
-- **可选安装到用户目录并加入 PATH**（`~/.zshrc`）：
-  ```sh
-  mkdir -p "$HOME/.local/bin"
-  install -m 755 kdown-darwin-arm64 "$HOME/.local/bin/kdown"
-  export PATH="$HOME/.local/bin:$PATH"
-  ```
-- **撤回**：删除 `$HOME/.local/bin/kdown` 并从 `~/.zshrc` 移除对应 `export PATH=...` 行。
-- **说明**：交叉编译产物可在独立 Apple Silicon Mac 上运行验收；在 Windows 上完成的交叉编译**不等同于** macOS 真机实测。
-
-### Linux (`amd64`)
-
-```sh
-cd source/server
+# Linux amd64
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o kdown-linux-amd64 ./cmd/kdown
 ```
-
-供独立云端或 Linux 环境验证使用；同样不代表已在本机完成 Linux 真机运行验收。

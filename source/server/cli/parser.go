@@ -417,12 +417,13 @@ type ResolvedSelection struct {
 }
 
 func codecStringToID(codec string) int {
-	switch strings.ToLower(strings.TrimSpace(codec)) {
-	case "hev1", "hevc", "h265", "12":
+	low := strings.ToLower(strings.TrimSpace(codec))
+	switch {
+	case strings.HasPrefix(low, "hev1") || strings.HasPrefix(low, "hvc1") || low == "hevc" || low == "h265" || low == "12":
 		return 12
-	case "avc1", "avc", "h264", "7":
+	case strings.HasPrefix(low, "avc1") || low == "avc" || low == "h264" || low == "7":
 		return 7
-	case "av01", "av1", "13":
+	case strings.HasPrefix(low, "av01") || low == "av1" || low == "13":
 		return 13
 	default:
 		return 0
@@ -572,18 +573,38 @@ func ResolveSelection(info *bilibili.PlayInfo, opt SelectionOptions) (*ResolvedS
 	}
 
 	if dt != "video" {
-		pref := strings.ToLower(strings.TrimSpace(opt.AudioPref))
+		type audioCandidate struct {
+			key   string
+			kind  string
+			media bilibili.Media
+		}
+		var allAudios []audioCandidate
+		seenA := map[string]bool{}
+		addCand := func(m bilibili.Media, kind string) {
+			if m.BaseURL == "" {
+				return
+			}
+			key := fmt.Sprintf("a:%d:%s:%s", m.ID, m.Codecs, kind)
+			if seenA[key] {
+				return
+			}
+			seenA[key] = true
+			allAudios = append(allAudios, audioCandidate{key: key, kind: kind, media: m})
+		}
 		var flac, dolby, aac *bilibili.Media
 		if info.Dash.Flac != nil && info.Dash.Flac.Audio != nil && info.Dash.Flac.Audio.BaseURL != "" {
 			c := *info.Dash.Flac.Audio
 			flac = &c
+			addCand(c, "flac")
 		}
 		if info.Dash.Dolby != nil {
 			for i := range info.Dash.Dolby.Audio {
 				if info.Dash.Dolby.Audio[i].BaseURL != "" {
 					c := info.Dash.Dolby.Audio[i]
-					dolby = &c
-					break
+					if dolby == nil {
+						dolby = &c
+					}
+					addCand(c, "dolby")
 				}
 			}
 		}
@@ -592,20 +613,35 @@ func ResolveSelection(info *bilibili.PlayInfo, opt SelectionOptions) (*ResolvedS
 		for i := range std {
 			if std[i].BaseURL != "" {
 				c := std[i]
-				aac = &c
-				break
+				if aac == nil {
+					aac = &c
+				}
+				addCand(c, "aac")
 			}
 		}
-		switch pref {
-		case "":
+		bestAnyAudio := func() *bilibili.Media {
 			if flac != nil {
-				res.Audio = flac
-			} else if dolby != nil {
-				res.Audio = dolby
-			} else {
-				res.Audio = aac
+				return flac
 			}
-		case "hires", "flac":
+			if dolby != nil {
+				return dolby
+			}
+			return aac
+		}
+		availAudioKeys := func() []string {
+			keys := make([]string, 0, len(allAudios))
+			for _, c := range allAudios {
+				keys = append(keys, c.key)
+			}
+			return keys
+		}
+
+		rawPref := strings.TrimSpace(opt.AudioPref)
+		pref := strings.ToLower(rawPref)
+		switch {
+		case pref == "":
+			res.Audio = bestAnyAudio()
+		case pref == "hires" || pref == "flac":
 			if flac != nil {
 				res.Audio = flac
 			} else if opt.AllowFallback {
@@ -620,7 +656,7 @@ func ResolveSelection(info *bilibili.PlayInfo, opt SelectionOptions) (*ResolvedS
 			} else {
 				return nil, errors.New("源站不提供 Hi-Res 无损音轨；如需自动回退请显式传入 --allow-fallback")
 			}
-		case "dolby", "atmos":
+		case pref == "dolby" || pref == "atmos":
 			if dolby != nil {
 				res.Audio = dolby
 			} else if opt.AllowFallback {
@@ -635,7 +671,7 @@ func ResolveSelection(info *bilibili.PlayInfo, opt SelectionOptions) (*ResolvedS
 			} else {
 				return nil, errors.New("源站不提供杜比全景声音轨；如需自动回退请显式传入 --allow-fallback")
 			}
-		case "aac", "standard":
+		case pref == "aac" || pref == "standard":
 			if aac != nil {
 				res.Audio = aac
 			} else if opt.AllowFallback {
@@ -650,8 +686,48 @@ func ResolveSelection(info *bilibili.PlayInfo, opt SelectionOptions) (*ResolvedS
 			} else {
 				return nil, errors.New("源站不提供标准 AAC 音轨；如需自动回退请显式传入 --allow-fallback")
 			}
+		case strings.HasPrefix(pref, "a:"):
+			for i := range allAudios {
+				if strings.EqualFold(allAudios[i].key, rawPref) {
+					c := allAudios[i].media
+					res.Audio = &c
+					break
+				}
+			}
+			if res.Audio == nil {
+				if opt.AllowFallback {
+					res.Audio = bestAnyAudio()
+					if res.Audio != nil {
+						res.Warnings = append(res.Warnings, fmt.Sprintf("源站不提供音轨 %s，已按 --allow-fallback 回退至 %s", rawPref, AudioLabel(*res.Audio)))
+					}
+				} else {
+					return nil, fmt.Errorf("源站不提供音轨 %s（可用音轨：%v）；如需自动回退请显式传入 --allow-fallback", rawPref, availAudioKeys())
+				}
+			}
 		default:
-			return nil, fmt.Errorf("不支持的音轨偏好：%s（可选 hires / dolby / aac）", opt.AudioPref)
+			id, idErr := strconv.Atoi(rawPref)
+			if idErr != nil || id <= 0 {
+				return nil, fmt.Errorf("不支持的音轨偏好：%s（可选 hires / dolby / aac / 音轨 ID 如 30280,30232,30216 / inspect 输出的完整 key）", opt.AudioPref)
+			}
+			var matched *bilibili.Media
+			for i := range allAudios {
+				if int(allAudios[i].media.ID) == id {
+					if matched == nil || allAudios[i].media.Bandwidth > matched.Bandwidth {
+						c := allAudios[i].media
+						matched = &c
+					}
+				}
+			}
+			if matched != nil {
+				res.Audio = matched
+			} else if opt.AllowFallback {
+				res.Audio = bestAnyAudio()
+				if res.Audio != nil {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("源站不提供音轨 ID %d，已按 --allow-fallback 回退至 %s", id, AudioLabel(*res.Audio)))
+				}
+			} else {
+				return nil, fmt.Errorf("源站不提供音轨 ID %d（可用音轨：%v）；如需自动回退请显式传入 --allow-fallback", id, availAudioKeys())
+			}
 		}
 		if res.Audio == nil {
 			return nil, errors.New("当前视频没有可用的音频流")
@@ -816,4 +892,128 @@ func BuildMultiTrackSpec(info *bilibili.PlayInfo, videoKeys, audioKeys, subKeys 
 		return nil, errors.New("多轨 MKV 至少需要选择 1 条视频或音频轨")
 	}
 	return &task.MultiTrackSpec{Tracks: tracks}, nil
+}
+
+// ReResolveMultiTrackSpec refreshes expired stream URLs for an existing multi-track MKV spec
+// strictly by stable track keys/attributes, refusing silent downgrade if any track is missing.
+func ReResolveMultiTrackSpec(info *bilibili.PlayInfo, prev *task.MultiTrackSpec) (*task.MultiTrackSpec, error) {
+	if info == nil || info.Dash == nil {
+		return nil, errors.New("当前视频没有可用的 DASH 媒体流")
+	}
+	if prev == nil || len(prev.Tracks) == 0 {
+		return nil, errors.New("原任务缺少多轨清单信息")
+	}
+	vByKey := map[string]bilibili.Media{}
+	for _, v := range info.Dash.Video {
+		if v.BaseURL == "" {
+			continue
+		}
+		k := fmt.Sprintf("v:%d:%d:%dx%d:%s", v.ID, v.Codecid, v.Width, v.Height, v.Codecs)
+		vByKey[k] = v
+	}
+	aByKey := map[string]bilibili.Media{}
+	if info.Dash.Flac != nil && info.Dash.Flac.Audio != nil && info.Dash.Flac.Audio.BaseURL != "" {
+		a := *info.Dash.Flac.Audio
+		aByKey[fmt.Sprintf("a:%d:%s:flac", a.ID, a.Codecs)] = a
+	}
+	if info.Dash.Dolby != nil {
+		for _, a := range info.Dash.Dolby.Audio {
+			if a.BaseURL != "" {
+				aByKey[fmt.Sprintf("a:%d:%s:dolby", a.ID, a.Codecs)] = a
+			}
+		}
+	}
+	for _, a := range info.Dash.Audio {
+		if a.BaseURL != "" {
+			aByKey[fmt.Sprintf("a:%d:%s:aac", a.ID, a.Codecs)] = a
+		}
+	}
+	sByKey := map[string]bilibili.SubtitleTrack{}
+	for _, s := range info.Subtitles {
+		if s.SubtitleURL != "" {
+			sByKey[fmt.Sprintf("s:%s:%s", s.Lan, s.SubtitleURL)] = s
+		}
+	}
+
+	out := make([]task.TrackSpec, 0, len(prev.Tracks))
+	for _, orig := range prev.Tracks {
+		tr := orig
+		switch tr.Kind {
+		case "video":
+			matched, ok := vByKey[tr.Key]
+			if !ok {
+				for _, v := range info.Dash.Video {
+					if v.BaseURL == "" {
+						continue
+					}
+					if int(v.ID) == tr.Format && (tr.Codec == "" || strings.EqualFold(v.Codecs, tr.Codec)) &&
+						(tr.Width == 0 || v.Width == tr.Width) && (tr.Height == 0 || v.Height == tr.Height) {
+						matched = v
+						ok = true
+						break
+					}
+				}
+			}
+			if !ok {
+				return nil, fmt.Errorf("原多轨视频流已不可用：%s", firstNonEmpty(tr.Key, tr.Label, strconv.Itoa(tr.Format)))
+			}
+			tr.URL = matched.BaseURL
+			tr.BackupURLs = matched.BackupURL
+			if tr.Bandwidth == 0 {
+				tr.Bandwidth = matched.Bandwidth
+			}
+		case "audio":
+			matched, ok := aByKey[tr.Key]
+			if !ok {
+				for _, a := range aByKey {
+					if int(a.ID) == tr.Format && (tr.Codec == "" || strings.EqualFold(a.Codecs, tr.Codec)) {
+						matched = a
+						ok = true
+						break
+					}
+				}
+			}
+			if !ok {
+				return nil, fmt.Errorf("原多轨音频流已不可用：%s", firstNonEmpty(tr.Key, tr.Label, strconv.Itoa(tr.Format)))
+			}
+			tr.URL = matched.BaseURL
+			tr.BackupURLs = matched.BackupURL
+			if tr.Bandwidth == 0 {
+				tr.Bandwidth = matched.Bandwidth
+			}
+		case "subtitle":
+			matched, ok := sByKey[tr.Key]
+			if !ok {
+				for _, s := range info.Subtitles {
+					if s.SubtitleURL == "" {
+						continue
+					}
+					if tr.Language != "" && strings.EqualFold(s.Lan, tr.Language) {
+						if tr.Label == "" || strings.EqualFold(strings.TrimSpace(s.LanDoc), strings.TrimSpace(tr.Label)) {
+							matched = s
+							ok = true
+							break
+						}
+					}
+				}
+			}
+			if !ok {
+				return nil, fmt.Errorf("原多轨字幕已不可用：%s", firstNonEmpty(tr.Key, tr.Language, tr.Label))
+			}
+			tr.URL = matched.SubtitleURL
+		default:
+			return nil, fmt.Errorf("不支持的多轨类型：%s", tr.Kind)
+		}
+		out = append(out, tr)
+	}
+	return &task.MultiTrackSpec{Tracks: out}, nil
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
 }
