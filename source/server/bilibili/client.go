@@ -49,7 +49,8 @@ func (client *BiliClient) StreamRequest(ctx context.Context, rawURL, rangeHeader
 }
 
 func (client *BiliClient) get(ctx context.Context, rawURL string, params map[string]string, stream bool, rangeHeader, ifRangeHeader string) (*http.Response, error) {
-	target, err := url.Parse(rawURL)
+	rewrittenURL, qaRewritten := rewriteQABiliURL(rawURL)
+	target, err := url.Parse(rewrittenURL)
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil {
 		return nil, errors.New("下载链接必须为有效的 HTTP 或 HTTPS 地址")
 	}
@@ -71,7 +72,7 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 			request.Header.Set("If-Range", ifRangeHeader)
 		}
 	}
-	if !cookieHost(target.Hostname()) {
+	if !qaRewritten && !cookieHost(target.Hostname()) {
 		request.Header.Del("Cookie")
 	}
 	transport := apiHTTPClient

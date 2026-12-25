@@ -18,21 +18,44 @@ func getQRInfo(w http.ResponseWriter, r *http.Request) {
 		util.Res{Success: false, Message: err.Error()}.Write(w)
 		return
 	}
-	imageData, err := qrcode.Encode(qrInfo.URL, qrcode.Medium, 256)
+	qr, err := qrcode.New(qrInfo.URL, qrcode.Medium)
+	if err != nil {
+		util.Res{Success: false, Message: err.Error()}.Write(w)
+		return
+	}
+	imageData, err := qr.PNG(256)
 	if err != nil {
 		util.Res{Success: false, Message: err.Error()}.Write(w)
 		return
 	}
 	base64Str := base64.StdEncoding.EncodeToString(imageData)
+	var matrix []string
+	if r.URL.Query().Get("matrix") == "1" {
+		bmp := qr.Bitmap()
+		matrix = make([]string, len(bmp))
+		for y, row := range bmp {
+			b := make([]byte, len(row))
+			for x, dark := range row {
+				if dark {
+					b[x] = '#'
+				} else {
+					b[x] = '.'
+				}
+			}
+			matrix[y] = string(b)
+		}
+	}
 	util.Res{
 		Success: true,
 		Message: "获取成功",
 		Data: struct {
-			Key   string `json:"key"`
-			Image string `json:"image"`
+			Key    string   `json:"key"`
+			Image  string   `json:"image"`
+			Matrix []string `json:"matrix,omitempty"`
 		}{
-			Key:   qrInfo.QrcodeKey,
-			Image: "data:image/png;base64," + base64Str,
+			Key:    qrInfo.QrcodeKey,
+			Image:  "data:image/png;base64," + base64Str,
+			Matrix: matrix,
 		}}.Write(w)
 }
 
@@ -75,8 +98,23 @@ func getQRStatus(w http.ResponseWriter, r *http.Request) {
 		util.Res{Success: false, Message: err.Error()}.Write(w)
 		return
 	}
+	statusName := "unknown"
+	switch qrStatus.Code {
+	case bilibili.QR_SUCCESS:
+		statusName = "confirmed"
+	case bilibili.QR_NO_SCAN:
+		statusName = "waiting"
+	case bilibili.QR_NO_CLICK:
+		statusName = "scanned"
+	case bilibili.QR_EXPIRES:
+		statusName = "expired"
+	}
+	statusData := map[string]any{
+		"code":   qrStatus.Code,
+		"status": statusName,
+	}
 	if qrStatus.Code != bilibili.QR_SUCCESS {
-		util.Res{Success: false, Message: qrStatus.Message}.Write(w)
+		util.Res{Success: false, Message: qrStatus.Message, Data: statusData}.Write(w)
 		return
 	}
 	db := util.MustGetDB()
@@ -85,7 +123,7 @@ func getQRStatus(w http.ResponseWriter, r *http.Request) {
 		util.Res{Success: false, Message: err.Error()}.Write(w)
 		return
 	}
-	util.Res{Success: true, Message: "登录成功"}.Write(w)
+	util.Res{Success: true, Message: "登录成功", Data: statusData}.Write(w)
 }
 
 func logout(w http.ResponseWriter, r *http.Request) {
