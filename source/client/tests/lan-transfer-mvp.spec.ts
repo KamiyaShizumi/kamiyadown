@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -124,14 +124,14 @@ test('局域网托管优化：本机 LAN 信息面板、staged 默认、直传�
         await page.goto('/#/work')
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await expect(page.getByRole('button', { name: '选择画质并下载', exact: true })).toBeEnabled()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await expect(page.getByRole('button', { name: '下一步：下载设置', exact: true })).toBeEnabled()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
 
         const dlDialog = page.getByRole('dialog', { name: '选择画质与下载方式' })
         await expect(dlDialog).toBeVisible()
-        await expect(dlDialog.locator('#delivery-mode')).toHaveValue('staged')
+        await expect(dlDialog.locator('#delivery-mode-staged')).toBeChecked()
 
-        await dlDialog.locator('#delivery-mode').selectOption('direct')
+        await dlDialog.locator('#delivery-mode-direct').check()
         await dlDialog.locator('#container-mode').selectOption('mp4')
         await dlDialog.locator('#include-danmaku').check()
         await expect(dlDialog.locator('.direct-mode-blocker')).toContainText('MP4 容器无法在单流直传中无损保留 ASS 弹幕')
@@ -210,9 +210,9 @@ test('局域网托管优化：本机 LAN 信息面板、staged 默认、直传�
         await page.goto('/#/work')
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         await expect(dlDialog).toBeVisible()
-        await dlDialog.locator('#delivery-mode').selectOption('direct')
+        await dlDialog.locator('#delivery-mode-direct').check()
         await dlDialog.locator('#download-mode').selectOption('audio')
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(page).toHaveURL(/#\/task/)
@@ -240,9 +240,9 @@ test('局域网托管优化：本机 LAN 信息面板、staged 默认、直传�
         await page.goto('/#/work')
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         await expect(dlDialog).toBeVisible()
-        await expect(dlDialog.locator('#delivery-mode')).toHaveValue('staged')
+        await expect(dlDialog.locator('#delivery-mode-staged')).toBeChecked()
         await dlDialog.locator('#download-mode').selectOption('merge')
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(page).toHaveURL(/#\/task/)

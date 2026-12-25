@@ -81,11 +81,27 @@ export class SettingRoute {
         this.element = Route({
             rule: 'setting',
             Loader: () => div({ class: 'settings-page' },
-                () => PageHeading(isLANMode() ? '会话与外观' : '设置', isLANMode() ? '当前设备会话状态与显示偏好；主机目录、网络、账号与自启仅限本机管理。' : '外观、保存位置与应用偏好。'),
+                () => PageHeading(isLANMode() ? '会话与外观' : '设置', isLANMode() ? '当前设备会话状态与显示偏好；主机目录、网络、账号与自启仅限本机管理。' : '外观、保存位置、下载档位、局域网与启动偏好。'),
                 div({ hidden: this.stopped },
                     () => isLANMode()
-                        ? div({ class: 'settings-list' }, this.AppearanceSection(), this.LANSessionSection())
-                        : div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.LANSection(), this.StartupSection(), this.AppSection()),
+                        ? div({ class: 'settings-layout' },
+                            van.tags.nav({ class: 'settings-nav', 'aria-label': '设置分组' },
+                                a({ class: 'settings-nav-link', href: '#setting-appearance', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-appearance')?.scrollIntoView({ behavior: 'smooth' }) } }, '外观'),
+                                a({ class: 'settings-nav-link', href: '#setting-session', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-session')?.scrollIntoView({ behavior: 'smooth' }) } }, '当前会话'),
+                            ),
+                            div({ class: 'settings-list' }, this.AppearanceSection(), this.LANSessionSection()),
+                        )
+                        : div({ class: 'settings-layout' },
+                            van.tags.nav({ class: 'settings-nav', 'aria-label': '设置分组' },
+                                a({ class: 'settings-nav-link', href: '#setting-appearance', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-appearance')?.scrollIntoView({ behavior: 'smooth' }) } }, '外观'),
+                                a({ class: 'settings-nav-link', href: '#setting-download', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-download')?.scrollIntoView({ behavior: 'smooth' }) } }, '下载'),
+                                a({ class: 'settings-nav-link', href: '#setting-danmaku', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-danmaku')?.scrollIntoView({ behavior: 'smooth' }) } }, '弹幕'),
+                                a({ class: 'settings-nav-link', href: '#setting-lan', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-lan')?.scrollIntoView({ behavior: 'smooth' }) } }, '局域网托管'),
+                                a({ class: 'settings-nav-link', href: '#setting-startup', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-startup')?.scrollIntoView({ behavior: 'smooth' }) } }, '启动'),
+                                a({ class: 'settings-nav-link', href: '#setting-app', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-app')?.scrollIntoView({ behavior: 'smooth' }) } }, '应用'),
+                            ),
+                            div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.LANSection(), this.StartupSection(), this.AppSection()),
+                        ),
                     p({ class: 'version-note' }, 'kamiyadown 2.3.0 · KamiyaShizumi'),
                 ),
                 div({ class: 'stopped-panel', hidden: () => !this.stopped.val, role: 'status' },
@@ -171,7 +187,7 @@ export class SettingRoute {
             span({ class: () => `appearance-preview preview-${value}` }, Icon(icon), span({ class: 'preview-window' }, span(), span(), span())),
             span({ class: 'appearance-label' }, title, span({ class: 'selected-check', hidden: () => appearance.val !== value }, Icon('check'))),
         )
-        return div({ class: 'settings-section' },
+        return div({ id: 'setting-appearance', class: 'settings-section' },
             h2('外观'),
             fieldset({ class: 'appearance-panel' },
                 legend({ class: 'visually-hidden' }, '选择界面外观'),
@@ -182,7 +198,7 @@ export class SettingRoute {
     }
 
     DownloadSection() {
-        return div({ class: 'settings-section' }, h2('下载'),
+        return div({ id: 'setting-download', class: 'settings-section' }, h2('下载'),
             form({ class: 'setting-panel', onsubmit: async event => {
                 event.preventDefault()
                 if (this.folderBusy.val || this.folderLoading.val) return
@@ -304,7 +320,7 @@ export class SettingRoute {
                 this.danmakuBusy.val = false
             }
         }
-        return div({ class: 'settings-section' }, h2('弹幕'),
+        return div({ id: 'setting-danmaku', class: 'settings-section' }, h2('弹幕'),
             div({ class: 'setting-panel' },
                 p({ class: 'setting-description' }, '配置 ASS 弹幕封装的默认样式；Mode 7 与 BAS 高级弹幕始终按全屏坐标精准渲染。'),
                 div({ class: 'danmaku-settings-grid' },
@@ -440,7 +456,7 @@ export class SettingRoute {
     }
 
     LANSessionSection() {
-        return div({ class: 'settings-section' }, h2('当前会话'),
+        return div({ id: 'setting-session', class: 'settings-section' }, h2('当前会话'),
             div({ class: 'setting-panel lan-session-panel' },
                 p({ class: 'setting-description' }, () => `设备备注：${WORKBENCH_CTX.val.sessionLabel || '当前浏览器'} · 会话有效期至 ${WORKBENCH_CTX.val.expiresAt || '-'}`),
                 p({ class: 'setting-description' }, '出于安全隔离，主机下载目录、局域网接口、登录凭据与开机自启仅限在主机本机操作。'),
@@ -550,7 +566,7 @@ export class SettingRoute {
     }
 
     LANSection() {
-        return div({ class: 'settings-section' }, h2('局域网托管'),
+        return div({ id: 'setting-lan', class: 'settings-section' }, h2('局域网托管'),
             form({ class: 'setting-panel', onsubmit: async event => {
                 event.preventDefault()
                 if (this.lanBusy.val) return
@@ -690,7 +706,7 @@ export class SettingRoute {
     }
 
     StartupSection() {
-        return div({ class: 'settings-section' }, h2('启动'),
+        return div({ id: 'setting-startup', class: 'settings-section' }, h2('启动'),
             div({ class: 'setting-panel' },
                 div({ class: 'setting-row' },
                     div(label({ for: 'startup-switch', class: 'setting-label' }, '登录后后台自启（默认关闭）'),
@@ -739,7 +755,7 @@ export class SettingRoute {
             } catch (error) { this.actionError.val = error instanceof Error ? error.message : '操作失败，请重试' }
             finally { this.actionBusy.val = false }
         }
-        return div({ class: 'settings-section' }, h2('应用'),
+        return div({ id: 'setting-app', class: 'settings-section' }, h2('应用'),
             div({ class: 'setting-panel' },
                 div({ class: 'setting-row' }, div(span({ class: 'setting-label' }, '哔哩哔哩账号'),
                     p({ class: 'setting-description' }, () => GLOBAL_HAS_LOGIN.val ? '已登录，可解析和下载账号有权访问的内容。' : '扫码登录后即可开始下载。')),

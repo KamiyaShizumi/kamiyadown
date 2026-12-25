@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -123,13 +123,13 @@ test('直传主机缓冲三档：UI 展示、默认 staged/中档、小档 Range
         await page.goto('/#/work')
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
 
         const dlDialog = page.getByRole('dialog', { name: '选择画质与下载方式' })
         await expect(dlDialog).toBeVisible()
-        await expect(dlDialog.locator('#delivery-mode')).toHaveValue('staged')
+        await expect(dlDialog.locator('#delivery-mode-staged')).toBeChecked()
 
-        await dlDialog.locator('#delivery-mode').selectOption('direct')
+        await dlDialog.locator('#delivery-mode-direct').check()
         const tierSelect = dlDialog.locator('#direct-buffer-tier')
         await expect(tierSelect).toBeVisible()
         await expect(tierSelect).toHaveValue('medium')
@@ -196,9 +196,9 @@ test('直传主机缓冲三档：UI 展示、默认 staged/中档、小档 Range
         await page.goto('/#/work')
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         await expect(dlDialog).toBeVisible()
-        await dlDialog.locator('#delivery-mode').selectOption('direct')
+        await dlDialog.locator('#delivery-mode-direct').check()
         await dlDialog.locator('#download-mode').selectOption('audio')
         await dlDialog.locator('#direct-buffer-tier').selectOption('small')
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
@@ -224,9 +224,9 @@ test('直传主机缓冲三档：UI 展示、默认 staged/中档、小档 Range
         await page.goto('/#/work')
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         await expect(dlDialog).toBeVisible()
-        await dlDialog.locator('#delivery-mode').selectOption('direct')
+        await dlDialog.locator('#delivery-mode-direct').check()
         await dlDialog.locator('#download-mode').selectOption('audio')
         await dlDialog.locator('#direct-buffer-tier').selectOption('large')
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()

@@ -32,8 +32,10 @@ const consentWilling = van.state(true)
 const consentBusy = van.state(false)
 const consentError = van.state('')
 
-const OfflineBanner = () => div({ class: 'host-offline-banner', role: 'alert', hidden: () => !HOST_OFFLINE.val },
-    span(() => HOST_OFFLINE_REASON.val || '主机暂时离线或已休眠。'),
+const OfflineBanner = () => div({ class: 'host-offline-banner callout is-warn', role: 'alert', hidden: () => !HOST_OFFLINE.val },
+    div({ class: 'callout-body' },
+        span({ class: 'callout-text' }, () => HOST_OFFLINE_REASON.val || '主机暂时离线或已休眠。'),
+    ),
     button({
         type: 'button',
         class: 'btn btn-secondary btn-sm',
@@ -61,7 +63,8 @@ const LANConsentGate = () => div({ class: 'lan-consent-gate', hidden: () => !(WO
         },
     },
         h1('接入 kamiyadown 局域网工作台'),
-        p({ class: 'setting-description' }, '无需取件码即可在当前浏览器使用完整下载工作台。您的任务与主机及其他设备严格隔离；主机目录、账号凭据、网络与自启设置仅限主机本机管理。'),
+        p({ class: 'setting-description' }, '无需取件码即可在当前浏览器发起下载并管理自己的任务队列；任务与主机及其他设备隔离。'),
+        p({ class: 'setting-description' }, '主机目录、账号凭据、网络与自启设置仅限主机本机管理。'),
         div({ class: 'lan-consent-field' },
             label({ for: 'lan-consent-label', class: 'setting-label' }, '设备备注名'),
             input({
@@ -86,7 +89,7 @@ const LANConsentGate = () => div({ class: 'lan-consent-gate', hidden: () => !(WO
         p({ class: 'field-message text-danger', role: 'alert', hidden: () => !consentError.val }, consentError),
         div({ class: 'lan-consent-actions' },
             button({ type: 'submit', class: 'btn btn-primary lan-consent-submit', disabled: consentBusy }, () => consentBusy.val ? '正在接入…' : '同意并进入工作台'),
-            a({ class: 'btn btn-secondary', href: '/claim' }, '跨设备领取（取件码）'),
+            a({ class: 'btn btn-secondary', href: '/claim' }, '用取件码领取'),
         ),
     ),
 )
@@ -114,6 +117,6 @@ van.add(document.body,
 )
 
 van.derive(() => {
-    const title = ({ work: '视频解析', task: '下载列表', setting: '设置', login: '登录', error: '连接失败' } as Record<string, string>)[now.val.split('/')[0]] || '视频解析'
+    const title = ({ work: '新建下载', task: '任务队列', setting: '设置', login: '登录', error: '连接失败' } as Record<string, string>)[now.val.split('/')[0]] || '新建下载'
     document.title = `${title} - kamiyadown`
 })

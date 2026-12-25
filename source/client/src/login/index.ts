@@ -4,7 +4,7 @@ import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { getQRInfo, getQRStatus } from './data'
 import { BrandMark, Icon } from '../icons'
 
-const { a, button, div, h1, img, p, span } = van.tags
+const { a, button, div, h1, img, li, ol, p, span } = van.tags
 export default () => {
     const qrSrc = van.state('')
     const error = van.state('')
@@ -63,7 +63,12 @@ export default () => {
                     div({ class: 'login-symbol' }, BrandMark()),
                     h1('登录哔哩哔哩'),
                     p('打开哔哩哔哩 App 扫描二维码，并在手机上确认登录。'),
-                    p({ class: 'setting-description' }, '登录信息保存在本机，可在设置中退出登录。'),
+                    ol({ class: 'login-steps' },
+                        li('打开手机哔哩哔哩 App，点击右上角扫一扫'),
+                        li('扫描右侧二维码，在手机端确认授权'),
+                        li('登录成功后将自动进入「新建下载」'),
+                    ),
+                    p({ class: 'setting-description' }, '登录凭据仅保存在本机，可随时在「设置」中退出登录。'),
                     a({ class: 'subtle-link', href: '#/setting' }, Icon('settings'), '打开设置'),
                 ),
                 div({ class: 'qr-section' },

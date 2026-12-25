@@ -4,7 +4,9 @@ import { PageInParseResult, PlayInfo } from '../type'
 import { WorkRoute } from '..'
 import { createTask, getPlayInfo } from '../data'
 import { goto } from '../../router'
-import { notify } from '../../view'
+import { DestinationLine, notify } from '../../view'
+import { destinationText } from '../../destination'
+import { getFields } from '../../setting/data'
 import PQueue from 'p-queue'
 import { Icon } from '../../icons'
 import {
@@ -36,7 +38,7 @@ import {
 } from '../../lan/data'
 import { isLANMode, WORKBENCH_CTX } from '../../lan/workbench'
 
-const { button, div, h2, input, select, option, label, p, span, ul, li } = van.tags
+const { button, details, div, fieldset, h2, h3, input, legend, select, option, label, p, span, summary, ul, li } = van.tags
 
 type Option = {
     workRoute: WorkRoute
@@ -102,6 +104,7 @@ export class ParseModalComp implements VanComponent {
     /** 直传主机纯内存缓冲档位：small 4 MiB | medium 16 MiB（默认） | large 48 MiB */
     directBufferTier = van.state<DirectBufferTier>('medium')
     lanRunning = van.state(false)
+    hostFolder = van.state('')
     stagingSpace = van.state<StagingSpaceAssessment | null>(null)
     stagingSpaceLoading = van.state(false)
     stagingSpaceError = van.state('')
@@ -177,7 +180,11 @@ export class ParseModalComp implements VanComponent {
         if (isLANMode()) {
             this.lanRunning.val = true
             this.deliveryMode.val = 'staged'
+            this.hostFolder.val = ''
         } else {
+            getFields().then(f => {
+                if (version === this.parseGeneration) this.hostFolder.val = f.download_folder || ''
+            }).catch(() => {})
             getLANStatus().then(st => {
                 if (version !== this.parseGeneration) return
                 const running = Boolean(st?.running)
@@ -465,7 +472,7 @@ export class ParseModalComp implements VanComponent {
                 }
             }))
             workRoute.parseModal.hide()
-            notify(`已添加 ${selectedPlayInfos.length} 项下载任务`)
+            notify(`已添加 ${selectedPlayInfos.length} 项，可在任务队列查看`)
             goto('task')
         } catch (error) {
             this.downloadError.val = error instanceof Error ? error.message : '无法添加下载，请重试。'
@@ -556,6 +563,7 @@ export class ParseModalComp implements VanComponent {
 
     ListGroup() {
         return () => div({ class: 'download-item-list' },
+            h3({ class: 'modal-section-heading' }, '1. 选择内容与清晰度'),
             this.allPlayInfo.val.filter(item => item.info).map(item =>
                 div({ class: 'download-option-row' },
                     div({ class: 'download-item-main' },
@@ -620,38 +628,80 @@ export class ParseModalComp implements VanComponent {
                 this.scheduleStagingSpaceCheck()
             }
         }
+        const makeDestCard = (value: DeliveryMode, title: string, desc: string) => label({
+            class: () => `choice-card ${this.deliveryMode.val === value ? 'is-selected' : ''}`,
+            for: `delivery-mode-${value}`,
+        },
+            input({
+                id: `delivery-mode-${value}`,
+                type: 'radio',
+                name: 'delivery-mode',
+                value,
+                checked: () => this.deliveryMode.val === value,
+                onchange: () => {
+                    this.deliveryModeTouched = true
+                    this.deliveryMode.val = value
+                    this.scheduleStagingSpaceCheck(value === 'staged')
+                },
+            }),
+            div({ class: 'choice-card-body' },
+                span({ class: 'choice-card-title' }, title),
+                span({ class: 'choice-card-desc' }, desc),
+            ),
+        )
         return div({ class: 'download-options' },
-            div({ hidden: () => this.allPlayInfo.val.length <= 1 || this.downloadType.val === 'audio' },
-                label({ for: 'batch-quality' }, '批量统一画质'),
-                select({ id: 'batch-quality', class: 'form-select', oninput: event => applyBatchQuality(Number(event.target.value)), onchange: event => applyBatchQuality(Number(event.target.value)) },
-                    option({ value: 0 }, '按单集当前选择'),
-                    option({ value: 127 }, '最高画质 (8K/杜比/HDR)'),
-                    option({ value: 120 }, '4K 及以下'),
-                    option({ value: 116 }, '1080P60 及以下'),
-                    option({ value: 80 }, '1080P 及以下'),
-                    option({ value: 64 }, '720P 及以下'),
+            div({ class: 'danmaku-option-block delivery-mode-block' },
+                h3({ class: 'modal-section-heading' }, '2. 文件去向'),
+                () => !this.lanRunning.val
+                    ? DestinationLine('local', () => destinationText('local', { isLAN: false, folder: this.hostFolder.val }))
+                    : div({ class: 'stack' },
+                        fieldset({ class: 'choice-card-group', role: 'radiogroup', 'aria-label': '选择文件去向' },
+                            legend({ class: 'visually-hidden' }, '选择文件去向'),
+                            makeDestCard('staged', '主机暂存后保存（默认 · 可续传）', '先下载到主机暂存区 → 就绪后点「保存到当前设备」，多设备可领取。'),
+                            makeDestCard('direct', '直传到当前设备（不留副本）', '确认后由主机直接传到当前设备，纯内存缓冲（4/16/48 MiB），不支持断点续传。'),
+                            makeDestCard('local', isLANMode() ? '仅保留在主机预设目录' : '仅本机保存（不开局域网领取）', isLANMode() ? '文件只保存在主机上，当前设备不会收到文件。' : '直接写入本机下载目录，不生成局域网领取码。'),
+                        ),
+                    ),
+            ),
+            div({ class: 'stack' },
+                h3({ class: 'modal-section-heading' }, '3. 格式与弹幕'),
+                div({ hidden: () => this.allPlayInfo.val.length <= 1 || this.downloadType.val === 'audio' },
+                    label({ for: 'batch-quality' }, '批量统一画质'),
+                    select({ id: 'batch-quality', class: 'form-select', oninput: event => applyBatchQuality(Number(event.target.value)), onchange: event => applyBatchQuality(Number(event.target.value)) },
+                        option({ value: 0 }, '按单集当前选择'),
+                        option({ value: 127 }, '最高画质 (8K/杜比/HDR)'),
+                        option({ value: 120 }, '4K 及以下'),
+                        option({ value: 116 }, '1080P60 及以下'),
+                        option({ value: 80 }, '1080P 及以下'),
+                        option({ value: 64 }, '720P 及以下'),
+                    ),
+                ),
+                div(label({ for: 'download-mode' }, '下载方式'), select({
+                    id: 'download-mode', class: 'form-select', value: this.downloadType,
+                    oninput: syncDownloadType, onchange: syncDownloadType,
+                }, option({ value: 'merge' }, '音视频合并'), option({ value: 'audio' }, '仅音频'), option({ value: 'video' }, '仅视频'))),
+                details({ class: 'advanced-options' },
+                    summary('高级格式（编码、音轨、容器）'),
+                    div({ class: 'advanced-options-body' },
+                        div(label({ for: 'video-codec' }, '视频编码'), select({
+                            id: 'video-codec', class: 'form-select', value: this.preferredCodec,
+                            disabled: () => this.downloadType.val === 'audio',
+                            oninput: syncCodec, onchange: syncCodec,
+                        }, option({ value: 12 }, codecMap[12]), option({ value: 7 }, codecMap[7]), option({ value: 13 }, codecMap[13]))),
+                        div(label({ for: 'audio-pref' }, '音频轨偏好'), select({
+                            id: 'audio-pref', class: 'form-select', value: this.audioPreference,
+                            disabled: () => this.downloadType.val === 'video',
+                            oninput: syncAudio, onchange: syncAudio,
+                        }, option({ value: 'hires' }, 'Hi-Res 无损 (FLAC)'), option({ value: 'dolby' }, '杜比全景声 (Atmos)'), option({ value: 'aac' }, '标准高音质 (AAC)')),
+                        p({ class: 'field-help' }, '若所选特殊音轨不可用，将自动回退至最高可用音质。')),
+                        div(label({ for: 'container-mode' }, '封装容器'), select({
+                            id: 'container-mode', class: 'form-select', value: this.containerMode,
+                            disabled: () => this.multiTrackEnabled.val,
+                            oninput: syncContainer, onchange: syncContainer,
+                        }, option({ value: 'auto' }, '自动适配 (推荐)'), option({ value: 'mp4' }, 'MP4 容器'), option({ value: 'mkv' }, 'MKV 无损容器'))),
+                    ),
                 ),
             ),
-            div(label({ for: 'download-mode' }, '下载方式'), select({
-                id: 'download-mode', class: 'form-select', value: this.downloadType,
-                oninput: syncDownloadType, onchange: syncDownloadType,
-            }, option({ value: 'merge' }, '音视频合并'), option({ value: 'audio' }, '仅音频'), option({ value: 'video' }, '仅视频'))),
-            div(label({ for: 'video-codec' }, '视频编码'), select({
-                id: 'video-codec', class: 'form-select', value: this.preferredCodec,
-                disabled: () => this.downloadType.val === 'audio',
-                oninput: syncCodec, onchange: syncCodec,
-            }, option({ value: 12 }, codecMap[12]), option({ value: 7 }, codecMap[7]), option({ value: 13 }, codecMap[13]))),
-            div(label({ for: 'audio-pref' }, '音频轨偏好'), select({
-                id: 'audio-pref', class: 'form-select', value: this.audioPreference,
-                disabled: () => this.downloadType.val === 'video',
-                oninput: syncAudio, onchange: syncAudio,
-            }, option({ value: 'hires' }, 'Hi-Res 无损 (FLAC)'), option({ value: 'dolby' }, '杜比全景声 (Atmos)'), option({ value: 'aac' }, '标准高音质 (AAC)')),
-            p({ class: 'field-help' }, '若所选特殊音轨不可用，将自动回退至最高可用音质。')),
-            div(label({ for: 'container-mode' }, '封装容器'), select({
-                id: 'container-mode', class: 'form-select', value: this.containerMode,
-                disabled: () => this.multiTrackEnabled.val,
-                oninput: syncContainer, onchange: syncContainer,
-            }, option({ value: 'auto' }, '自动适配 (推荐)'), option({ value: 'mp4' }, 'MP4 容器'), option({ value: 'mkv' }, 'MKV 无损容器'))),
             this.MultiTrackPickerBlock(),
             div({ class: 'danmaku-option-block' },
                 label({ class: 'danmaku-option-row', for: 'include-danmaku' },
@@ -677,22 +727,7 @@ export class ParseModalComp implements VanComponent {
                     return '将自动使用 MKV 容器，无损内嵌默认 danmaku 高级字幕轨。'
                 }),
             ),
-            div({ class: 'danmaku-option-block delivery-mode-block', hidden: () => !this.lanRunning.val },
-                label({ for: 'delivery-mode' }, '交付方式'),
-                select({
-                    id: 'delivery-mode',
-                    class: 'form-select',
-                    value: this.deliveryMode,
-                    onchange: event => {
-                        this.deliveryModeTouched = true
-                        this.deliveryMode.val = (event.target as HTMLSelectElement).value as DeliveryMode
-                        this.scheduleStagingSpaceCheck(true)
-                    },
-                },
-                    option({ value: 'staged' }, '主机暂存后保存到当前设备（默认·可续传）'),
-                    option({ value: 'direct' }, '直传到当前设备（4/16/48 MiB 缓冲·不留副本）'),
-                    option({ value: 'local' }, () => isLANMode() ? '仅保留在主机预设目录' : '仅本机保存（不开启局域网领取）'),
-                ),
+            div({ class: 'danmaku-option-block delivery-detail-block', hidden: () => !this.lanRunning.val },
                 () => {
                     if (this.deliveryMode.val === 'direct') {
                         const chk = this.directEligibility.val
@@ -926,17 +961,20 @@ export class ParseModalComp implements VanComponent {
         })
         const allFinish = van.derive(() => this.totalCount.val === this.finishCount.val)
         return div({ class: 'modal-footer' },
-            span({ class: 'selection-count', role: 'status' }, () => {
-                const est = totalEstimatedBytes.val
-                const modeLabel = !this.lanRunning.val
-                    ? ''
-                    : this.deliveryMode.val === 'direct'
-                        ? ' · 直传'
-                        : this.deliveryMode.val === 'staged'
-                            ? ' · 主机暂存'
-                            : ' · 主机预设目录'
-                return `已选择 ${selected.val} / ${this.allPlayInfo.val.length} 项${modeLabel}${est > 0 ? ` · 预计共 ${formatBytes(est)}` : ''}`
-            }),
+            div({ class: 'modal-footer-summary stack' },
+                span({ class: 'selection-count', role: 'status' }, () => {
+                    const est = totalEstimatedBytes.val
+                    return `已选择 ${selected.val} / ${this.allPlayInfo.val.length} 项${est > 0 ? ` · 预计共 ${formatBytes(est)}` : ''}`
+                }),
+                () => DestinationLine(
+                    this.lanRunning.val ? this.deliveryMode.val : 'local',
+                    destinationText(this.lanRunning.val ? this.deliveryMode.val : 'local', {
+                        isLAN: isLANMode(),
+                        folder: isLANMode() ? '' : this.hostFolder.val,
+                    }),
+                    'modal-destination-line',
+                ),
+            ),
             div({ class: 'modal-footer-actions' },
                 button({
                     class: 'btn btn-secondary', hidden: () => !allFinish.val || !this.allPlayInfo.val.length,

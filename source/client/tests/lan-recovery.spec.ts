@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -77,9 +77,9 @@ test('LAN 单任务恢复凭证：过期/新会话隔离找回、撤销失效与
 
         await pageA.locator('#video-url').fill('BV1KX4y1V7sA')
         await pageA.getByRole('button', { name: '解析视频', exact: true }).click()
-        await pageA.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await pageA.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         const dlDialog = pageA.getByRole('dialog', { name: '选择画质与下载方式' })
-        await expect(dlDialog.locator('#delivery-mode')).toHaveValue('staged')
+        await expect(dlDialog.locator('#delivery-mode-staged')).toBeChecked()
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(pageA).toHaveURL(/#\/task/)
         await expect(pageA.locator('.task-item').first()).toContainText('主机暂存 · 已就绪', { timeout: 15000 })
@@ -91,7 +91,7 @@ test('LAN 单任务恢复凭证：过期/新会话隔离找回、撤销失效与
         await expect(pageA2.locator('#video-url')).toBeVisible()
         await pageA2.locator('#video-url').fill('BV1KX4y1V7sB')
         await pageA2.getByRole('button', { name: '解析视频', exact: true }).click()
-        await pageA2.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await pageA2.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         const dlDialog2 = pageA2.getByRole('dialog', { name: '选择画质与下载方式' })
         await expect(dlDialog2).toBeVisible()
         await dlDialog2.getByRole('button', { name: '开始下载', exact: true }).click()

@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -99,7 +99,7 @@ test('Stage 1 UI/UX 全视口响应式路径：无溢出、弹窗可达、防双
                 } else {
                     await page.getByRole('button', { name: '解析视频', exact: true }).click()
                 }
-                const openModalBtn = page.getByRole('button', { name: '选择画质并下载', exact: true })
+                const openModalBtn = page.getByRole('button', { name: '下一步：下载设置', exact: true })
                 await expect(openModalBtn).toBeVisible()
                 await openModalBtn.click()
 

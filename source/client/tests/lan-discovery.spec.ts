@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -146,10 +146,10 @@ test('局域网设备发现：二维码入口、双接收页上线/去重/失联
         await page.goto('/#/work')
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         const dlDialog = page.getByRole('dialog', { name: '选择画质与下载方式' })
         await expect(dlDialog).toBeVisible()
-        await expect(dlDialog.locator('#delivery-mode')).toHaveValue('staged')
+        await expect(dlDialog.locator('#delivery-mode-staged')).toBeChecked()
         await dlDialog.locator('#download-mode').selectOption('audio')
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(page).toHaveURL(/#\/task/)

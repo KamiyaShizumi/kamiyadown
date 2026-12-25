@@ -9,7 +9,7 @@ import InputBox from './view/inputBox'
 import { Modal } from '../modal'
 import { LoadingBox, PageHeading, EmptyState } from '../view'
 
-const { div } = van.tags
+const { div, li, ol, span } = van.tags
 
 export class WorkRoute {
     element: HTMLDivElement
@@ -76,7 +76,20 @@ export class WorkRoute {
             rule: 'work',
             Loader() {
                 return div(
-                    PageHeading('视频解析', '保存视频、番剧与收藏夹，从一个链接开始。'),
+                    PageHeading('新建下载', '粘贴链接并选择分集，在下一步明确文件保存到本机、主机暂存还是直传当前设备。'),
+                    ol({ class: 'step-indicator', 'aria-label': '下载步骤' },
+                        li({
+                            class: () => `step-item ${_that.videoInfoCardMode.val === 'hide' ? 'is-current' : 'is-done'}`,
+                            'aria-current': () => _that.videoInfoCardMode.val === 'hide' ? 'step' : undefined,
+                        }, span({ class: 'step-num' }, '1'), span('粘贴链接')),
+                        li({ class: 'step-sep', 'aria-hidden': 'true' }, '›'),
+                        li({
+                            class: () => `step-item ${_that.videoInfoCardMode.val !== 'hide' ? 'is-current' : ''}`,
+                            'aria-current': () => _that.videoInfoCardMode.val !== 'hide' ? 'step' : undefined,
+                        }, span({ class: 'step-num' }, '2'), span('选择分集')),
+                        li({ class: 'step-sep', 'aria-hidden': 'true' }, '›'),
+                        li({ class: 'step-item' }, span({ class: 'step-num' }, '3'), span('下载设置与文件去向')),
+                    ),
                     () => _that.initLoading.val ? LoadingBox() : '',
                     div({ class: 'page-content', hidden: _that.initLoading },
                         InputBox(_that),

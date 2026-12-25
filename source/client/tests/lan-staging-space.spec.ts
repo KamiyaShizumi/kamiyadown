@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -92,7 +92,7 @@ test('手机端主机暂存空间预检：足够/不足/未知、显式切换直
 
         await page.locator('#video-url').fill('BV1KX4y1V7sA')
         await page.getByRole('button', { name: '解析视频', exact: true }).click()
-        await page.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await page.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
 
         const dlDialog = page.getByRole('dialog', { name: '选择画质与下载方式' })
         await expect(dlDialog).toBeVisible()
@@ -114,11 +114,11 @@ test('手机端主机暂存空间预检：足够/不足/未知、显式切换直
 
         // 2. Explicit switch to direct mode enables submit (never silently switched)
         await spaceCard.locator('.staging-switch-direct-btn').click()
-        await expect(dlDialog.locator('#delivery-mode')).toHaveValue('direct')
+        await expect(dlDialog.locator('#delivery-mode-direct')).toBeChecked()
         await expect(startBtn).toBeEnabled()
 
         // 3. Switch back to staged & choose 80 (unknown video bitrate -> audio-only fallback unless video-only)
-        await dlDialog.locator('#delivery-mode').selectOption('staged')
+        await dlDialog.locator('#delivery-mode-staged').check()
         await dlDialog.locator('#download-mode').selectOption('video')
         await dlDialog.locator('.quality-select').first().selectOption('1') // index 1 -> id 80 (bandwidth 0)
         await expect(spaceCard).toHaveAttribute('data-space-status', 'unknown', { timeout: 6000 })

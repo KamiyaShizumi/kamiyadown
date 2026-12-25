@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -124,7 +124,7 @@ test('多轨 MKV 端到端 UI + 4 张真实无头验收截图 (desktop / mobile 
         await iPage.locator('#video-url').fill('BV1KX4y1V7sA')
         await iPage.locator('.parse-button').click()
         await expect(iPage.locator('.video-summary')).toContainText('合成多轨样片', { timeout: 8000 })
-        await iPage.getByRole('button', { name: '选择画质并下载' }).click()
+        await iPage.getByRole('button', { name: '下一步：下载设置' }).click()
         await expect(iPage.locator('#multi-track-mkv')).toBeVisible({ timeout: 8000 })
         await iPage.locator('#multi-track-mkv').check()
         await expect(iPage.locator('.multitrack-picker')).toBeVisible()

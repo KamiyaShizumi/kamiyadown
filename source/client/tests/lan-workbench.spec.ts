@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test'
+﻿import { test, expect } from '@playwright/test'
 import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -104,10 +104,10 @@ test('LAN 根路径完整工作台：同意接入、移动/桌面视口、权限
         // 4. Submit synthetic video -> default staged ("下载到当前设备") -> save file to browser.
         await ipadPage.locator('#video-url').fill('BV1KX4y1V7sA')
         await ipadPage.getByRole('button', { name: '解析视频', exact: true }).click()
-        await ipadPage.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await ipadPage.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         const dlDialog = ipadPage.getByRole('dialog', { name: '选择画质与下载方式' })
         await expect(dlDialog).toBeVisible()
-        await expect(dlDialog.locator('#delivery-mode')).toHaveValue('staged')
+        await expect(dlDialog.locator('#delivery-mode-staged')).toBeChecked()
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(ipadPage).toHaveURL(/#\/task/)
 
@@ -137,9 +137,9 @@ test('LAN 根路径完整工作台：同意接入、移动/桌面视口、权限
         await ipadPage.goto(`${lanBase}/#/work`)
         await ipadPage.locator('#video-url').fill('BV1KX4y1V7sA')
         await ipadPage.getByRole('button', { name: '解析视频', exact: true }).click()
-        await ipadPage.getByRole('button', { name: '选择画质并下载', exact: true }).click()
+        await ipadPage.getByRole('button', { name: '下一步：下载设置', exact: true }).click()
         await expect(dlDialog).toBeVisible()
-        await dlDialog.locator('#delivery-mode').selectOption('local')
+        await dlDialog.locator('#delivery-mode-local').check()
         await dlDialog.getByRole('button', { name: '开始下载', exact: true }).click()
         await expect(ipadPage).toHaveURL(/#\/task/)
         await expect(ipadPage.locator('.task-item').first()).toContainText('已完成', { timeout: 15000 })

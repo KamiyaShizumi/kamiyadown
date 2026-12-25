@@ -7,43 +7,57 @@ const claimPageHTML = `<!DOCTYPE html>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>局域网文件领取 - kamiyadown</title>
 <style>
-  :root { color-scheme: light dark; --bg: #f3f4f7; --card: #ffffff; --ink: #25253a; --muted: #666677; --line: #dcdce5; --accent: #844b73; --on-accent: #ffffff; --ok: #2e7262; --ok-bg: #e7f1ec; --err: #b33147; --err-bg: #faebed; }
+  :root { color-scheme: light dark; --bg: #f3f4f7; --card: #ffffff; --soft: #f6f4f7; --ink: #25253a; --muted: #666677; --line: #dcdce5; --accent: #844b73; --accent-soft: #eae2ec; --on-accent: #ffffff; --info: #2c5282; --info-bg: #ebf3fc; --ok: #2e7262; --ok-bg: #e7f1ec; --err: #b33147; --err-bg: #faebed; --shadow: 0 6px 24px rgba(37, 37, 58, .08); }
   @media (prefers-color-scheme: dark) {
-    :root { --bg: #181a24; --card: #222532; --ink: #f2f2f7; --muted: #b3b5c8; --line: #3d4052; --accent: #dba5c6; --on-accent: #261e2a; --ok: #92d3bb; --ok-bg: #283e39; --err: #ffacb8; --err-bg: #492f3b; }
+    :root { --bg: #181a24; --card: #222532; --soft: #2a2d3c; --ink: #f2f2f7; --muted: #b3b5c8; --line: #3d4052; --accent: #dba5c6; --accent-soft: #3d3045; --on-accent: #261e2a; --info: #9cc4f5; --info-bg: #253447; --ok: #92d3bb; --ok-bg: #283e39; --err: #ffacb8; --err-bg: #492f3b; --shadow: 0 8px 28px rgba(0, 0, 0, .32); }
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 24px 16px; background: var(--bg); color: var(--ink); font: 400 16px/1.6 system-ui, -apple-system, 'Microsoft YaHei UI', sans-serif; }
-  .wrap { max-width: 640px; margin: 24px auto; background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 28px; display: grid; gap: 18px; }
-  h1 { margin: 0; font-size: 1.5rem; }
-  .sub { margin: 0; color: var(--muted); font-size: .9rem; }
+  body { margin: 0; padding: 20px 14px 40px; background: var(--bg); color: var(--ink); font: 400 16px/1.6 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+  .wrap { max-width: 560px; margin: 16px auto; background: var(--card); border: 1px solid var(--line); border-radius: 18px; padding: 24px; display: grid; gap: 16px; box-shadow: var(--shadow); }
+  .brand-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .brand-tag { font-size: .78rem; font-weight: 700; color: var(--accent); background: var(--accent-soft); padding: 3px 10px; border-radius: 999px; }
+  h1 { margin: 4px 0 0; font-size: 1.4rem; letter-spacing: -.02em; }
+  .sub { margin: 6px 0 0; color: var(--muted); font-size: .9rem; }
   .row { display: flex; gap: 10px; flex-wrap: wrap; }
-  input { flex: 1; min-width: 180px; min-height: 44px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); font: inherit; text-transform: uppercase; letter-spacing: .06em; }
-  button, a.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding: 10px 18px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: 600 .95rem/1.3 inherit; cursor: pointer; text-decoration: none; }
-  button.primary, a.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+  input { flex: 1; min-width: 180px; min-height: 48px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--bg); color: var(--ink); font: 600 1rem/1.4 ui-monospace, 'Cascadia Mono', Consolas, monospace; text-transform: uppercase; letter-spacing: .08em; }
+  input::placeholder { font: 400 .88rem/1.4 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei UI', system-ui, sans-serif; text-transform: none; letter-spacing: normal; }
+  input:focus-visible, button:focus-visible, a:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+  button, a.btn { display: inline-flex; align-items: center; justify-content: center; min-height: 48px; padding: 10px 18px; border-radius: 10px; border: 1px solid var(--line); background: var(--card); color: var(--ink); font: 600 .95rem/1.3 inherit; cursor: pointer; text-decoration: none; }
+  button.primary, a.btn.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); flex: 1 1 180px; }
   button:disabled { opacity: .55; cursor: default; }
-  .box { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); display: grid; gap: 8px; }
-  .meta { font-size: .875rem; color: var(--muted); margin: 0; }
-  .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: .78rem; font-weight: 700; border: 1px solid var(--line); width: fit-content; }
-  .alert { padding: 12px 14px; border-radius: 10px; font-size: .9rem; }
-  .alert.err { background: var(--err-bg); color: var(--err); }
-  .alert.ok { background: var(--ok-bg); color: var(--ok); }
-  .presence-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--line); display: grid; gap: 10px; background: color-mix(in srgb, var(--bg) 55%, var(--card)); }
+  .box { padding: 16px; border-radius: 14px; border: 1px solid var(--line); background: var(--soft); display: grid; gap: 10px; }
+  .dest-line { margin: 0; padding: 8px 10px; border-radius: 8px; background: var(--info-bg); color: var(--info); font-size: .84rem; font-weight: 600; }
+  .meta { font-size: .875rem; color: var(--muted); margin: 0; overflow-wrap: anywhere; }
+  .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: .76rem; font-weight: 700; border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); background: var(--accent-soft); color: var(--accent); width: fit-content; }
+  .alert { padding: 12px 14px; border-radius: 10px; font-size: .9rem; overflow-wrap: anywhere; }
+  .alert.err { background: var(--err-bg); color: var(--err); border: 1px solid color-mix(in srgb, var(--err) 40%, transparent); }
+  .alert.ok { background: var(--ok-bg); color: var(--ok); border: 1px solid color-mix(in srgb, var(--ok) 40%, transparent); }
+  .presence-card { padding: 14px 16px; border-radius: 14px; border: 1px solid var(--line); display: grid; gap: 10px; background: var(--soft); }
   .presence-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
-  .presence-status { font-size: .82rem; font-weight: 600; color: var(--muted); }
+  .presence-status { font-size: .8rem; font-weight: 600; color: var(--muted); }
   .presence-status.is-online { color: var(--ok); }
   .presence-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .presence-row input[type="text"] { text-transform: none; letter-spacing: normal; min-height: 40px; padding: 8px 12px; }
-  .presence-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: .9rem; cursor: pointer; user-select: none; }
+  .presence-row input[type="text"] { font: inherit; text-transform: none; letter-spacing: normal; min-height: 44px; padding: 8px 12px; }
+  .presence-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: .88rem; cursor: pointer; user-select: none; min-height: 44px; }
   .presence-toggle input[type="checkbox"] { width: 18px; height: 18px; min-width: 18px; min-height: 18px; margin: 0; accent-color: var(--accent); }
   .presence-note { margin: 0; font-size: .78rem; color: var(--muted); }
   [hidden] { display: none !important; }
+  @media (max-width: 480px) {
+    body { padding: 12px 10px 28px; }
+    .wrap { padding: 18px; border-radius: 14px; margin: 0 auto; }
+    #lookup-form button { width: 100%; }
+  }
 </style>
 </head>
 <body>
 <main class="wrap">
   <div>
-    <h1>kamiyadown 跨设备领取</h1>
-    <p class="sub">用于从另一台设备凭领取码或二维码领取任务；若要直接发起下载，请<a href="/" style="color:var(--accent);font-weight:600;text-decoration:none">打开完整工作台</a>。</p>
+    <div class="brand-row">
+      <span class="brand-tag">kamiyadown · 局域网领取</span>
+      <a href="/" style="color:var(--accent);font-size:.86rem;font-weight:600;text-decoration:none">打开完整工作台 →</a>
+    </div>
+    <h1>跨设备领取文件</h1>
+    <p class="sub">输入领取码或扫描二维码，核对文件信息后直接保存到当前设备。</p>
   </div>
   <section class="presence-card" aria-label="本页在线状态">
     <div class="presence-head">
@@ -67,7 +81,8 @@ const claimPageHTML = `<!DOCTYPE html>
   <div id="error-box" class="alert err" role="alert" hidden></div>
   <section id="info-card" class="box" hidden>
     <span id="mode-badge" class="badge"></span>
-    <strong id="file-title"></strong>
+    <strong id="file-title" style="font-size:1.05rem"></strong>
+    <p class="dest-line">文件去向：确认后将直接保存到当前设备</p>
     <p id="file-meta" class="meta"></p>
     <p id="status-reason" class="meta"></p>
     <p id="recovery-hint" class="meta" hidden></p>

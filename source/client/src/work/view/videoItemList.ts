@@ -20,7 +20,7 @@ export default (route: WorkRoute) => {
                 const selectAll = selected.val < route.sectionPages.val.length
                 route.sectionPages.val.forEach(page => page.selected.val = selectAll)
             } }, () => selected.val < route.sectionPages.val.length ? '全选' : '取消全选'),
-            button({ class: 'btn btn-primary', disabled: () => selected.val === 0, onclick: () => route.parseModal.show() }, '选择画质并下载'),
+            button({ class: 'btn btn-primary', disabled: () => selected.val === 0, onclick: () => route.parseModal.show() }, '下一步：下载设置'),
         ),
         ListBox(route.sectionPages),
     )

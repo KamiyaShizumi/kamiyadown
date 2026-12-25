@@ -23,8 +23,8 @@
 | 位置 | 用途 / 场景 | 当前文案 |
 | --- | --- | --- |
 | [source/client/src/index.ts](../source/client/src/index.ts) | 跳过导航链接 | `跳到主要内容` |
-| [source/client/src/index.ts](../source/client/src/index.ts) | 页面标题映射 | `视频解析`、`下载列表`、`设置`、`登录`、`连接失败` |
-| [source/client/src/header.ts](../source/client/src/header.ts) | 主导航栏标签 | `主导航`（`aria-label`）、`视频解析`、`下载列表`、`设置` |
+| [source/client/src/index.ts](../source/client/src/index.ts) | 页面标题映射 | `新建下载`、`任务队列`、`设置`、`登录`、`连接失败` |
+| [source/client/src/header.ts](../source/client/src/header.ts) | 主导航栏标签（含移动端底部标签栏） | `主导航` / `移动端主导航`（`aria-label`）、`新建下载`、`任务队列`、`设置`（局域网模式下显示`会话`） |
 | [source/client/src/header.ts](../source/client/src/header.ts) | 右侧账号状态入口 | `已登录` / `登录哔哩哔哩`（无障碍名称：`账号设置` / `登录哔哩哔哩`） |
 
 ---
@@ -33,14 +33,14 @@
 
 | 位置 | 用途 / 场景 | 当前文案 |
 | --- | --- | --- |
-| [source/client/src/work/index.ts](../source/client/src/work/index.ts) | 页面标题与副标题 | `视频解析` / `[删除]` |
+| [source/client/src/work/index.ts](../source/client/src/work/index.ts) | 页面标题与副标题 | `新建下载` / `粘贴链接并选择分集，在下一步明确文件保存到本机、主机暂存还是直传当前设备。`（含 3 步指示：`1 粘贴链接 · 2 选择分集 · 3 下载设置与文件去向`） |
 | [source/client/src/work/index.ts](../source/client/src/work/index.ts) | 空状态引导 | `从一个链接开始` / `支持单个视频、番剧、合集与收藏夹，也可以直接输入 BV、EP 或 SS 号。` |
 | [source/client/src/work/index.ts](../source/client/src/work/index.ts) | 路由参数错误 / 获取失败 | `链接格式不正确，请检查后重试。` / `获取视频信息失败：<原因>` |
 | [source/client/src/work/view/inputBox.ts](../source/client/src/work/view/inputBox.ts) | 输入框标签与占位符 | `视频链接` / `粘贴视频链接、分享文本，或输入 BV / EP / SS 号` |
 | [source/client/src/work/view/inputBox.ts](../source/client/src/work/view/inputBox.ts) | 清空按钮 / 提交按钮 / 帮助提示 | `清空链接输入` / `解析视频` / `正在解析…` / `支持 bilibili.com、b23.tv 链接、App 分享文本及收藏夹，按 Enter 开始解析。` |
 | [source/client/src/work/view/inputBox.ts](../source/client/src/work/view/inputBox.ts) | 输入校验错误 | `请先输入视频链接或 BV、EP、SS 号。` / `链接格式不正确，请输入哔哩哔哩链接或有效的视频编号。` / `解析失败，请稍后重试。` |
 | [source/client/src/work/view/videoInfoCard.ts](../source/client/src/work/view/videoInfoCard.ts) | 视频详情元数据标签 | `打开原视频`、`在哔哩哔哩打开视频`、`发布者`、`发布时间`、`时长`、`分辨率`、`集数`、`更新状态`、`查看简介` |
-| [source/client/src/work/view/videoItemList.ts](../source/client/src/work/view/videoItemList.ts) | 分集选择工具栏 | `选择视频分组`、`已选择 X / Y 项`、`全选` / `取消全选`、`选择画质并下载` |
+| [source/client/src/work/view/videoItemList.ts](../source/client/src/work/view/videoItemList.ts) | 分集选择工具栏 | `选择视频分组`、`已选择 X / Y 项`、`全选` / `取消全选`、`下一步：下载设置` |
 | [source/client/src/work/mixin.ts](../source/client/src/work/mixin.ts) | 收藏夹空 / 格式错误 / 番剧集数 | `收藏夹中暂无可下载的视频。` / `您输入的视频链接格式错误` / `第 X 集` |
 
 ---
@@ -56,7 +56,8 @@
 | [source/client/src/work/view/parseModal.ts](../source/client/src/work/view/parseModal.ts) | 视频编码 | `视频编码`：`HEVC (hev1)`、`AVC (avc1)`、`AV1 (av01)` |
 | [source/client/src/work/view/parseModal.ts](../source/client/src/work/view/parseModal.ts) | 音频轨偏好与说明 | `音频轨偏好`：`Hi-Res 无损 (FLAC)`、`杜比全景声 (Atmos)`、`标准高音质 (AAC)` / `若所选特殊音轨不可用，将自动回退至最高可用音质。` |
 | [source/client/src/work/view/parseModal.ts](../source/client/src/work/view/parseModal.ts) | 封装容器与包含弹幕 | `封装容器`：`自动适配 (推荐)`、`MP4 容器`、`MKV 无损容器`；`包含弹幕`（MKV 自动内嵌默认 `danmaku` 高级字幕轨 / MP4 生成同名外挂 `.ass`） |
-| [source/client/src/work/view/parseModal.ts](../source/client/src/work/view/parseModal.ts) | 底部统计与操作按钮 | `已选择 X / Y 项 · 预计共 <大小>`、`全选` / `取消全选`、`取消解析`、`开始下载` / `正在添加…`、`已添加 X 项下载任务` |
+| [source/client/src/work/view/parseModal.ts](../source/client/src/work/view/parseModal.ts) | 底部统计与操作按钮 | `已选择 X / Y 项 · 预计共 <大小>` + 统一文件去向说明、`全选` / `取消全选`、`取消解析`、`开始下载` / `正在添加…`、`已添加 X 项，可在任务队列查看` |
+| [source/client/src/destination.ts](../source/client/src/destination.ts) | 统一文件去向文案 | `保存到本机下载目录：<目录>` / `先下载到主机暂存区 → 就绪后在任务队列点「保存到当前设备」（可续传，多设备可领取）` / `确认后由主机直接传到当前设备，主机不保留副本（不支持断点续传）` / `仅保留在主机预设目录（当前设备不会收到文件）` |
 | [source/client/src/work/media.ts](../source/client/src/work/media.ts) | 视频清晰度名称 | `HDR Vivid`、`超高清 8K`、`杜比视界`、`真彩 HDR`、`超清 4K`、`高清 1080P60`、`高清 1080P+`、`智能修复`、`高清 1080P`、`高清 720P60`、`高清 720P`、`清晰 480P`、`流畅 360P`、`极速 240P` |
 | [source/client/src/work/media.ts](../source/client/src/work/media.ts) | 音轨名称与缺失报错 | `Hi-Res 无损`、`杜比全景声`、`杜比音效`、`高规格音频`、`192K 高音质`、`132K 标准`、`64K 流畅` / `未找到可用的音频，请选择仅视频或稍后重试。` / `未找到所选画质的视频，请选择其他画质后重试。` |
 
@@ -66,7 +67,7 @@
 
 | 位置 | 用途 / 场景 | 当前文案 |
 | --- | --- | --- |
-| [source/client/src/task/index.ts](../source/client/src/task/index.ts) | 页面标题与按钮 | `下载列表` / `查看传输进度，展开详情与播放管理已保存的内容。` / `添加下载` |
+| [source/client/src/task/index.ts](../source/client/src/task/index.ts) | 页面标题与按钮 | `任务队列` / `查看文件去向、实时传输进度与重试状态，或展开详情管理已保存的内容。` / `新建下载` |
 | [source/client/src/task/index.ts](../source/client/src/task/index.ts) | 筛选与搜索 | `全部`、`进行中`、`已完成`、`失败` / `搜索标题或发布者` |
 | [source/client/src/task/index.ts](../source/client/src/task/index.ts) | 汇总栏 | `已加载 X 项，当前显示 Y 项`、`总下载速度`、`X 项下载中`、`全部展开` / `全部收起` |
 | [source/client/src/task/index.ts](../source/client/src/task/index.ts) | 空状态与加载更多 | `没有匹配的下载`、`试试其他状态，或更换搜索词。` / `还没有下载任务`、`解析视频并选择画质后，下载任务会显示在这里。`、`去解析视频` / `加载更多记录` |

@@ -12,6 +12,38 @@ export const PageHeading = (title: string, description: string) => div({ class: 
 export const EmptyState = (icon: IconName, title: string, detail: string) => div({ class: 'empty-state' },
     ArchiveArt(icon), div({ class: 'empty-copy' }, h2(title), p(detail)),
 )
+export type Tone = 'neutral' | 'info' | 'success' | 'warn' | 'danger'
+export const Chip = (tone: Tone, content: string | (() => string), extraClass = '') =>
+    span({ class: `chip is-${tone}${extraClass ? ` ${extraClass}` : ''}` }, content)
+export const Callout = (
+    tone: Tone,
+    title: string | (() => string),
+    body?: string | HTMLElement | (() => string | HTMLElement),
+    actions?: HTMLElement | HTMLElement[],
+    opts: { role?: string; extraClass?: string } = {},
+) => div({
+    class: `callout is-${tone}${opts.extraClass ? ` ${opts.extraClass}` : ''}`,
+    role: opts.role || (tone === 'danger' ? 'alert' : 'status'),
+},
+    div({ class: 'callout-body' },
+        div({ class: 'callout-title' }, title),
+        body ? div({ class: 'callout-text' }, body) : '',
+    ),
+    actions ? div({ class: 'callout-actions' }, actions) : '',
+)
+export const DestinationLine = (mode: string, text: string | (() => string), extraClass = '') =>
+    div({ class: `task-destination${extraClass ? ` ${extraClass}` : ''}`, 'data-destination': mode },
+        Icon(mode === 'direct' ? 'download' : mode === 'staged' ? 'monitor' : 'folder'),
+        span({ class: 'destination-text' }, text),
+    )
+export const ErrorState = (message: string | (() => string), actions: HTMLElement | HTMLElement[]) =>
+    div({ class: 'connection-error callout is-danger', role: 'alert' },
+        Icon('alert'),
+        div({ class: 'callout-body' },
+            p({ class: 'callout-text' }, message),
+            div({ class: 'connection-actions' }, actions),
+        ),
+    )
 export function confirmAction(title: string, detail: string, action: string, destructive = false): Promise<boolean> {
     const previousFocus = document.activeElement as HTMLElement | null
     return new Promise(resolve => {

@@ -17,7 +17,9 @@ import {
 } from './reconcile'
 import { createTask, getPlayInfo } from '../work/data'
 import { TaskInDB, TaskInitData, TaskStatus } from '../work/type'
-import { LoadingBox, PageHeading, EmptyState, confirmAction, notify } from '../view'
+import { LoadingBox, PageHeading, EmptyState, DestinationLine, confirmAction, notify } from '../view'
+import { GLOBAL_ACTIVE_TASK_COUNT } from '../header'
+import { destinationText, normalizeDeliveryMode } from '../destination'
 import { PlayerModalComp } from './playerModal'
 import { Icon } from '../icons'
 import {
@@ -237,11 +239,14 @@ export class TaskRoute {
         registerHostReconnectListener(() => {
             if (this.active() && !this.loading.val) this.triggerManualReconnect()
         })
+        van.derive(() => {
+            GLOBAL_ACTIVE_TASK_COUNT.val = this.tasks.val.filter(t => t.state.val === 'waiting' || t.state.val === 'running').length
+        })
         this.element = Route({
             rule: 'task',
             Loader: () => div(
                 div({ class: 'task-heading-row' },
-                    PageHeading('下载列表', '查看传输进度，展开详情与播放管理已保存的内容。'),
+                    PageHeading('任务队列', '查看文件去向、实时传输进度与重试状态，或展开详情管理已保存的内容。'),
                     div({ class: 'task-heading-actions' },
                         button({
                             class: 'btn btn-secondary retry-failed-btn',
@@ -251,7 +256,7 @@ export class TaskRoute {
                             title: () => this.failedCount.val === 0 ? '当前没有失败任务' : `重试失败项（当前 ${this.failedCount.val} 项失败）`,
                             onclick: () => this.retryFailedTasks(),
                         }, Icon('refresh'), span(() => this.retryingFailed.val ? '正在重试…' : '仅重试失败项')),
-                        a({ class: 'btn btn-secondary new-download', href: '#/work', 'aria-label': '添加下载' }, Icon('plus'), span('添加下载')),
+                        a({ class: 'btn btn-primary new-download', href: '#/work', 'aria-label': '新建下载' }, Icon('plus'), span('新建下载')),
                     ),
                 ),
                 this.Toolbar(),
@@ -1623,7 +1628,10 @@ export class TaskRoute {
             div({ class: 'task-info' },
                 button({ class: 'task-title', disabled: () => task.state.val !== 'done', onclick: open, title: task.title }, task.title),
                 div({ class: 'task-meta' },
-                    span({ class: () => `status-badge status-${task.state.val}` },
+                    span({ class: () => {
+                        const tone = task.state.val === 'done' ? 'success' : task.state.val === 'error' ? 'danger' : task.state.val === 'running' ? 'info' : 'neutral'
+                        return `chip is-${tone} status-badge status-${task.state.val}`
+                    } },
                         () => Icon(task.state.val === 'done' ? 'check' : task.state.val === 'error' ? 'alert' : task.state.val === 'canceled' ? 'stop' : 'download'), span(status)),
                     span(task.downloadType === 'audio' ? '音频' : task.downloadType === 'video' ? '仅视频' : '视频'),
                     span(task.owner),
@@ -1851,6 +1859,18 @@ export class TaskRoute {
                         return p({ class: 'task-stage-hint' }, '确认后由主机有界内存缓冲直传到设备，不在主机保留完整副本。')
                     }
                     return ''
+                },
+                () => {
+                    const mode = normalizeDeliveryMode(task.deliveryMode)
+                    return DestinationLine(
+                        mode,
+                        destinationText(mode, {
+                            isLAN: isLANMode(),
+                            folder: isLANMode() ? '' : task.folder,
+                            stageStatus: task.stageStatusState.val,
+                            taskStatus: task.state.val,
+                        }),
+                    )
                 },
                 p({ class: 'task-path', hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', title: task.folder }, task.folder),
                 () => {
