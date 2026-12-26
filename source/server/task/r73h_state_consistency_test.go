@@ -783,4 +783,101 @@ func TestR73HPersistenceSanitizesSecrets(t *testing.T) {
 			t.Fatalf("secret marker %q leaked: mem=%q db=%q log=%q", secret, tk.ErrorMessage, dbErr, logText)
 		}
 	}
+	if strings.Contains(tk.ErrorMessage, "数据库状态持久化失败") || strings.Contains(dbErr, "数据库状态持久化失败") {
+		t.Fatalf("ordinary secret-containing failure misclassified as DB failure: mem=%q db=%q", tk.ErrorMessage, dbErr)
+	}
+}
+
+func TestR73HOrdinaryHTTPErrorMustRetainCause(t *testing.T) {
+	db := taskDB(t)
+	if _, err := db.Exec("ALTER TABLE task ADD COLUMN error_message TEXT; ALTER TABLE task ADD COLUMN danmaku_status TEXT; ALTER TABLE task ADD COLUMN danmaku_count INTEGER"); err != nil {
+		t.Fatal(err)
+	}
+	tk := newTestTask(t)
+	if err := tk.Create(db); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name      string
+		raw       string
+		wantSub   []string
+		forbidSub []string
+	}{
+		{
+			name:      "http_503_with_url_and_token",
+			raw:       "HTTP 503 while fetching https://example.invalid/asset?access_token=FAKE_TEST_NOT_SECRET",
+			wantSub:   []string{"503"},
+			forbidSub: []string{"FAKE_TEST_NOT_SECRET", "example.invalid", "数据库状态持久化失败"},
+		},
+		{
+			name:      "http_429_with_cookie_and_url",
+			raw:       "HTTP 429 Too Many Requests from https://cdn.invalid/v?sign=SIG_FAKE Cookie: SESSDATA=FAKE_SESS",
+			wantSub:   []string{"429"},
+			forbidSub: []string{"cdn.invalid", "SIG_FAKE", "FAKE_SESS", "数据库状态持久化失败"},
+		},
+		{
+			name:      "http_404_with_query",
+			raw:       "GET https://example.invalid/item?token=TOK_FAKE returned HTTP 404",
+			wantSub:   []string{"404"},
+			forbidSub: []string{"example.invalid", "TOK_FAKE", "数据库状态持久化失败"},
+		},
+		{
+			name:      "timeout_with_url",
+			raw:       "context deadline exceeded fetching https://example.invalid/slow?key=KEY_FAKE",
+			wantSub:   []string{"deadline exceeded"},
+			forbidSub: []string{"example.invalid", "KEY_FAKE", "数据库状态持久化失败"},
+		},
+		{
+			name:      "raw_json_with_429_and_secrets",
+			raw:       `HTTP 429 {"access_token":"FAKE_JSON_TOK","cookie":"FAKE_JSON_CK","detail":{"code":429}}`,
+			wantSub:   []string{"429"},
+			forbidSub: []string{"FAKE_JSON_TOK", "FAKE_JSON_CK", "数据库状态持久化失败"},
+		},
+		{
+			name:      "opaque_untrusted_secret_dump",
+			raw:       `{"access_token":"FAKE_OPAQUE_TOK","session":"FAKE_OPAQUE_SESS"}`,
+			wantSub:   []string{"任务失败（细节已隐藏）"},
+			forbidSub: []string{"FAKE_OPAQUE_TOK", "FAKE_OPAQUE_SESS", "数据库状态持久化失败"},
+		},
+		{
+			name:      "real_db_failure_keeps_db_category",
+			raw:       "sqlite: database is locked during update?token=FAKE_DB_TOK",
+			wantSub:   []string{"database is locked"},
+			forbidSub: []string{"FAKE_DB_TOK"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tk.UpdateStatus(db, "error", errors.New(tc.raw)); err != nil {
+				t.Fatal(err)
+			}
+			var msg string
+			if err := db.QueryRow("SELECT error_message FROM task WHERE id=?", tk.ID).Scan(&msg); err != nil {
+				t.Fatal(err)
+			}
+			for _, bad := range tc.forbidSub {
+				if strings.Contains(msg, bad) {
+					t.Fatalf("forbidden substring %q present in %q", bad, msg)
+				}
+			}
+			for _, want := range tc.wantSub {
+				if !strings.Contains(msg, want) {
+					t.Fatalf("expected substring %q in %q", want, msg)
+				}
+			}
+		})
+	}
+
+	t.Run("throttle_reason_redacts_secrets", func(t *testing.T) {
+		got := sanitizeThrottleReason("HTTP 429 https://cdn.invalid/x?token=FAKE_THROTTLE Cookie: SESSDATA=FAKE_S")
+		for _, bad := range []string{"cdn.invalid", "FAKE_THROTTLE", "FAKE_S"} {
+			if strings.Contains(got, bad) {
+				t.Fatalf("throttle reason leaked %q: %q", bad, got)
+			}
+		}
+		if !strings.Contains(got, "429") {
+			t.Fatalf("throttle reason lost HTTP 429: %q", got)
+		}
+	})
 }

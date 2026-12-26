@@ -80,7 +80,7 @@ func (t *Task) Start() {
 				_ = t.persistStageSpaceStatus(db, "insufficient", basis)
 			}
 		}
-		safeErrMsg := sanitizePersistenceMessage(err.Error())
+		safeErrMsg := sanitizeTaskErrorMessage(err.Error())
 		if t.EffectiveDeliveryMode() == "staged" {
 			_ = t.persistStageState(db, "error", 0, "", safeErrMsg)
 		}

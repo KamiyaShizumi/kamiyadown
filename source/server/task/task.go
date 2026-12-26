@@ -732,7 +732,7 @@ func ApplyRetryFollowups(db *sql.DB, list []TaskInDB, ownerSession string, restr
 }
 
 func UpdateStageState(db *sql.DB, taskID int64, stageStatus string, stageBytes int64, stageExpiresAt string, errMsg string) error {
-	safeErrMsg := sanitizePersistenceMessage(errMsg)
+	safeErrMsg := sanitizeTaskErrorMessage(errMsg)
 	var err error
 	if stageExpiresAt != "" {
 		err = execSingleTaskRowUpdate(db,
@@ -771,7 +771,7 @@ func UpdateStageSpaceStatus(db *sql.DB, taskID int64, spaceStatus, sizeBasis str
 }
 
 func UpdateTaskStatusAndStage(db *sql.DB, taskID int64, status TaskStatus, stageStatus string, stageBytes int64, errMsg string) error {
-	safeErrMsg := sanitizePersistenceMessage(errMsg)
+	safeErrMsg := sanitizeTaskErrorMessage(errMsg)
 	err := execSingleTaskRowUpdate(db,
 		`UPDATE task SET status = ?, stage_status = ?, stage_bytes = ?, error_message = ? WHERE id = ?`,
 		status, stageStatus, stageBytes, safeErrMsg, taskID,

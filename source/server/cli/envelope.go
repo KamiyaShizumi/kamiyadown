@@ -84,7 +84,7 @@ func WriteEnvelope(w io.Writer, env Envelope, pretty bool) error {
 }
 
 var (
-	secretKVPattern = regexp.MustCompile(`(?i)\b(SESSDATA|bili_jct|DedeUserID|refresh_token|qrcode_key|downloadToken|download_token|csrfToken|csrf_token|recoveryCode|recovery_code|token|key|sign|auth_key)=([^&\s"',;}\]]+)`)
+	secretKVPattern = regexp.MustCompile(`(?i)\b(SESSDATA|bili_jct|DedeUserID|access_token|refresh_token|qrcode_key|downloadToken|download_token|csrfToken|csrf_token|recoveryCode|recovery_code|token|key|sign|auth_key)=([^&\s"',;}\]]+)`)
 	bearerPattern   = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._\-+/=]+`)
 	cookiePattern   = regexp.MustCompile(`(?i)(Cookie|Set-Cookie):\s*[^\r\n]+`)
 )

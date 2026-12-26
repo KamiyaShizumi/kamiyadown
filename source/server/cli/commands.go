@@ -574,7 +574,7 @@ func (r *Runner) cmdServer(ctx context.Context, args []string) Envelope {
 		if !r.global.Yes && !yesFlag {
 			return NewErrorEnvelope(cmdName, ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "退出本机后端服务需要显式确认", "请附加 --yes 执行", nil)
 		}
-		wasHeld := localBackendMutexHeld(r.global.DataDir)
+		wasHeld, targetPID := localBackendStopTarget(r.global.DataDir)
 		api, err := r.client.DoJSON(ctx, "POST", "/api/quit", nil, nil, nil)
 		if err != nil {
 			return mapErr(cmdName, err)
@@ -585,7 +585,7 @@ func (r *Runner) cmdServer(ctx context.Context, args []string) Envelope {
 		stopped := false
 		if wasHeld {
 			var waitErr error
-			stopped, waitErr = waitForLocalBackendStop(ctx, r.client.BaseURL, r.global.DataDir, 6*time.Second)
+			stopped, waitErr = waitForLocalBackendStop(ctx, r.client.BaseURL, r.global.DataDir, targetPID, 6*time.Second)
 			if waitErr != nil {
 				return NewErrorEnvelope(cmdName, ExitError, "STOP_TIMEOUT", waitErr.Error(), "后端进程尚未在超时时间内释放锁文件或端口", nil)
 			}
@@ -606,27 +606,46 @@ func localStopDataDir(dataDir string) string {
 	return ""
 }
 
-func localBackendMutexHeld(dataDir string) bool {
+func localBackendStopTarget(dataDir string) (held bool, pid int) {
 	effectiveDir := localStopDataDir(dataDir)
 	if effectiveDir == "" {
-		return false
+		return false, 0
 	}
 	mutexPath := filepath.Join(effectiveDir, "service.mutex")
 	if _, err := os.Stat(mutexPath); err != nil {
-		return false
+		return false, 0
 	}
 	fl, acquired, lerr := service.TryAcquireFileLock(mutexPath)
 	if lerr != nil {
-		return false
+		return false, 0
 	}
 	if acquired {
 		_ = fl.Release()
-		return false
+		return false, 0
 	}
-	return true
+	lockPath := filepath.Join(effectiveDir, "backend.lock.json")
+	if info, serr := os.Lstat(lockPath); serr == nil && info.Mode().IsRegular() {
+		if raw, rerr := os.ReadFile(lockPath); rerr == nil {
+			var meta struct {
+				App       string `json:"app"`
+				Mode      string `json:"mode"`
+				DataDirID string `json:"dataDirId"`
+				PID       int    `json:"pid"`
+			}
+			if json.Unmarshal(raw, &meta) == nil && meta.PID > 0 {
+				appOK := meta.App == "" || meta.App == service.AppName
+				modeOK := meta.Mode == "" || meta.Mode == service.LocalMode
+				dirOK := strings.TrimSpace(meta.DataDirID) == "" || meta.DataDirID == service.ComputeDataDirID(effectiveDir)
+				if appOK && modeOK && dirOK {
+					pid = meta.PID
+				}
+			}
+		}
+	}
+	return true, pid
 }
 
-func waitForLocalBackendStop(ctx context.Context, baseURL, dataDir string, maxWait time.Duration) (bool, error) {
+func waitForLocalBackendStop(ctx context.Context, baseURL, dataDir string, targetPID int, maxWait time.Duration) (bool, error) {
 	effectiveDir := localStopDataDir(dataDir)
 	if effectiveDir == "" {
 		return false, nil
@@ -655,6 +674,15 @@ func waitForLocalBackendStop(ctx context.Context, baseURL, dataDir string, maxWa
 			_ = conn.Close()
 		}
 		if lockFree && lockGone && portClosed {
+			if targetPID > 0 && targetPID != os.Getpid() {
+				rem := time.Until(deadline)
+				if rem > 2*time.Second {
+					rem = 2 * time.Second
+				}
+				if rem > 0 {
+					_ = waitProcessExit(targetPID, rem)
+				}
+			}
 			return true, nil
 		}
 		if time.Now().After(deadline) {

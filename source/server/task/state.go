@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -347,24 +348,11 @@ func sanitizeThrottleReason(reason string) string {
 	if s == "" {
 		return ""
 	}
-	// Strip any URLs or query strings so raw origins/tokens never leak to UI responses.
-	for _, scheme := range []string{"https://", "http://"} {
-		for {
-			idx := strings.Index(strings.ToLower(s), scheme)
-			if idx < 0 {
-				break
-			}
-			end := idx + len(scheme)
-			for end < len(s) && s[end] != ' ' && s[end] != '\t' && s[end] != '\n' && s[end] != '\r' && s[end] != ')' && s[end] != '"' && s[end] != '\'' {
-				end++
-			}
-			s = strings.TrimSpace(s[:idx] + "[已隐藏地址]" + s[end:])
-		}
+	cleaned, untrusted := redactSensitiveText(s)
+	if untrusted {
+		return "上游限流（细节已隐藏）"
 	}
-	if len(s) > 200 {
-		s = s[:200]
-	}
-	return s
+	return truncateRunes(cleaned, 200)
 }
 
 // RecordTaskThrottleOutcome stores a bounded, sanitized per-task throttle outcome
@@ -1250,21 +1238,127 @@ func isMissingColumnError(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "no such column")
 }
 
+var (
+	reRedactURL        = regexp.MustCompile(`(?i)\b(?:https?|wss?|ftp)://[^\s"'<>)\]}]+`)
+	reRedactHeader     = regexp.MustCompile(`(?i)\b(?:set-cookie|cookie|authorization|proxy-authorization)\s*:\s*[^\r\n]+`)
+	reRedactAuthScheme = regexp.MustCompile(`(?i)\b(?:bearer|basic)\s+[^\s"',;}\]]+`)
+	reRedactJSONSecret = regexp.MustCompile(`(?i)"(sessdata|bili_jct|dedeuserid(?:__ckmd5)?|buvid[34]|access_token|refresh_token|access_key|csrf(?:_?token)?|qrcode_key|download_?token|recovery_?code|auth_key|api_?key|secret|password|passwd|token|sign|signature|cookie|authorization|session(?:_?id)?)"\s*:\s*(?:"(?:\\.|[^"\\])*"|[^,\}\]\s]+)`)
+	reRedactKVSecret   = regexp.MustCompile(`(?i)\b(sessdata|bili_jct|dedeuserid(?:__ckmd5)?|buvid[34]|access_token|refresh_token|access_key|csrf(?:_?token)?|qrcode_key|download_?token|recovery_?code|auth_key|api_?key|secret|password|passwd|token|sign|signature|session(?:_?id)?)\s*=\s*[^\s&"',;}\]<>]+`)
+	reRedactJWT        = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`)
+	reRedactQuery      = regexp.MustCompile(`(?i)\?[a-z0-9_.\-%]+=[^\s"'<>)\]}]+`)
+	reRedactOpaqueKV   = regexp.MustCompile(`=[A-Za-z0-9._\-+/=]{24,}`)
+	reRedactSpaces     = regexp.MustCompile(`\s+`)
+	reRedactDupCred    = regexp.MustCompile(`(\[已隐藏凭据\][\s,;:]*){2,}`)
+	reHTTPCodeExplicit = regexp.MustCompile(`(?i)\bHTTP(?:/[0-9.]+)?\s+([45]\d{2})\b`)
+	reHTTPCodeKnown    = regexp.MustCompile(`\b(401|403|404|429|500|502|503|504)\b`)
+	rePlaceholderStrip = regexp.MustCompile(`\[已隐藏地址\]|\[已隐藏凭据\]|\[已隐藏参数\]`)
+	reMeaningfulWord   = regexp.MustCompile(`[\p{L}\p{N}]{2,}`)
+)
+
+func truncateRunes(s string, maxRunes int) string {
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func redactSensitiveText(msg string) (cleaned string, untrusted bool) {
+	if msg == "" {
+		return "", false
+	}
+	s := strings.ReplaceAll(msg, "\r\n", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", false
+	}
+
+	s = reRedactURL.ReplaceAllString(s, "[已隐藏地址]")
+	s = reRedactHeader.ReplaceAllString(s, "[已隐藏凭据]")
+	s = reRedactAuthScheme.ReplaceAllString(s, "[已隐藏凭据]")
+	s = reRedactJSONSecret.ReplaceAllString(s, "[已隐藏凭据]")
+	s = reRedactKVSecret.ReplaceAllString(s, "[已隐藏凭据]")
+	s = reRedactJWT.ReplaceAllString(s, "[已隐藏凭据]")
+	s = reRedactQuery.ReplaceAllString(s, "[已隐藏参数]")
+	s = reRedactDupCred.ReplaceAllString(s, "[已隐藏凭据] ")
+	s = strings.TrimSpace(reRedactSpaces.ReplaceAllString(s, " "))
+
+	lower := strings.ToLower(s)
+	residualMarkers := []string{
+		"://", "sessdata", "bili_jct", "dedeuserid", "access_token",
+		"refresh_token", "cookie:", "authorization:", "set-cookie:",
+	}
+	for _, m := range residualMarkers {
+		if strings.Contains(lower, m) {
+			return s, true
+		}
+	}
+	if strings.Contains(s, "{") && strings.Contains(s, "}") && strings.Contains(s, ":") {
+		return s, true
+	}
+	if reRedactOpaqueKV.MatchString(s) {
+		return s, true
+	}
+	stripped := strings.TrimSpace(rePlaceholderStrip.ReplaceAllString(s, " "))
+	strippedLower := strings.ToLower(stripped)
+	if stripped == "" || strippedLower == "fail" || strippedLower == "error" || !reMeaningfulWord.MatchString(stripped) {
+		return s, true
+	}
+	return s, false
+}
+
+func extractSafeErrorCategory(raw string) (string, bool) {
+	if m := reHTTPCodeExplicit.FindStringSubmatch(raw); len(m) == 2 {
+		return fmt.Sprintf("请求失败（HTTP %s，细节已隐藏）", m[1]), true
+	}
+	if m := reHTTPCodeKnown.FindStringSubmatch(raw); len(m) == 2 {
+		return fmt.Sprintf("请求失败（HTTP %s，细节已隐藏）", m[1]), true
+	}
+	lower := strings.ToLower(raw)
+	if strings.Contains(lower, "timeout") || strings.Contains(lower, "deadline exceeded") || strings.Contains(raw, "超时") {
+		return "网络请求超时（细节已隐藏）", true
+	}
+	for _, netMark := range []string{"connection refused", "connection reset", "no such host", "dial ", "tls", "eof", "network"} {
+		if strings.Contains(lower, netMark) {
+			return "网络错误（细节已隐藏）", true
+		}
+	}
+	for _, dbMark := range []string{"sqlite", "database is locked", "database is closed", "sql:", "constraint failed", "task row not found", "nil database"} {
+		if strings.Contains(lower, dbMark) {
+			return "数据库状态持久化失败（已隐藏敏感细节）", true
+		}
+	}
+	return "", false
+}
+
+func sanitizeTaskErrorMessage(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	if msg == PostCommitPersistFailureMsg {
+		return msg
+	}
+	cleaned, untrusted := redactSensitiveText(msg)
+	if !untrusted {
+		return truncateRunes(cleaned, 300)
+	}
+	if cat, ok := extractSafeErrorCategory(msg); ok {
+		return cat
+	}
+	return "任务失败（细节已隐藏）"
+}
+
 func sanitizePersistenceMessage(msg string) string {
 	if msg == "" {
 		return ""
 	}
-	lower := strings.ToLower(msg)
-	sensitiveMarkers := []string{
-		"http://", "https://", "sessdata=", "bili_jct=", "dedeuserid=", "buvid3=",
-		"authorization:", "cookie:", "set-cookie:", "access_token=", "refresh_token=",
+	cleaned, untrusted := redactSensitiveText(msg)
+	if untrusted {
+		return "数据库状态持久化失败（已隐藏敏感细节）"
 	}
-	for _, m := range sensitiveMarkers {
-		if strings.Contains(lower, m) {
-			return "数据库状态持久化失败（已隐藏敏感细节）"
-		}
-	}
-	return msg
+	return truncateRunes(cleaned, 300)
 }
 
 func execSingleTaskRowUpdate(db *sql.DB, query string, args ...any) error {
@@ -1340,7 +1434,7 @@ func (t *Task) markPersistenceLostTerminal(errMsg string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if !isTerminalStatus(t.Status) {
-		t.applyTerminalMemoryStateLocked("error", sanitizePersistenceMessage(errMsg))
+		t.applyTerminalMemoryStateLocked("error", sanitizeTaskErrorMessage(errMsg))
 	}
 }
 
@@ -1377,7 +1471,7 @@ func (t *Task) UpdateStatus(db *sql.DB, status TaskStatus, failures ...error) er
 	var errMsg string
 	for _, failure := range failures {
 		if failure != nil {
-			errMsg = sanitizePersistenceMessage(failure.Error())
+			errMsg = sanitizeTaskErrorMessage(failure.Error())
 			break
 		}
 	}
@@ -1425,7 +1519,7 @@ func (t *Task) UpdateStatus(db *sql.DB, status TaskStatus, failures ...error) er
 			if failure == nil {
 				continue
 			}
-			safeMsg := sanitizePersistenceMessage(failure.Error())
+			safeMsg := sanitizeTaskErrorMessage(failure.Error())
 			if logErr := util.CreateLog(db, fmt.Sprintf("Task-%d-Error: %s", t.ID, safeMsg)); logErr != nil {
 				log.Printf("cannot persist task failure: %s", sanitizePersistenceMessage(logErr.Error()))
 			}

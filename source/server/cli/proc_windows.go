@@ -6,6 +6,7 @@ package cli
 import (
 	"os/exec"
 	"syscall"
+	"time"
 )
 
 func configureDetachedProc(cmd *exec.Cmd) {
@@ -17,4 +18,26 @@ func configureDetachedProc(cmd *exec.Cmd) {
 		HideWindow:    true,
 		CreationFlags: createNoWindow | detachedProcess,
 	}
+}
+
+func waitProcessExit(pid int, maxWait time.Duration) bool {
+	if pid <= 0 {
+		return true
+	}
+	const synchronize = 0x00100000
+	h, err := syscall.OpenProcess(synchronize, false, uint32(pid))
+	if err != nil {
+		// Process already exited or cannot be opened for synchronization.
+		return true
+	}
+	defer syscall.CloseHandle(h)
+	ms := uint32(maxWait.Milliseconds())
+	if maxWait > 0 && ms == 0 {
+		ms = 1
+	}
+	ev, err := syscall.WaitForSingleObject(h, ms)
+	if err != nil {
+		return false
+	}
+	return ev == syscall.WAIT_OBJECT_0
 }
