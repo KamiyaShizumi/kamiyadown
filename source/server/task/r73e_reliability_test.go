@@ -49,6 +49,9 @@ func TestIndependentEFailedTaskMustNotDeleteExistingFragment(t *testing.T) {
 			if err := os.WriteFile(dst, marker, 0600); err != nil {
 				t.Fatal(err)
 			}
+			if err := tk.Create(db); err != nil {
+				t.Fatal(err)
+			}
 			err := tk.execute(db, &bilibili.BiliClient{})
 			if err == nil {
 				t.Fatal("expected failure on unavailable input")
@@ -102,6 +105,9 @@ func TestR73EDanmakuPrepMustNotClobberFixedPath(t *testing.T) {
 	}))
 	defer srv.Close()
 	tk.Video = srv.URL
+	if err := tk.Create(db); err != nil {
+		t.Fatal(err)
+	}
 	if err := tk.execute(db, &bilibili.BiliClient{}); err == nil {
 		t.Fatal("expected failure")
 	}
@@ -197,6 +203,9 @@ func TestR73EPreExistingOutputSkipsRedundantFetch(t *testing.T) {
 			}
 			sentinel := []byte("already-downloaded-video")
 			if err := os.WriteFile(tk.FilePath(), sentinel, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := tk.Create(db); err != nil {
 				t.Fatal(err)
 			}
 			err := tk.execute(db, &bilibili.BiliClient{})
@@ -559,6 +568,9 @@ func TestR73ECommitPointCancelAndIdentityRollback(t *testing.T) {
 		tk.Video = srv.URL
 		// Simulate a late cancel arriving AFTER FFmpeg finishes & promotion happens (during UpdateStatus or post-merge).
 		// We verify via direct MergeMediaWithDanmaku -> late cancel -> execute preserves committed output.
+		if err := tk.Create(db); err != nil {
+			t.Fatal(err)
+		}
 		if err := tk.execute(db, &bilibili.BiliClient{}); err != nil {
 			t.Fatalf("execute failed: %v", err)
 		}
@@ -727,6 +739,9 @@ func TestR73ECancelAndSuccessPreserveUnrelatedFiles(t *testing.T) {
 		}))
 		defer srv.Close()
 		tk.Video = srv.URL
+		if err := tk.Create(db); err != nil {
+			t.Fatal(err)
+		}
 		done := make(chan error, 1)
 		go func() {
 			done <- tk.execute(db, &bilibili.BiliClient{})
@@ -774,6 +789,9 @@ func TestR73ECancelAndSuccessPreserveUnrelatedFiles(t *testing.T) {
 		}))
 		defer srv.Close()
 		tk.Video = srv.URL
+		if err := tk.Create(db); err != nil {
+			t.Fatal(err)
+		}
 		if err := tk.execute(db, &bilibili.BiliClient{}); err != nil {
 			t.Fatalf("execute failed: %v", err)
 		}

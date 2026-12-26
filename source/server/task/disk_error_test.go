@@ -88,6 +88,10 @@ func TestMidWriteENOSPCReleasesOnlyOwnTempAndRetrySucceeds(t *testing.T) {
 		},
 	}}
 
+	if _, err := db.Exec(`INSERT INTO task(id, bvid, cid, format, title, owner, cover, status, folder, duration, download_type, output_ext, delivery_mode, stage_status, stage_space_status, stage_size_basis) VALUES(42, 'BV1KX4y1V7sA', 999, 80, '空间不足测试', '合成UP', '', 'running', ?, 1, 'video', '.mp4', 'staged', 'staging', 'tight', 'estimated')`, dir); err != nil {
+		t.Fatal(err)
+	}
+
 	// Inject ENOSPC on first WriteAt call.
 	var hookHits atomic.Int64
 	restoreHook := SetWriteAtHookForTest(func(path string, offset int64, n int) error {

@@ -107,6 +107,12 @@ func TestPrioritizeReordersWaitingTaskWithoutPreemptingRunning(t *testing.T) {
 	t2 := makeTask(102, "/t2", "sess-a")
 	t3 := makeTask(103, "/t3", "sess-b")
 	t4 := makeTask(104, "/t4", "sess-a")
+	for _, tk := range []*Task{t1, t2, t3, t4} {
+		if _, err := db.Exec(`INSERT INTO task(id, bvid, cid, format, title, owner, cover, status, folder, duration, download_type, output_ext, delivery_mode, owner_session) VALUES(?, ?, ?, 80, ?, ?, '', 'waiting', ?, 1, 'video', '.mp4', 'staged', ?)`,
+			tk.ID, tk.Bvid, tk.Cid, tk.Title, tk.Owner, tk.Folder, tk.OwnerSession); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	GlobalTaskMux.Lock()
 	GlobalTaskList = []*Task{t1, t2, t3, t4}
@@ -266,6 +272,12 @@ func TestHoldAndResumeWaitingTask(t *testing.T) {
 	t1 := makeTask(201, "/h1")
 	t2 := makeTask(202, "/h2")
 	t3 := makeTask(203, "/h3")
+	for _, tk := range []*Task{t1, t2, t3} {
+		if _, err := db.Exec(`INSERT INTO task(id, bvid, cid, format, title, owner, cover, status, folder, duration, download_type, output_ext, delivery_mode, owner_session) VALUES(?, ?, ?, 80, ?, ?, '', 'waiting', ?, 1, 'video', '.mp4', 'staged', ?)`,
+			tk.ID, tk.Bvid, tk.Cid, tk.Title, tk.Owner, tk.Folder, tk.OwnerSession); err != nil {
+			t.Fatal(err)
+		}
+	}
 	GlobalTaskMux.Lock()
 	GlobalTaskList = []*Task{t1, t2, t3}
 	GlobalTaskMux.Unlock()

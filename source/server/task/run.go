@@ -47,38 +47,46 @@ func (t *Task) Start() {
 		err = t.execute(db, &bilibili.BiliClient{SESSDATA: sessdata})
 	}
 	if err != nil {
+		var postCommit *postCommitStatusError
+		if errors.As(err, &postCommit) {
+			log.Printf("cannot persist completed task %d after output commit: %s", t.ID, sanitizePersistenceMessage(postCommit.cause.Error()))
+			if t.EffectiveDeliveryMode() == "staged" {
+				if serr := t.persistStageState(db, "error", 0, "", PostCommitPersistFailureMsg); serr != nil {
+					log.Printf("cannot persist post-commit stage error for task %d: %s", t.ID, sanitizePersistenceMessage(serr.Error()))
+				}
+			}
+			if updateErr := t.UpdateStatus(db, "error", errors.New(PostCommitPersistFailureMsg)); updateErr != nil {
+				log.Printf("cannot persist post-commit error task %d: %s", t.ID, sanitizePersistenceMessage(updateErr.Error()))
+				t.markPersistenceLostTerminal(PostCommitPersistFailureMsg)
+			}
+			return
+		}
 		if t.wasCanceledByUser() {
 			if t.EffectiveDeliveryMode() == "staged" {
-				t.mu.Lock()
-				t.StageStatus = "canceled"
-				t.StageBytes = 0
-				t.mu.Unlock()
-				_ = UpdateStageState(db, t.ID, "canceled", 0, "", "任务已取消")
+				_ = t.persistStageState(db, "canceled", 0, "", "任务已取消")
 			}
 			if updateErr := t.UpdateStatus(db, "canceled", errors.New("任务已取消")); updateErr != nil {
-				log.Printf("cannot persist canceled task %d: %v", t.ID, updateErr)
+				log.Printf("cannot persist canceled task %d: %s", t.ID, sanitizePersistenceMessage(updateErr.Error()))
+				t.markPersistenceLostTerminal("任务已取消，但状态持久化失败")
 			}
 			return
 		}
 		if IsDiskFullError(err) {
 			err = SanitizeDiskFullError(t.EffectiveDeliveryMode())
 			if t.EffectiveDeliveryMode() == "staged" {
-				t.mu.Lock()
-				t.StageSpaceStatus = "insufficient"
+				t.mu.RLock()
 				basis := t.StageSizeBasis
-				t.mu.Unlock()
-				_ = UpdateStageSpaceStatus(db, t.ID, "insufficient", basis)
+				t.mu.RUnlock()
+				_ = t.persistStageSpaceStatus(db, "insufficient", basis)
 			}
 		}
+		safeErrMsg := sanitizePersistenceMessage(err.Error())
 		if t.EffectiveDeliveryMode() == "staged" {
-			t.mu.Lock()
-			t.StageStatus = "error"
-			t.StageBytes = 0
-			t.mu.Unlock()
-			_ = UpdateStageState(db, t.ID, "error", 0, "", err.Error())
+			_ = t.persistStageState(db, "error", 0, "", safeErrMsg)
 		}
 		if updateErr := t.UpdateStatus(db, "error", err); updateErr != nil {
-			log.Printf("cannot persist failed task %d: %v", t.ID, updateErr)
+			log.Printf("cannot persist failed task %d: %s", t.ID, sanitizePersistenceMessage(updateErr.Error()))
+			t.markPersistenceLostTerminal(safeErrMsg)
 		}
 	}
 }
@@ -276,18 +284,17 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 		if info, serr := os.Stat(t.FilePath()); serr == nil {
 			stagedSize = info.Size()
 		}
-		t.mu.Lock()
-		t.StageStatus = "ready"
-		t.StageBytes = stagedSize
-		t.StageSpaceStatus = "sufficient"
-		t.StageSizeBasis = "known"
-		t.mu.Unlock()
-		_ = UpdateStageSpaceStatus(db, t.ID, "sufficient", "known")
-		if uerr := UpdateStageState(db, t.ID, "ready", stagedSize, "", ""); uerr != nil {
-			log.Printf("cannot persist staged ready state for task %d: %v", t.ID, uerr)
+		if spErr := t.persistStageSpaceStatus(db, "sufficient", "known"); spErr != nil {
+			log.Printf("cannot persist staged space state for task %d: %s", t.ID, sanitizePersistenceMessage(spErr.Error()))
+		}
+		if uerr := t.persistStageState(db, "ready", stagedSize, "", ""); uerr != nil {
+			log.Printf("cannot persist staged ready state for task %d: %s", t.ID, sanitizePersistenceMessage(uerr.Error()))
 		}
 	}
-	return t.UpdateStatus(db, "done")
+	if uerr := t.UpdateStatus(db, "done"); uerr != nil {
+		return &postCommitStatusError{cause: uerr}
+	}
+	return nil
 }
 
 func (t *Task) prepareDanmaku(client *bilibili.BiliClient) (string, error) {

@@ -11,8 +11,10 @@ import (
 	"io"
 	"kamiyadown/bilibili"
 	"kamiyadown/common"
+	"kamiyadown/service"
 	"kamiyadown/task"
 	"kamiyadown/util"
+	"net"
 	"net/url"
 	"os"
 	"os/signal"
@@ -572,6 +574,7 @@ func (r *Runner) cmdServer(ctx context.Context, args []string) Envelope {
 		if !r.global.Yes && !yesFlag {
 			return NewErrorEnvelope(cmdName, ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "退出本机后端服务需要显式确认", "请附加 --yes 执行", nil)
 		}
+		wasHeld := localBackendMutexHeld(r.global.DataDir)
 		api, err := r.client.DoJSON(ctx, "POST", "/api/quit", nil, nil, nil)
 		if err != nil {
 			return mapErr(cmdName, err)
@@ -579,9 +582,89 @@ func (r *Runner) cmdServer(ctx context.Context, args []string) Envelope {
 		if !api.Success {
 			return NewErrorEnvelope(cmdName, ExitError, "QUIT_FAILED", api.Message, "", nil)
 		}
-		return NewOKEnvelope(cmdName, map[string]any{"message": api.Message})
+		stopped := false
+		if wasHeld {
+			var waitErr error
+			stopped, waitErr = waitForLocalBackendStop(ctx, r.client.BaseURL, r.global.DataDir, 6*time.Second)
+			if waitErr != nil {
+				return NewErrorEnvelope(cmdName, ExitError, "STOP_TIMEOUT", waitErr.Error(), "后端进程尚未在超时时间内释放锁文件或端口", nil)
+			}
+		}
+		return NewOKEnvelope(cmdName, map[string]any{"message": api.Message, "stopped": stopped})
 	default:
 		return NewErrorEnvelope("server", ExitUsage, "INVALID_ARGS", "用法：kdown server status|start|stop --yes|quit --yes", "", nil)
+	}
+}
+
+func localStopDataDir(dataDir string) string {
+	if strings.TrimSpace(dataDir) != "" {
+		return strings.TrimSpace(dataDir)
+	}
+	if res, err := ResolveCLIDefaultPaths(""); err == nil {
+		return res.DataDir
+	}
+	return ""
+}
+
+func localBackendMutexHeld(dataDir string) bool {
+	effectiveDir := localStopDataDir(dataDir)
+	if effectiveDir == "" {
+		return false
+	}
+	mutexPath := filepath.Join(effectiveDir, "service.mutex")
+	if _, err := os.Stat(mutexPath); err != nil {
+		return false
+	}
+	fl, acquired, lerr := service.TryAcquireFileLock(mutexPath)
+	if lerr != nil {
+		return false
+	}
+	if acquired {
+		_ = fl.Release()
+		return false
+	}
+	return true
+}
+
+func waitForLocalBackendStop(ctx context.Context, baseURL, dataDir string, maxWait time.Duration) (bool, error) {
+	effectiveDir := localStopDataDir(dataDir)
+	if effectiveDir == "" {
+		return false, nil
+	}
+	mutexPath := filepath.Join(effectiveDir, "service.mutex")
+	lockPath := filepath.Join(effectiveDir, "backend.lock.json")
+	u, err := url.Parse(baseURL)
+	if err != nil || u.Host == "" {
+		return false, nil
+	}
+	addr := u.Host
+	deadline := time.Now().Add(maxWait)
+	for {
+		lockFree := false
+		if fl, acq, err := service.TryAcquireFileLock(mutexPath); err == nil && acq {
+			lockFree = true
+			_ = fl.Release()
+		}
+		_, lockStatErr := os.Lstat(lockPath)
+		lockGone := os.IsNotExist(lockStatErr)
+		portClosed := false
+		conn, dialErr := net.DialTimeout("tcp", addr, 150*time.Millisecond)
+		if dialErr != nil {
+			portClosed = true
+		} else {
+			_ = conn.Close()
+		}
+		if lockFree && lockGone && portClosed {
+			return true, nil
+		}
+		if time.Now().After(deadline) {
+			return false, fmt.Errorf("后端退出超时（lockFree=%v, lockGone=%v, portClosed=%v）", lockFree, lockGone, portClosed)
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
 }
 

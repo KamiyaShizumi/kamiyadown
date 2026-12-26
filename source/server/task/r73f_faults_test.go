@@ -97,6 +97,9 @@ func TestR73FDiskFullFaultHookCleansTempAndSanitizesError(t *testing.T) {
 	}))
 	defer srv.Close()
 	tk.Video = srv.URL
+	if err := tk.Create(db); err != nil {
+		t.Fatal(err)
+	}
 
 	restore := SetWriteAtHookForTest(func(path string, off int64, n int) error {
 		return syscall.ENOSPC

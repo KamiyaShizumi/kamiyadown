@@ -57,6 +57,7 @@ type DanmakuSnapshot struct {
 
 type Task struct {
 	TaskInDB
+	persistMu     sync.Mutex
 	mu            sync.RWMutex
 	AudioProgress float64
 	VideoProgress float64
@@ -163,6 +164,9 @@ func ActiveCount() int {
 		st := t.Status
 		ph := t.phase
 		t.mu.RUnlock()
+		if st == "done" || st == "error" || st == "canceled" {
+			continue
+		}
 		if st == "waiting" || st == "running" || ph == "waiting" || ph == "audio" || ph == "video" || ph == "merge" {
 			n++
 		}
@@ -257,8 +261,16 @@ func (t *Task) trackLocked(media string) *TrackSnapshot {
 	return t.videoTrack
 }
 
+func isTerminalStatus(status TaskStatus) bool {
+	return status == "done" || status == "error" || status == "canceled"
+}
+
 func (t *Task) setPhase(phase string) {
 	t.mu.Lock()
+	if isTerminalStatus(t.Status) {
+		t.mu.Unlock()
+		return
+	}
 	t.phase, t.speed = phase, 0
 	t.downloaded, t.total = 0, 0
 	t.initTracksLocked()
@@ -531,6 +543,9 @@ func (t *Task) reportDownload(media string, current, total int64, speed float64,
 }
 
 func (t *Task) recomputeAggregateLocked(lastMedia string, lastCurrent, lastTotal int64, lastSpeed float64) {
+	if isTerminalStatus(t.Status) {
+		return
+	}
 	audioActive := t.audioTrack != nil && t.audioTrack.State == "downloading"
 	videoActive := t.videoTrack != nil && t.videoTrack.State == "downloading"
 
@@ -1209,20 +1224,84 @@ func Forget(id int64) {
 	}
 }
 
-func (t *Task) UpdateStatus(db *sql.DB, status TaskStatus, failures ...error) error {
-	var errMsg string
-	for _, failure := range failures {
-		if failure != nil {
-			errMsg = failure.Error()
-			break
+var (
+	ErrTaskRowNotFound        = errors.New("task row not found")
+	ErrTaskRowCountUnexpected = errors.New("unexpected task row count updated")
+)
+
+const PostCommitPersistFailureMsg = "输出文件已安全生成并保留，但任务完成状态持久化失败，请检查数据库或重启后核对。"
+
+type postCommitStatusError struct {
+	cause error
+}
+
+func (e *postCommitStatusError) Error() string {
+	return PostCommitPersistFailureMsg
+}
+
+func (e *postCommitStatusError) Unwrap() error {
+	return e.cause
+}
+
+func isMissingColumnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(err.Error()), "no such column")
+}
+
+func sanitizePersistenceMessage(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	lower := strings.ToLower(msg)
+	sensitiveMarkers := []string{
+		"http://", "https://", "sessdata=", "bili_jct=", "dedeuserid=", "buvid3=",
+		"authorization:", "cookie:", "set-cookie:", "access_token=", "refresh_token=",
+	}
+	for _, m := range sensitiveMarkers {
+		if strings.Contains(lower, m) {
+			return "数据库状态持久化失败（已隐藏敏感细节）"
 		}
 	}
-	var dmStatus string
-	var dmCount int
-	t.mu.Lock()
+	return msg
+}
+
+func execSingleTaskRowUpdate(db *sql.DB, query string, args ...any) error {
+	if db == nil {
+		return errors.New("nil database handle")
+	}
+	res, err := db.Exec(query, args...)
+	if err != nil {
+		return err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return ErrTaskRowNotFound
+	}
+	if affected != 1 {
+		return fmt.Errorf("%w: %d", ErrTaskRowCountUnexpected, affected)
+	}
+	return nil
+}
+
+func ensureTaskRowExists(db *sql.DB, taskID int64) error {
+	if db == nil {
+		return errors.New("nil database handle")
+	}
+	var exists int
+	err := db.QueryRow(`SELECT 1 FROM task WHERE id = ?`, taskID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrTaskRowNotFound
+	}
+	return err
+}
+
+func (t *Task) applyTerminalMemoryStateLocked(status TaskStatus, errMsg string) {
 	t.Status = status
-	dmStatus = t.DanmakuStatus
-	dmCount = t.DanmakuCount
 	if status == "done" || status == "error" || status == "canceled" {
 		t.phase = string(status)
 		t.speed = 0
@@ -1253,31 +1332,106 @@ func (t *Task) UpdateStatus(db *sql.DB, status TaskStatus, failures ...error) er
 			t.ErrorMessage = errMsg
 		}
 	}
-	t.mu.Unlock()
+}
 
-	var err error
-	if errMsg != "" {
-		_, err = db.Exec(`UPDATE task SET status = ?, error_message = ?, danmaku_status = ?, danmaku_count = ? WHERE id = ?`, status, errMsg, dmStatus, dmCount, t.ID)
-		if err != nil && strings.Contains(err.Error(), "no such column") {
-			_, err = db.Exec(`UPDATE task SET status = ? WHERE id = ?`, status, t.ID)
+func (t *Task) markPersistenceLostTerminal(errMsg string) {
+	t.persistMu.Lock()
+	defer t.persistMu.Unlock()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !isTerminalStatus(t.Status) {
+		t.applyTerminalMemoryStateLocked("error", sanitizePersistenceMessage(errMsg))
+	}
+}
+
+func (t *Task) persistStageState(db *sql.DB, stageStatus string, stageBytes int64, stageExpiresAt string, errMsg string) error {
+	t.persistMu.Lock()
+	err := UpdateStageState(db, t.ID, stageStatus, stageBytes, stageExpiresAt, errMsg)
+	if err == nil {
+		t.mu.Lock()
+		t.StageStatus = stageStatus
+		t.StageBytes = stageBytes
+		if stageExpiresAt != "" {
+			t.StageExpiresAt = stageExpiresAt
 		}
-	} else {
-		_, err = db.Exec(`UPDATE task SET status = ?, danmaku_status = ?, danmaku_count = ? WHERE id = ?`, status, dmStatus, dmCount, t.ID)
-		if err != nil && strings.Contains(err.Error(), "no such column") {
-			_, err = db.Exec(`UPDATE task SET status = ? WHERE id = ?`, status, t.ID)
+		t.mu.Unlock()
+	}
+	t.persistMu.Unlock()
+	return err
+}
+
+func (t *Task) persistStageSpaceStatus(db *sql.DB, spaceStatus, sizeBasis string) error {
+	t.persistMu.Lock()
+	err := UpdateStageSpaceStatus(db, t.ID, spaceStatus, sizeBasis)
+	if err == nil {
+		t.mu.Lock()
+		t.StageSpaceStatus = spaceStatus
+		t.StageSizeBasis = sizeBasis
+		t.mu.Unlock()
+	}
+	t.persistMu.Unlock()
+	return err
+}
+
+func (t *Task) UpdateStatus(db *sql.DB, status TaskStatus, failures ...error) error {
+	var errMsg string
+	for _, failure := range failures {
+		if failure != nil {
+			errMsg = sanitizePersistenceMessage(failure.Error())
+			break
 		}
 	}
+	err := func() error {
+		t.persistMu.Lock()
+		defer t.persistMu.Unlock()
+		t.mu.RLock()
+		dmStatus := t.DanmakuStatus
+		dmCount := t.DanmakuCount
+		t.mu.RUnlock()
+
+		var execErr error
+		if errMsg != "" {
+			execErr = execSingleTaskRowUpdate(db,
+				`UPDATE task SET status = ?, error_message = ?, danmaku_status = ?, danmaku_count = ? WHERE id = ?`,
+				status, errMsg, dmStatus, dmCount, t.ID,
+			)
+			if isMissingColumnError(execErr) {
+				execErr = execSingleTaskRowUpdate(db, `UPDATE task SET status = ? WHERE id = ?`, status, t.ID)
+			}
+		} else {
+			execErr = execSingleTaskRowUpdate(db,
+				`UPDATE task SET status = ?, danmaku_status = ?, danmaku_count = ? WHERE id = ?`,
+				status, dmStatus, dmCount, t.ID,
+			)
+			if isMissingColumnError(execErr) {
+				execErr = execSingleTaskRowUpdate(db, `UPDATE task SET status = ? WHERE id = ?`, status, t.ID)
+			}
+		}
+		if execErr != nil {
+			return execErr
+		}
+
+		t.mu.Lock()
+		t.applyTerminalMemoryStateLocked(status, errMsg)
+		t.mu.Unlock()
+		return nil
+	}()
+	if err != nil {
+		return err
+	}
+
 	if status != "canceled" {
 		for _, failure := range failures {
 			if failure == nil {
 				continue
 			}
-			if logErr := util.CreateLog(db, fmt.Sprintf("Task-%d-Error: %v", t.ID, failure)); logErr != nil {
-				log.Printf("cannot persist task failure: %v", logErr)
+			safeMsg := sanitizePersistenceMessage(failure.Error())
+			if logErr := util.CreateLog(db, fmt.Sprintf("Task-%d-Error: %s", t.ID, safeMsg)); logErr != nil {
+				log.Printf("cannot persist task failure: %s", sanitizePersistenceMessage(logErr.Error()))
 			}
 		}
 	}
-	return err
+	return nil
 }
 
 func Shutdown(ctx context.Context) error {

@@ -428,18 +428,17 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 		if info, serr := os.Stat(t.FilePath()); serr == nil {
 			stagedSize = info.Size()
 		}
-		t.mu.Lock()
-		t.StageStatus = "ready"
-		t.StageBytes = stagedSize
-		t.StageSpaceStatus = "sufficient"
-		t.StageSizeBasis = "known"
-		t.mu.Unlock()
-		_ = UpdateStageSpaceStatus(db, t.ID, "sufficient", "known")
-		if uerr := UpdateStageState(db, t.ID, "ready", stagedSize, "", ""); uerr != nil {
-			log.Printf("cannot persist staged ready state for multitrack task %d: %v", t.ID, uerr)
+		if spErr := t.persistStageSpaceStatus(db, "sufficient", "known"); spErr != nil {
+			log.Printf("cannot persist staged space state for multitrack task %d: %s", t.ID, sanitizePersistenceMessage(spErr.Error()))
+		}
+		if uerr := t.persistStageState(db, "ready", stagedSize, "", ""); uerr != nil {
+			log.Printf("cannot persist staged ready state for multitrack task %d: %s", t.ID, sanitizePersistenceMessage(uerr.Error()))
 		}
 	}
-	return t.UpdateStatus(db, "done")
+	if uerr := t.UpdateStatus(db, "done"); uerr != nil {
+		return &postCommitStatusError{cause: uerr}
+	}
+	return nil
 }
 
 // MergeMultiTrackMKV losslessly muxes multiple independent video, audio, subtitle,

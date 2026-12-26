@@ -732,46 +732,55 @@ func ApplyRetryFollowups(db *sql.DB, list []TaskInDB, ownerSession string, restr
 }
 
 func UpdateStageState(db *sql.DB, taskID int64, stageStatus string, stageBytes int64, stageExpiresAt string, errMsg string) error {
+	safeErrMsg := sanitizePersistenceMessage(errMsg)
 	var err error
 	if stageExpiresAt != "" {
-		_, err = db.Exec(`UPDATE task SET stage_status = ?, stage_bytes = ?, stage_expires_at = ?, error_message = ? WHERE id = ?`,
-			stageStatus, stageBytes, stageExpiresAt, errMsg, taskID,
+		err = execSingleTaskRowUpdate(db,
+			`UPDATE task SET stage_status = ?, stage_bytes = ?, stage_expires_at = ?, error_message = ? WHERE id = ?`,
+			stageStatus, stageBytes, stageExpiresAt, safeErrMsg, taskID,
 		)
 	} else {
-		_, err = db.Exec(`UPDATE task SET stage_status = ?, stage_bytes = ?, error_message = ? WHERE id = ?`,
-			stageStatus, stageBytes, errMsg, taskID,
+		err = execSingleTaskRowUpdate(db,
+			`UPDATE task SET stage_status = ?, stage_bytes = ?, error_message = ? WHERE id = ?`,
+			stageStatus, stageBytes, safeErrMsg, taskID,
 		)
 	}
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		return nil
+	if isMissingColumnError(err) {
+		return ensureTaskRowExists(db, taskID)
 	}
 	return err
 }
 
 func UpdateQueuePriority(db *sql.DB, taskID int64, priority int64) error {
-	_, err := db.Exec(`UPDATE task SET queue_priority = ? WHERE id = ?`, priority, taskID)
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		return nil
+	err := execSingleTaskRowUpdate(db, `UPDATE task SET queue_priority = ? WHERE id = ?`, priority, taskID)
+	if isMissingColumnError(err) {
+		return ensureTaskRowExists(db, taskID)
 	}
 	return err
 }
 
 func UpdateStageSpaceStatus(db *sql.DB, taskID int64, spaceStatus, sizeBasis string) error {
-	_, err := db.Exec(`UPDATE task SET stage_space_status = ?, stage_size_basis = ? WHERE id = ?`,
+	err := execSingleTaskRowUpdate(db,
+		`UPDATE task SET stage_space_status = ?, stage_size_basis = ? WHERE id = ?`,
 		spaceStatus, sizeBasis, taskID,
 	)
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		return nil
+	if isMissingColumnError(err) {
+		return ensureTaskRowExists(db, taskID)
 	}
 	return err
 }
 
 func UpdateTaskStatusAndStage(db *sql.DB, taskID int64, status TaskStatus, stageStatus string, stageBytes int64, errMsg string) error {
-	_, err := db.Exec(`UPDATE task SET status = ?, stage_status = ?, stage_bytes = ?, error_message = ? WHERE id = ?`,
-		status, stageStatus, stageBytes, errMsg, taskID,
+	safeErrMsg := sanitizePersistenceMessage(errMsg)
+	err := execSingleTaskRowUpdate(db,
+		`UPDATE task SET status = ?, stage_status = ?, stage_bytes = ?, error_message = ? WHERE id = ?`,
+		status, stageStatus, stageBytes, safeErrMsg, taskID,
 	)
-	if err != nil && strings.Contains(err.Error(), "no such column") {
-		_, err = db.Exec(`UPDATE task SET status = ?, error_message = ? WHERE id = ?`, status, errMsg, taskID)
+	if isMissingColumnError(err) {
+		err = execSingleTaskRowUpdate(db,
+			`UPDATE task SET status = ?, error_message = ? WHERE id = ?`,
+			status, safeErrMsg, taskID,
+		)
 	}
 	return err
 }
