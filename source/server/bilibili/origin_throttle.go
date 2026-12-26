@@ -332,6 +332,45 @@ func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 	return false, nextCap, o.cooldownUntil, o.consecutiveWaves, nil
 }
 
+// RecordCooldown records a non-429 Retry-After cooldown (e.g. HTTP 503) on this origin
+// monotonically so sibling tasks/tracks wait together without altering 429 adaptive caps.
+// Explicit Retry-After values exceeding MaxWaitableRetryAfter are recorded in full and fail fast.
+func (o *OriginLimiter) RecordCooldown(waitDur time.Duration, hasValidRetryAfter bool, statusCode int) (effectiveCap int, cooldownUntil time.Time, err error) {
+	if waitDur <= 0 {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return o.cap, o.cooldownUntil, nil
+	}
+	now := ThrottleNow()
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.maybeResetIdleLocked(now)
+
+	candidateUntil := now.Add(waitDur)
+	if candidateUntil.After(o.cooldownUntil) {
+		o.cooldownUntil = candidateUntil
+	}
+	tooLong := hasValidRetryAfter && waitDur > MaxWaitableRetryAfter
+	if tooLong {
+		secs := int(math.Ceil(waitDur.Seconds()))
+		o.reason = fmt.Sprintf("源站临时限流（HTTP %d），要求等待 %d 秒，请于 %s 后重试", statusCode, secs, o.cooldownUntil.Local().Format("15:04:05"))
+	} else if o.reason == "" {
+		o.reason = fmt.Sprintf("源站临时繁忙（HTTP %d），冷却等待中", statusCode)
+	}
+	o.broadcastLocked()
+	if tooLong {
+		secs := int(math.Ceil(waitDur.Seconds()))
+		msg := fmt.Sprintf("源站临时限流（HTTP %d），要求等待 %d 秒（超出自动等待上限 %d 秒），请于 %s 后重试", statusCode, secs, int(MaxWaitableRetryAfter.Seconds()), o.cooldownUntil.Local().Format("15:04:05"))
+		return o.cap, o.cooldownUntil, &RateLimitError{
+			RetryAfter: waitDur,
+			Until:      o.cooldownUntil,
+			Reason:     o.reason,
+			Message:    msg,
+		}
+	}
+	return o.cap, o.cooldownUntil, nil
+}
+
 // RecordSuccess clears the consecutive-wave counter after a post-cooldown request succeeds
 // while preserving the converged adaptive concurrency cap.
 func (o *OriginLimiter) RecordSuccess(reqEpoch uint64) {

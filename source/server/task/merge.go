@@ -4,6 +4,7 @@ import (
 	"kamiyadown/danmaku"
 	"kamiyadown/util"
 	"bufio"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -247,8 +248,12 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 			return err
 		}
 	}
+	runBeforeMergePromoteHook(output)
 	if ctxErr := t.context().Err(); ctxErr != nil {
 		return ctxErr
+	}
+	if t.wasCanceledByUser() {
+		return context.Canceled
 	}
 	if danmakuASS != "" && ext == ".mp4" {
 		sidecar := strings.TrimSuffix(output, filepath.Ext(output)) + ".ass"
@@ -257,14 +262,15 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 		} else if !os.IsNotExist(serr) {
 			return serr
 		}
-		if err := copyFileAtomicWithRename(danmakuASS, sidecar); err != nil {
+		sidecarInfo, err := copyFileAtomicWithRenameInfo(danmakuASS, sidecar)
+		if err != nil {
 			return fmt.Errorf("写入外挂 ASS 弹幕失败：%w", err)
 		}
-		if err = os.Rename(tempPath, output); err != nil {
-			_ = os.Remove(sidecar)
+		if err = atomicMoveNoOverwrite(tempPath, output); err != nil {
+			removeIfSameFile(sidecar, sidecarInfo)
 			return err
 		}
-	} else if err = os.Rename(tempPath, output); err != nil {
+	} else if err = atomicMoveNoOverwrite(tempPath, output); err != nil {
 		return err
 	}
 	t.mu.Lock()
@@ -273,16 +279,35 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 	return nil
 }
 
+func removeIfSameFile(path string, expected os.FileInfo) bool {
+	if expected == nil {
+		return false
+	}
+	cur, err := os.Lstat(path)
+	if err != nil || !os.SameFile(expected, cur) {
+		return false
+	}
+	if err := os.Remove(path); err != nil {
+		return false
+	}
+	return true
+}
+
 func copyFileAtomicWithRename(srcPath, dstPath string) error {
+	_, err := copyFileAtomicWithRenameInfo(srcPath, dstPath)
+	return err
+}
+
+func copyFileAtomicWithRenameInfo(srcPath, dstPath string) (os.FileInfo, error) {
 	src, err := os.Open(srcPath)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer src.Close()
 
 	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".kamiyadown-ass-*.ass")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	tmpPath := tmp.Name()
 	cleanup := true
@@ -297,14 +322,18 @@ func copyFileAtomicWithRename(srcPath, dstPath string) error {
 	_, err = io.CopyBuffer(tmp, src, *buf)
 	copyBuffers.Put(buf)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	createdInfo, statErr := tmp.Stat()
 	if err = tmp.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	if err = os.Rename(tmpPath, dstPath); err != nil {
-		return err
+	if err = atomicMoveNoOverwrite(tmpPath, dstPath); err != nil {
+		return nil, err
 	}
 	cleanup = false
-	return nil
+	if statErr != nil {
+		return nil, nil
+	}
+	return createdInfo, nil
 }

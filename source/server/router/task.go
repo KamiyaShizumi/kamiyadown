@@ -335,9 +335,9 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
+		taskIDs, receipts := buildRetryReceipts(deduped, retryResults)
 		retryCreateMu.Unlock()
 		startPreparedTasks(deduped)
-		taskIDs, receipts := buildRetryReceipts(deduped, retryResults)
 		util.Res{
 			Success: true,
 			Message: fmt.Sprintf("已重试 %d 项任务", len(deduped)),
@@ -356,7 +356,6 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 		util.Res{Message: "无法保存下载任务"}.Write(w)
 		return
 	}
-	startPreparedTasks(prepared)
 	taskIDs := make([]int64, 0, len(prepared))
 	receipts := make([]taskCreateReceipt, 0, len(prepared))
 	for _, item := range prepared {
@@ -372,6 +371,7 @@ func createTask(w http.ResponseWriter, r *http.Request) {
 			RetryOf:      item.RetryOf,
 		})
 	}
+	startPreparedTasks(prepared)
 	util.Res{
 		Success: true,
 		Message: "创建成功",

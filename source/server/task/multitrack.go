@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 )
 
@@ -261,9 +260,9 @@ func downloadSubtitleTrack(ctx context.Context, client *bilibili.BiliClient, tr 
 			return "", "", err
 		}
 	}
-	if rerr := os.Rename(tmpPath, dst); rerr != nil {
+	if err := atomicMoveNoOverwrite(tmpPath, dst); err != nil {
 		_ = os.Remove(tmpPath)
-		return "", "", rerr
+		return "", "", err
 	}
 	return dst, codec, nil
 }
@@ -298,25 +297,20 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 		return errors.New("多轨 MKV 至少需要 1 条视频或音频轨")
 	}
 
-	var tempPaths []string
-	var tempMu sync.Mutex
-	addTemp := func(p string) {
-		if p == "" {
-			return
-		}
-		tempMu.Lock()
-		tempPaths = append(tempPaths, p)
-		tempMu.Unlock()
+	if err := t.checkOutputAvailable(); err != nil {
+		return err
+	}
+	// Isolate all intermediate tracks inside a unique owned work directory.
+	workDir, err := os.MkdirTemp(t.Folder, fmt.Sprintf(".kamiyadown-work-%d-*", t.ID))
+	if err != nil {
+		return err
 	}
 	cleanup := func() {
-		tempMu.Lock()
-		paths := append([]string(nil), tempPaths...)
-		tempPaths = nil
-		tempMu.Unlock()
-		for _, p := range paths {
-			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
-				log.Printf("multitrack temp cleanup: %v", err)
+		if workDir != "" {
+			if remErr := os.RemoveAll(workDir); remErr != nil && !os.IsNotExist(remErr) {
+				log.Printf("multitrack workdir cleanup: %v", remErr)
 			}
+			workDir = ""
 		}
 	}
 	defer cleanup()
@@ -324,7 +318,7 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 	var dlVideos, dlAudios, dlSubs []downloadedTrack
 	var danmakuASSPath string
 
-	err := func() error {
+	err = func() error {
 		t.mu.RLock()
 		initPrio := t.QueuePriority
 		t.mu.RUnlock()
@@ -352,13 +346,13 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 				if err := t.context().Err(); err != nil {
 					return err
 				}
-				dst := filepath.Join(t.Folder, fmt.Sprintf("%d.mt.v%d", t.ID, i))
-				addTemp(dst)
+				dst := filepath.Join(workDir, fmt.Sprintf("v%d", i))
 				urls := append([]string{v.URL}, v.BackupURLs...)
 				if err := DownloadMediaWithOptions(client, urls, t, "video", DownloadOptions{
 					Threads:     threads,
 					TaskConnSem: taskConnSem,
 					TargetPath:  dst,
+					NoOverwrite: true,
 				}); err != nil {
 					return fmt.Errorf("下载视频轨 %d 失败：%w", i+1, err)
 				}
@@ -368,13 +362,13 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 				if err := t.context().Err(); err != nil {
 					return err
 				}
-				dst := filepath.Join(t.Folder, fmt.Sprintf("%d.mt.a%d", t.ID, i))
-				addTemp(dst)
+				dst := filepath.Join(workDir, fmt.Sprintf("a%d", i))
 				urls := append([]string{a.URL}, a.BackupURLs...)
 				if err := DownloadMediaWithOptions(client, urls, t, "audio", DownloadOptions{
 					Threads:     threads,
 					TaskConnSem: taskConnSem,
 					TargetPath:  dst,
+					NoOverwrite: true,
 				}); err != nil {
 					return fmt.Errorf("下载音频轨 %d 失败：%w", i+1, err)
 				}
@@ -384,22 +378,20 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 				if err := t.context().Err(); err != nil {
 					return err
 				}
-				base := filepath.Join(t.Folder, fmt.Sprintf("%d.mt.s%d", t.ID, i))
+				base := filepath.Join(workDir, fmt.Sprintf("s%d", i))
 				subPath, subCodec, err := downloadSubtitleTrack(t.context(), client, s, base, t, threads, taskConnSem)
 				if err != nil {
 					return fmt.Errorf("下载字幕轨 %d 失败：%w", i+1, err)
 				}
-				addTemp(subPath)
 				s.SubFormat = subCodec
 				dlSubs[i] = downloadedTrack{spec: s, path: subPath}
 			}
 			if t.IncludeDanmaku && len(videos) > 0 {
-				assPath, dmErr := t.prepareDanmakuWithOptions(client, threads, taskConnSem)
+				assPath, dmErr := t.prepareDanmakuInDir(client, threads, taskConnSem, workDir)
 				if dmErr != nil {
 					return dmErr
 				}
 				danmakuASSPath = assPath
-				addTemp(assPath)
 			}
 			return nil
 		}
@@ -419,10 +411,9 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 	if err := t.MergeMultiTrackMKV(t.FilePath(), dlVideos, dlAudios, dlSubs, danmakuASSPath); err != nil {
 		return err
 	}
+	// MergeMultiTrackMKV returning nil is the commit point: the output has been atomically
+	// published. Do not delete a committed output on a late concurrent cancel.
 	cleanup()
-	if t.wasCanceledByUser() {
-		return context.Canceled
-	}
 	if t.EffectiveDeliveryMode() == "staged" {
 		var stagedSize int64
 		if info, serr := os.Stat(t.FilePath()); serr == nil {
@@ -654,10 +645,14 @@ func (t *Task) MergeMultiTrackMKV(output string, videos, audios, subtitles []dow
 	if waitErr != nil {
 		return fmt.Errorf("多轨 MKV 封装失败：%w，%s", waitErr, strings.TrimSpace(string(stderr.data)))
 	}
+	runBeforeMergePromoteHook(output)
 	if ctxErr := t.context().Err(); ctxErr != nil {
 		return ctxErr
 	}
-	if err = os.Rename(tempPath, output); err != nil {
+	if t.wasCanceledByUser() {
+		return context.Canceled
+	}
+	if err = atomicMoveNoOverwrite(tempPath, output); err != nil {
 		return err
 	}
 	t.mu.Lock()

@@ -62,6 +62,19 @@ def verify_stage(stage_tgz: Path) -> None:
                 found["postinstall"] = True
                 if (m.mode & 0o777) != 0o755:
                     raise SystemExit(f"Expected 0755 on postinstall, got {oct(m.mode)}")
+                extracted = tf.extractfile(m)
+                body = extracted.read() if extracted else b""
+                if b"\r\n" in body:
+                    raise SystemExit("postinstall must use LF-only line endings")
+                text = body.decode("utf-8")
+                if "ln -sf" in text:
+                    raise SystemExit("postinstall must not use destructive 'ln -sf'")
+                for req_tok in ('TARGET_VOL="${3:-/}"', "readlink", 'ln -s "${EXPECTED_TARGET}" "${LINK_PATH}"'):
+                    if req_tok not in text:
+                        raise SystemExit(f"postinstall missing required safety logic: {req_tok}")
+                for forbidden in (".zshrc", ".bash_profile", ".profile", "/etc/paths"):
+                    if forbidden in text:
+                        raise SystemExit(f"postinstall must not modify shell rc/paths file: {forbidden}")
             elif n == "Distribution.xml":
                 found["dist"] = True
             elif n == "build-macos-pkg.sh":
@@ -113,8 +126,47 @@ def main() -> None:
 
     postinstall = """#!/bin/sh
 set -eu
-mkdir -p /usr/local/bin
-ln -sf /Applications/kamiyadown.app/Contents/MacOS/kdown /usr/local/bin/kdown
+
+TARGET_VOL="${3:-/}"
+ROOT_PREFIX="${TARGET_VOL}"
+while [ "${ROOT_PREFIX}" != "/" ] && [ "${ROOT_PREFIX%/}" != "${ROOT_PREFIX}" ]; do
+    ROOT_PREFIX="${ROOT_PREFIX%/}"
+done
+if [ "${ROOT_PREFIX}" = "/" ]; then
+    ROOT_PREFIX=""
+fi
+
+EXPECTED_TARGET="/Applications/kamiyadown.app/Contents/MacOS/kdown"
+BIN_DIR="${ROOT_PREFIX}/usr/local/bin"
+LINK_PATH="${BIN_DIR}/kdown"
+
+if [ -L "${BIN_DIR}" ] || [ -e "${BIN_DIR}" ]; then
+    if [ ! -d "${BIN_DIR}" ]; then
+        echo "kamiyadown warning: ${BIN_DIR} exists and is not a directory; skipping kdown link. Run directly via: ${EXPECTED_TARGET}" >&2
+        exit 0
+    fi
+else
+    mkdir -p "${BIN_DIR}"
+fi
+
+if [ -L "${LINK_PATH}" ]; then
+    EXISTING_TARGET="$(readlink "${LINK_PATH}" 2>/dev/null || true)"
+    if [ "${EXISTING_TARGET}" = "${EXPECTED_TARGET}" ]; then
+        exit 0
+    fi
+    echo "kamiyadown warning: preserving existing symlink ${LINK_PATH} -> ${EXISTING_TARGET}. Run directly via: ${EXPECTED_TARGET}" >&2
+    exit 0
+fi
+
+if [ -e "${LINK_PATH}" ]; then
+    echo "kamiyadown warning: preserving existing non-symlink ${LINK_PATH} (not managed by kamiyadown). Run directly via: ${EXPECTED_TARGET}" >&2
+    exit 0
+fi
+
+if ! ln -s "${EXPECTED_TARGET}" "${LINK_PATH}"; then
+    echo "kamiyadown warning: could not create ${LINK_PATH}; existing entry preserved. Run directly via: ${EXPECTED_TARGET}" >&2
+    exit 0
+fi
 exit 0
 """.encode("utf-8")
 

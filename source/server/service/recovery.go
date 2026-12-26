@@ -2,6 +2,8 @@ package service
 
 import (
 	"database/sql"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -73,60 +75,82 @@ func GetRecoveryReport() RecoveryReport {
 	return lastReport
 }
 
-func taskHasColumn(db *sql.DB, col string) bool {
+func taskHasColumn(db *sql.DB, col string) (bool, error) {
 	rows, err := db.Query(`PRAGMA table_info(task)`)
 	if err != nil {
-		return false
+		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, notNull, pk int
 		var name, kind string
 		var dflt sql.NullString
-		if err := rows.Scan(&id, &name, &kind, &notNull, &dflt, &pk); err == nil && name == col {
-			return true
+		if err := rows.Scan(&id, &name, &kind, &notNull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if name == col {
+			return true, rows.Err()
 		}
 	}
-	return false
+	return false, rows.Err()
 }
 
 // RecoverPersistedTasks reconciles in-flight local tasks after a restart and safely freezes
 // any legacy LAN-delivery rows without deleting historical data/files or re-triggering LAN jobs.
+// Any database query or update failure is propagated instead of being silently treated as success.
 func RecoverPersistedTasks(db *sql.DB, now time.Time) (RecoveryReport, error) {
 	rep := RecoveryReport{BootAt: now.UTC().Format(time.RFC3339)}
+	if db == nil {
+		return rep, errors.New("recovery database is nil")
+	}
 
-	hasDeliveryMode := taskHasColumn(db, "delivery_mode")
-	hasStageStatus := taskHasColumn(db, "stage_status")
-	hasErrorMessage := taskHasColumn(db, "error_message")
+	hasDeliveryMode, err := taskHasColumn(db, "delivery_mode")
+	if err != nil {
+		return rep, fmt.Errorf("检查任务表字段 delivery_mode 失败: %w", err)
+	}
+	hasStageStatus, err := taskHasColumn(db, "stage_status")
+	if err != nil {
+		return rep, fmt.Errorf("检查任务表字段 stage_status 失败: %w", err)
+	}
+	hasErrorMessage, err := taskHasColumn(db, "error_message")
+	if err != nil {
+		return rep, fmt.Errorf("检查任务表字段 error_message 失败: %w", err)
+	}
 
 	// 1. Freeze any legacy in-flight or awaiting-claim LAN tasks without deleting rows or files.
 	if hasDeliveryMode && hasStageStatus && hasErrorMessage {
 		const legacyMsg = "该历史任务属于旧版局域网交付模式，当前版本已移除局域网功能；不会自动重新触发。如需保存请作为普通本机任务重新下载。"
-		if res, err := db.Exec(
+		res, execErr := db.Exec(
 			`UPDATE task SET status = 'error', stage_status = 'legacy_removed', error_message = ? WHERE delivery_mode IN ('staged', 'direct', 'lan') AND (status IN ('waiting', 'running') OR stage_status IN ('staging', 'awaiting_claim', 'streaming'))`,
 			legacyMsg,
-		); err == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				rep.LegacyLANCount = int(n)
-			}
+		)
+		if execErr != nil {
+			return rep, fmt.Errorf("恢复旧版局域网任务状态失败: %w", execErr)
+		}
+		if n, aerr := res.RowsAffected(); aerr == nil && n > 0 {
+			rep.LegacyLANCount = int(n)
 		}
 	}
 
 	// 2. Mark interrupted local tasks as retryable error.
 	if hasErrorMessage {
-		if res, err := db.Exec(
+		res, execErr := db.Exec(
 			`UPDATE task SET status = 'error', error_message = ? WHERE status IN ('waiting', 'running')`,
 			"程序重启或异常中断，可点击重试。",
-		); err == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				rep.InterruptedLocalCount = int(n)
-			}
+		)
+		if execErr != nil {
+			return rep, fmt.Errorf("恢复中断任务状态失败: %w", execErr)
+		}
+		if n, aerr := res.RowsAffected(); aerr == nil && n > 0 {
+			rep.InterruptedLocalCount = int(n)
 		}
 	} else {
-		if res, err := db.Exec(`UPDATE task SET status = 'error' WHERE status IN ('waiting', 'running')`); err == nil {
-			if n, _ := res.RowsAffected(); n > 0 {
-				rep.InterruptedLocalCount = int(n)
-			}
+		res, execErr := db.Exec(`UPDATE task SET status = 'error' WHERE status IN ('waiting', 'running')`)
+		if execErr != nil {
+			return rep, fmt.Errorf("恢复中断任务状态失败: %w", execErr)
+		}
+		if n, aerr := res.RowsAffected(); aerr == nil && n > 0 {
+			rep.InterruptedLocalCount = int(n)
 		}
 	}
 

@@ -194,10 +194,22 @@ func SetMaxConcurrentDownloads(n int) {
 }
 
 func (t *Task) context() context.Context {
-	if t.ctx != nil {
-		return t.ctx
+	t.mu.RLock()
+	ctx := t.ctx
+	t.mu.RUnlock()
+	if ctx != nil {
+		return ctx
 	}
 	return context.Background()
+}
+
+func (t *Task) cancelExecution() {
+	t.mu.RLock()
+	cancelFn := t.cancel
+	t.mu.RUnlock()
+	if cancelFn != nil {
+		cancelFn()
+	}
 }
 
 func (t *Task) initTracksLocked() {
@@ -1272,9 +1284,7 @@ func Shutdown(ctx context.Context) error {
 	GlobalTaskMux.Lock()
 	stopping = true
 	for _, t := range GlobalTaskList {
-		if t.cancel != nil {
-			t.cancel()
-		}
+		t.cancelExecution()
 	}
 	GlobalTaskMux.Unlock()
 	done := make(chan struct{})

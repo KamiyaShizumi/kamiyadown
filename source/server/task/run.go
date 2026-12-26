@@ -11,7 +11,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"strconv"
 	"sync"
 	"time"
 )
@@ -34,7 +33,7 @@ func (t *Task) Start() {
 	taskWorkers.Add(1)
 	GlobalTaskMux.Unlock()
 	defer taskWorkers.Done()
-	defer t.cancel()
+	defer t.cancelExecution()
 	defer pruneHistory()
 	defer notifyTerminalHooks(t.ID)
 	db := util.MustGetDB()
@@ -83,9 +82,30 @@ func (t *Task) Start() {
 	}
 }
 
+func (t *Task) checkOutputAvailable() error {
+	outPath := t.FilePath()
+	if _, err := os.Stat(outPath); err == nil {
+		return ErrTargetExists
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if t.IncludeDanmaku && t.DownloadType != "audio" && t.EffectiveOutputExt() == ".mp4" {
+		sidecar := t.SidecarDanmakuPath()
+		if _, err := os.Stat(sidecar); err == nil {
+			return errors.New("目标弹幕文件已经存在，未覆盖已有文件")
+		} else if !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
 func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 	if t.MultiTrack != nil && len(t.MultiTrack.Tracks) > 0 {
 		return t.executeMultiTrack(db, client)
+	}
+	if err := t.checkOutputAvailable(); err != nil {
+		return err
 	}
 	type mediaItem struct {
 		kind string
@@ -101,30 +121,26 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 		media = append(media, mediaItem{kind: "video", urls: urls})
 	}
 
+	// Isolate every intermediate file inside a unique owned work directory so cleanup
+	// can never remove pre-existing user files sharing a predictable name in t.Folder.
+	workDir, err := os.MkdirTemp(t.Folder, fmt.Sprintf(".kamiyadown-work-%d-*", t.ID))
+	if err != nil {
+		return err
+	}
 	fragments := make([]string, len(media))
-	var tempDanmakuASS string
+	var danmakuASSPath string
 	cleanup := func() {
-		for _, path := range fragments {
-			if path == "" {
-				continue
+		if workDir != "" {
+			if remErr := os.RemoveAll(workDir); remErr != nil && !os.IsNotExist(remErr) {
+				log.Printf("temporary workdir cleanup: %v", remErr)
 			}
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-				log.Printf("temporary media cleanup: %v", err)
-			}
-		}
-		fragments = nil
-		if tempDanmakuASS != "" {
-			if err := os.Remove(tempDanmakuASS); err != nil && !os.IsNotExist(err) {
-				log.Printf("temporary danmaku cleanup: %v", err)
-			}
-			tempDanmakuASS = ""
+			workDir = ""
 		}
 	}
 	defer cleanup()
 
 	// Always release the download slot before waiting for the merge slot.
-	var danmakuASSPath string
-	err := func() error {
+	err = func() error {
 		t.mu.RLock()
 		initPrio := t.QueuePriority
 		t.mu.RUnlock()
@@ -145,10 +161,6 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 		}
 		taskConnSem := util.NewSemaphore(threads)
 		t.setConfiguredConnections(threads)
-		dlOpts := DownloadOptions{
-			Threads:     threads,
-			TaskConnSem: taskConnSem,
-		}
 
 		// Normal tier (threads == 1): download media tracks strictly sequentially (peak source concurrency = 1).
 		// Higher tiers: download tracks concurrently sharing ONE per-task connection semaphore.
@@ -158,29 +170,32 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 		setErr := func(e error) {
 			errOnce.Do(func() {
 				firstErr = e
-				if t.cancel != nil {
-					t.cancel()
-				}
+				t.cancelExecution()
 			})
 		}
 
 		if threads == 1 {
 			for i, item := range media {
-				fragPath := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+item.kind)
+				fragPath := filepath.Join(workDir, item.kind)
 				fragments[i] = fragPath
+				dlOpts := DownloadOptions{
+					Threads:     threads,
+					TaskConnSem: taskConnSem,
+					TargetPath:  fragPath,
+					NoOverwrite: true,
+				}
 				if dlErr := DownloadMediaWithOptions(client, item.urls, t, item.kind, dlOpts); dlErr != nil {
 					setErr(fmt.Errorf("下载%s失败：%w", item.kind, dlErr))
 					return firstErr
 				}
 			}
 			if t.IncludeDanmaku && t.DownloadType != "audio" {
-				assPath, dmErr := t.prepareDanmakuWithOptions(client, threads, taskConnSem)
+				assPath, dmErr := t.prepareDanmakuInDir(client, threads, taskConnSem, workDir)
 				if dmErr != nil {
 					setErr(dmErr)
 					return firstErr
 				}
 				danmakuASSPath = assPath
-				tempDanmakuASS = assPath
 			}
 			return firstErr
 		}
@@ -188,11 +203,17 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 		for i, item := range media {
 			idx := i
 			it := item
-			fragPath := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+"."+it.kind)
+			fragPath := filepath.Join(workDir, it.kind)
 			fragments[idx] = fragPath
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				dlOpts := DownloadOptions{
+					Threads:     threads,
+					TaskConnSem: taskConnSem,
+					TargetPath:  fragPath,
+					NoOverwrite: true,
+				}
 				if dlErr := DownloadMediaWithOptions(client, it.urls, t, it.kind, dlOpts); dlErr != nil {
 					setErr(fmt.Errorf("下载%s失败：%w", it.kind, dlErr))
 				}
@@ -202,13 +223,12 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				assPath, dmErr := t.prepareDanmakuWithOptions(client, threads, taskConnSem)
+				assPath, dmErr := t.prepareDanmakuInDir(client, threads, taskConnSem, workDir)
 				if dmErr != nil {
 					setErr(dmErr)
 					return
 				}
 				danmakuASSPath = assPath
-				tempDanmakuASS = assPath
 			}()
 		}
 		wg.Wait()
@@ -226,24 +246,22 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 	t.setPhase("merging")
 	// Order inputs with video first, audio second when merging.
 	ordered := make([]string, 0, len(media))
-	for _, m := range media {
+	for i, m := range media {
 		if m.kind == "video" {
-			ordered = append(ordered, filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+".video"))
+			ordered = append(ordered, fragments[i])
 		}
 	}
-	for _, m := range media {
+	for i, m := range media {
 		if m.kind == "audio" {
-			ordered = append(ordered, filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+".audio"))
+			ordered = append(ordered, fragments[i])
 		}
 	}
 	if err := t.MergeMediaWithDanmaku(t.FilePath(), danmakuASSPath, ordered...); err != nil {
 		return err
 	}
-	// Publish completion after releasing the temporary input files.
+	// MergeMediaWithDanmaku returning nil is the commit point: the output has been atomically
+	// published. Do not delete a committed output on a late concurrent cancel.
 	cleanup()
-	if t.wasCanceledByUser() {
-		return context.Canceled
-	}
 	if t.EffectiveDeliveryMode() == "staged" {
 		var stagedSize int64
 		if info, serr := os.Stat(t.FilePath()); serr == nil {
@@ -268,6 +286,10 @@ func (t *Task) prepareDanmaku(client *bilibili.BiliClient) (string, error) {
 }
 
 func (t *Task) prepareDanmakuWithOptions(client *bilibili.BiliClient, threads int, taskConnSem *util.Semaphore) (string, error) {
+	return t.prepareDanmakuInDir(client, threads, taskConnSem, t.Folder)
+}
+
+func (t *Task) prepareDanmakuInDir(client *bilibili.BiliClient, threads int, taskConnSem *util.Semaphore, dir string) (string, error) {
 	mode := "sidecar"
 	if t.EffectiveOutputExt() == ".mkv" {
 		mode = "embedded"
@@ -318,7 +340,18 @@ func (t *Task) prepareDanmakuWithOptions(client *bilibili.BiliClient, threads in
 	}
 	advCount := fstats.Mode7Count + fstats.Mode9Count
 	t.reportDanmaku("converting", 0.88, fstats.DoneSegs, fstats.TotalSegs, len(elems), advCount, mode, "正在生成 ASS 高级弹幕…")
-	assPath := filepath.Join(t.Folder, strconv.FormatInt(t.ID, 10)+".danmaku.ass")
+	// Never use a predictable fixed filename like ID.danmaku.ass that could collide with user files.
+	tmpASS, terr := os.CreateTemp(dir, fmt.Sprintf(".kamiyadown-danmaku-%d-*.ass", t.ID))
+	if terr != nil {
+		t.mu.Lock()
+		t.DanmakuStatus = "error:" + terr.Error()
+		t.DanmakuCount = 0
+		t.mu.Unlock()
+		t.reportDanmaku("error", 1, fstats.DoneSegs, fstats.TotalSegs, len(elems), advCount, mode, terr.Error())
+		return "", fmt.Errorf("创建临时 ASS 弹幕文件失败：%w", terr)
+	}
+	assPath := tmpASS.Name()
+	_ = tmpASS.Close()
 	cstats, werr := danmaku.WriteASSFile(assPath, elems, t.VideoWidth, t.VideoHeight, danmaku.GetStyleConfig())
 	if werr != nil {
 		_ = os.Remove(assPath)

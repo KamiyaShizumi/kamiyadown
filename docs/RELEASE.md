@@ -1,6 +1,6 @@
 # 发行准备与构建 (v2.4.0)
 
-本文描述统一 GUI + CLI 产品（v2.4.0）的构建与校验流程。
+本文描述统一 GUI + CLI 产品（v2.4.0）的构建、校验流程与三平台发布检查清单。
 
 ## 发行构建（Windows PowerShell）
 
@@ -20,6 +20,27 @@
 - `kamiyadown-v2.4.0-macos-arm64-pkg-stage.tar.gz`（macOS Apple Silicon `.pkg` stage，`PENDING_NATIVE_MACOS`）
 - `kamiyadown-v2.4.0-corresponding-source.zip`（外部对应源码归档，按准确干净 Git 树与校验后的依赖缓存生成）
 - `SHA256SUMS.txt` 与 `RELEASE-MANIFEST.json`
+
+## 三平台独立发布检查清单（仅记录已实测事实）
+
+| 平台 | 产物 | 安装 / 升级 / 卸载 / PATH / 静态资源 | 状态 |
+|---|---|---|---|
+| Windows x64 | `kamiyadown-v2.4.0-setup-win-x64.exe` | 隔离实装、CMD+PowerShell `kdown version`、服务/GUI、API 身份校验、卸载保留数据与非托管文件已通过（R73 冻结审计） | 已实测 |
+| Linux amd64 | `kamiyadown_2.4.0_amd64.deb` | `.deb --verify` 与隔离 rootless `dpkg` 安装/覆盖升级/卸载、`kdown version`、数据保留及 `--data-dir` 独立静态资源已通过（R73 冻结审计） | 已实测 |
+| macOS arm64 | `kamiyadown-v2.4.0-macos-arm64-pkg-stage.tar.gz` | Stage 结构/POSIX 权限校验及 `scripts/test-macos-postinstall.py` 7 场景 POSIX `sh` 跨平台模拟已覆盖（fresh/upgrade/regular/dir/symlink/dangling/alternate-root `$3`） | `PENDING_NATIVE_MACOS`（原生 `.pkg` 封装、签名、公证与真机运行待做） |
+
+## Go 竞态检测 (`go test -race`)
+
+在 Windows 上使用已授权的现有 `llvm-mingw` 工具链可执行全量 `-race` 检查（无需安装系统软件）：
+
+```powershell
+$gccDir = "<.tools>\compiler\llvm-mingw-20261020-ucrt-x86_64\bin"
+$env:PATH = "$gccDir;$env:PATH"
+$env:CGO_ENABLED = "1"
+$env:CC = "$gccDir\x86_64-w64-mingw32-gcc.exe"
+Set-Location source\server
+go test -race -buildvcs=false -count=1 ./... -timeout 240s
+```
 
 ## macOS `.pkg` 最终化（原生 Apple Silicon）
 

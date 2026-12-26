@@ -323,11 +323,18 @@ func checkNoOverwrite(path string, enabled bool) error {
 		return nil
 	}
 	if _, err := os.Stat(path); err == nil {
-		return errors.New("目标文件已存在，未覆盖已有文件")
+		return ErrTargetExists
 	} else if !os.IsNotExist(err) {
 		return err
 	}
 	return nil
+}
+
+func promoteDownloadedFile(temporary, fragment string, noOverwrite bool) error {
+	if noOverwrite {
+		return atomicMoveNoOverwrite(temporary, fragment)
+	}
+	return os.Rename(temporary, fragment)
 }
 
 // idleResetter throttles time.Timer.Reset calls across concurrent workers and respects
@@ -572,6 +579,21 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 			// Keep the same targetURL on 429; never rotate mirrors to bypass rate limiting.
 			continue
 		}
+		if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable && status.RetryAfter > 0 {
+			_, until, cerr := originLim.RecordCooldown(status.RetryAfter, status.RetryAfterValid, status.Code)
+			release()
+			if idleGuard != nil {
+				idleGuard.ExtendForCooldown(time.Until(until))
+			}
+			if cerr != nil {
+				return nil, targetURL, nil, 0, nil, cerr
+			}
+			non429Attempts++
+			if non429Attempts >= 3 {
+				return nil, targetURL, nil, 0, nil, err
+			}
+			continue
+		}
 		release()
 		if longErr := checkLongRetryAfter(err); longErr != nil {
 			return nil, targetURL, nil, 0, nil, longErr
@@ -782,7 +804,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		if err := t.context().Err(); err != nil {
 			return err
 		}
-		if err = os.Rename(temporary, fragment); err != nil {
+		if err = promoteDownloadedFile(temporary, fragment, opts.NoOverwrite); err != nil {
 			return err
 		}
 		t.setTrackMeta(media, host, 0, 1, 1, 0)
@@ -924,7 +946,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	if err := t.context().Err(); err != nil {
 		return err
 	}
-	if err = os.Rename(temporary, fragment); err != nil {
+	if err = promoteDownloadedFile(temporary, fragment, opts.NoOverwrite); err != nil {
 		return err
 	}
 	t.setTrackMeta(media, host, 0, totalChunks, totalChunks, int(retries.Load()))
@@ -1003,6 +1025,25 @@ func downloadChunkWithRetry(
 					return rerr
 				}
 				// Stay on the same targetURL on 429; never switch mirrors to bypass rate limiting.
+				continue
+			}
+			if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable && status.RetryAfter > 0 {
+				_, until, cerr := originLim.RecordCooldown(status.RetryAfter, status.RetryAfterValid, status.Code)
+				release()
+				if idleGuard != nil {
+					idleGuard.ExtendForCooldown(time.Until(until))
+				}
+				if t != nil {
+					t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
+				}
+				if cerr != nil {
+					return cerr
+				}
+				non429Attempts++
+				if non429Attempts >= 4 || !budget.Consume() {
+					return err
+				}
+				retries.Add(1)
 				continue
 			}
 			release()
@@ -1127,6 +1168,17 @@ func downloadChunkWithRetry(
 		}
 		retries.Add(1)
 		targetURL = urls[(mirrorOffset+non429Attempts)%len(urls)]
+		delay := time.Duration(1<<(non429Attempts-1)) * 100 * time.Millisecond
+		if idleGuard != nil {
+			idleGuard.ExtendForCooldown(delay)
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
 	}
 	return errors.New("分段下载失败")
 }
@@ -1291,6 +1343,25 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				}
 				continue
 			}
+			if errors.As(rerr, &status) && status.Code == http.StatusServiceUnavailable && status.RetryAfter > 0 {
+				_, until, cerr := originLim.RecordCooldown(status.RetryAfter, status.RetryAfterValid, status.Code)
+				release()
+				if idleGuard != nil {
+					idleGuard.ExtendForCooldown(time.Until(until))
+				}
+				t.setTrackMeta(media, host, 0, 0, 1, retries)
+				if cerr != nil {
+					err = cerr
+					break
+				}
+				non429Retries++
+				retries++
+				err = rerr
+				if non429Retries >= 3 {
+					break
+				}
+				continue
+			}
 			release()
 			t.setTrackMeta(media, host, 0, 0, 1, retries)
 			if longErr := checkLongRetryAfter(rerr); longErr != nil {
@@ -1446,7 +1517,7 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 	if err := t.context().Err(); err != nil {
 		return err
 	}
-	if err = os.Rename(temporary, fragment); err != nil {
+	if err = promoteDownloadedFile(temporary, fragment, opts.NoOverwrite); err != nil {
 		return err
 	}
 	t.setTrackMeta(media, host, 0, 1, 1, retries)
