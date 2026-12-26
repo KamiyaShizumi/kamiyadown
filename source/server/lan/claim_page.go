@@ -92,6 +92,7 @@ const claimPageHTML = `<!DOCTYPE html>
     </div>
   </section>
   <div id="transfer-box" class="alert ok" role="status" hidden></div>
+  <p class="sub"><a href="/source-offer.html" style="color:var(--accent)">源码与许可 · AGPL v3</a></p>
 </main>
 <script>
 (() => {

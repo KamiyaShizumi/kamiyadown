@@ -1,3 +1,5 @@
+// Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
+
 import { ResJSON } from '../mixin'
 
 /** 获取新的二维码信息，包含二维码 Base64 数据和二维码 Key */

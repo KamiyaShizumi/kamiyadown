@@ -1,3 +1,5 @@
+// Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
+
 package task
 
 import (
@@ -281,7 +283,7 @@ func fixtureCommand(t *testing.T, args ...string) []byte {
 	return output
 }
 func TestRealFFmpegModesAndMetadata(t *testing.T) {
-	path, _ := filepath.Abs("../../../kamiyadown/bin/ffmpeg.exe")
+	path := resolveTestFFmpeg(t)
 	t.Setenv("KAMIYADOWN_FFMPEG", path)
 	root := t.TempDir()
 	video, audio, flac := "testdata/video.mp4", "testdata/audio.m4a", "testdata/audio.flac"
@@ -329,7 +331,7 @@ func TestRealFFmpegModesAndMetadata(t *testing.T) {
 	}
 }
 func TestInvalidFFmpegInputKeepsSource(t *testing.T) {
-	path, _ := filepath.Abs("../../../kamiyadown/bin/ffmpeg.exe")
+	path := resolveTestFFmpeg(t)
 	t.Setenv("KAMIYADOWN_FFMPEG", path)
 	task := newTestTask(t)
 	source := filepath.Join(task.Folder, "bad.input")
@@ -535,7 +537,7 @@ func TestDanmakuValidationRejectsInvalidASSWithoutPartialsAndAllowsNoSubtitle(t 
 }
 
 func TestMergeDanmakuTrailingCorruptionNoFalseSuccess(t *testing.T) {
-	path, _ := filepath.Abs("../../../kamiyadown/bin/ffmpeg.exe")
+	path := resolveTestFFmpeg(t)
 	t.Setenv("KAMIYADOWN_FFMPEG", path)
 
 	root := t.TempDir()
@@ -571,7 +573,7 @@ func TestMergeDanmakuTrailingCorruptionNoFalseSuccess(t *testing.T) {
 }
 
 func TestMergeCancelFailureNoPartialsAndNoOverwrite(t *testing.T) {
-	path, _ := filepath.Abs("../../../kamiyadown/bin/ffmpeg.exe")
+	path := resolveTestFFmpeg(t)
 	t.Setenv("KAMIYADOWN_FFMPEG", path)
 
 	root := t.TempDir()
@@ -674,7 +676,7 @@ func encodeBatchSegReply(id int64, text string) []byte {
 }
 
 func TestConsecutiveBatchTasksNoSubtitleCrossTalk(t *testing.T) {
-	path, _ := filepath.Abs("../../../kamiyadown/bin/ffmpeg.exe")
+	path := resolveTestFFmpeg(t)
 	t.Setenv("KAMIYADOWN_FFMPEG", path)
 
 	videoBytes, err := os.ReadFile("testdata/video.mp4")

@@ -92,9 +92,25 @@ func IsRFC1918(ip net.IP) bool {
 
 // ListPrivateInterfaces enumerates active host IPv4 interfaces limited to RFC1918 addresses plus 127.0.0.1.
 func ListPrivateInterfaces() ([]InterfaceOption, error) {
-	ifaces, err := net.Interfaces()
+	return listPrivateInterfaces(net.Interfaces)
+}
+
+// In restricted containers OS enumeration can be unavailable. Never infer
+// host ownership of a private LAN address; offer only the explicit loopback
+// address and let net.Listen validate it. Public and RFC1918 checks stay closed.
+func loopbackOption() InterfaceOption {
+	return InterfaceOption{
+		Name: "Loopback", IP: "127.0.0.1", Prefix: "127.0.0.1/8", Loopback: true,
+		MACAddress: "未知", NetworkName: "本机回环", ConnectionType: "loopback", LinkSpeedDisplay: "未知",
+	}
+}
+
+func listPrivateInterfaces(enumerate func() ([]net.Interface, error)) ([]InterfaceOption, error) {
+	ifaces, err := enumerate()
 	if err != nil {
-		return nil, err
+		loopback := loopbackOption()
+		loopback.Description = "网卡枚举不可用，仅提供本机回环"
+		return []InterfaceOption{loopback}, nil
 	}
 	seen := map[string]bool{}
 	var out []InterfaceOption
@@ -167,16 +183,7 @@ func ListPrivateInterfaces() ([]InterfaceOption, error) {
 		}
 	}
 	if !seen["127.0.0.1"] {
-		out = append(out, InterfaceOption{
-			Name:             "Loopback",
-			IP:               "127.0.0.1",
-			Prefix:           "127.0.0.1/8",
-			Loopback:         true,
-			MACAddress:       "未知",
-			NetworkName:      "本机回环",
-			ConnectionType:   "loopback",
-			LinkSpeedDisplay: "未知",
-		})
+		out = append(out, loopbackOption())
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Loopback != out[j].Loopback {

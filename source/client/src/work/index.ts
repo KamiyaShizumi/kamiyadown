@@ -1,3 +1,5 @@
+// Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
+
 import van, { State } from 'vanjs-core'
 import { Route, goto, nowHash } from '../router'
 import VideoInfoCard from './view/videoInfoCard'

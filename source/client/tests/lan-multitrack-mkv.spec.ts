@@ -5,9 +5,9 @@ import path from 'node:path'
 import os from 'node:os'
 import { execFileSync } from 'node:child_process'
 
-test('多轨 MKV 端到端 UI + 4 张真实无头验收截图 (desktop / mobile / iPad)', async ({ browser }) => {
+test('多轨 MKV 端到端 UI + 4 张真实无头验收截图 (desktop / mobile / iPad)', async ({ browser }, testInfo) => {
     test.setTimeout(60000)
-    const shotsDir = process.env.KAMIYADOWN_SHOTS_DIR || fs.mkdtempSync(path.join(os.tmpdir(), 'kd-r66-shots-'))
+    const shotsDir = process.env.KAMIYADOWN_SHOTS_DIR || testInfo.outputPath('screenshots')
     const ffmpeg = process.env.KAMIYADOWN_FFMPEG || 'ffmpeg'
     const mgmtBase = process.env.KAMIYADOWN_MGMT_URL || 'http://127.0.0.1:18654'
     const lanBase = process.env.KAMIYADOWN_LAN_URL || 'http://127.0.0.1:18655'

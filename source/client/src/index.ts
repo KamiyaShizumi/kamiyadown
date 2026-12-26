@@ -1,3 +1,5 @@
+// Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
+
 /// <reference types="vite/client" />
 import './theme'
 import van from 'vanjs-core'
@@ -111,6 +113,7 @@ van.add(document.body,
                 Setting(),
                 _Error(),
             ),
+            div({ class: "source-offer-footer" }, a({ href: "/source-offer.html" }, "源码与许可 · AGPL v3")),
         ),
     ),
     ToastRegion(),

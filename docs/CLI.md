@@ -205,7 +205,7 @@ install -m 755 ./kdown-darwin-arm64 "$HOME/.local/bin/kdown"
 "$HOME/.local/bin/kdown" --version
 ```
 
-- **说明**：交叉编译产物供独立 Apple Silicon Mac 或 Linux 环境运行验收；在 Windows 上完成的交叉编译**不等同于** macOS/Linux 真机实测。
+- **验证状态**：冻结 R72 CLI 已在 Windows x64 和独立 Linux x64 环境完成测试。Apple Silicon arm64 已交叉编译，原生 Mac 安装、真实扫码及运行仍待设备验证。构建产物的发布状态以仓库发行说明为准。
 
 ### 自行构建命令
 
@@ -218,3 +218,8 @@ CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o kdown-darwin-arm64 ./cmd/kdow
 # Linux amd64
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o kdown-linux-amd64 ./cmd/kdown
 ```
+
+
+## 对应源码与第三方许可
+
+CLI 正式压缩包随附许可及 SOURCE-OFFER.txt。应从同一发行页取得所列对应源码 ZIP，并核对 SHA256。运行中的 kamiyadown 服务还提供 /source-offer.html（源码与许可）。

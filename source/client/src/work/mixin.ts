@@ -1,3 +1,5 @@
+// Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
+
 import { getFavList, getRedirectedLocation, getSeasonInfo, getVideoInfo } from './data'
 import { WorkRoute } from '.'
 import van from 'vanjs-core'

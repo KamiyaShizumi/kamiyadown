@@ -5,6 +5,7 @@ param(
     [string]$Destination = 'kamiyadown'
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'lib/distribution.ps1')
 $projectRoot = [IO.Path]::GetFullPath((Split-Path $PSScriptRoot -Parent))
 $outputPath = [IO.Path]::GetFullPath((Join-Path $projectRoot $Destination))
 if (-not $outputPath.StartsWith($projectRoot + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
@@ -94,16 +95,16 @@ try {
         New-Item -ItemType Directory -Force -Path (Split-Path $ffmpeg -Parent) | Out-Null
         Copy-Item -LiteralPath $existingFFmpeg -Destination $ffmpeg
     }
-    Copy-Item -LiteralPath (Join-Path $projectRoot 'source/LICENSE') -Destination (Join-Path $outputPath 'LICENSE') -Force
+    Copy-DistributionNotices -Root $projectRoot -Destination $outputPath
     Copy-Item -LiteralPath (Join-Path $projectRoot 'MODIFICATIONS.md') -Destination (Join-Path $outputPath 'MODIFICATIONS.md') -Force
-    if (Test-Path -LiteralPath (Join-Path $projectRoot 'doc/AUDIT_REPORT.md')) {
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'doc/AUDIT_REPORT.md') -Destination (Join-Path $outputPath 'AUDIT_REPORT.md') -Force
+    if (Test-Path -LiteralPath (Join-Path $projectRoot 'docs/development/AUDIT_REPORT.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'docs/development/AUDIT_REPORT.md') -Destination (Join-Path $outputPath 'AUDIT_REPORT.md') -Force
     }
-    if (Test-Path -LiteralPath (Join-Path $projectRoot 'doc/FRONTEND_DESIGN.md')) {
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'doc/FRONTEND_DESIGN.md') -Destination (Join-Path $outputPath 'FRONTEND_DESIGN.md') -Force
+    if (Test-Path -LiteralPath (Join-Path $projectRoot 'docs/design/FRONTEND_DESIGN.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'docs/design/FRONTEND_DESIGN.md') -Destination (Join-Path $outputPath 'FRONTEND_DESIGN.md') -Force
     }
-    if (Test-Path -LiteralPath (Join-Path $projectRoot 'doc/MOTION_DESIGN.md')) {
-        Copy-Item -LiteralPath (Join-Path $projectRoot 'doc/MOTION_DESIGN.md') -Destination (Join-Path $outputPath 'MOTION_DESIGN.md') -Force
+    if (Test-Path -LiteralPath (Join-Path $projectRoot 'docs/design/MOTION_DESIGN.md')) {
+        Copy-Item -LiteralPath (Join-Path $projectRoot 'docs/design/MOTION_DESIGN.md') -Destination (Join-Path $outputPath 'MOTION_DESIGN.md') -Force
     }
     Write-Host "构建完成：$outputExe"
     Write-Host '现有 data.db 和 download 文件夹已保留。'

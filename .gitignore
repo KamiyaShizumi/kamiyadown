@@ -28,3 +28,14 @@
 *.zip
 .env
 .env.*
+
+# Keep credential exports, keys, and ad-hoc capture files out of source commits.
+*.pem
+*.p12
+*.pfx
+*.key
+*.har
+.DS_Store
+/source/server/cmd/kdown/kdown
+/source/server/kdown
+/source/server/kdown-*

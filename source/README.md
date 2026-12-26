@@ -1,3 +1,5 @@
+> Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
+
 本地增强版的使用、构建和验证说明见上一级目录的 README.md。以下保留上游原始文档。
 
 # Bilidown
@@ -129,6 +131,8 @@ go build && ./bilidown
 -   [skip2/go-qrcode](https://github.com/skip2/go-qrcode) - 生成 QR 码的 Go 语言库，简单易用
 
 ## 软件界面
+
+> 原上游历史界面截图（来源见上游署名）。
 
 ![](./docs/2024-11-05_090604.png)
 

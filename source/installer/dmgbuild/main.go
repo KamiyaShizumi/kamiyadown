@@ -4,11 +4,16 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime"
 
 	dmg "github.com/jetbrains/go-dmg-writer"
 )
 
 func main() {
+	if runtime.GOOS == "windows" {
+		fmt.Fprintln(os.Stderr, "DMG finalization requires a POSIX host with real executable permissions.")
+		os.Exit(1)
+	}
 	src := flag.String("src", "", "source directory")
 	out := flag.String("out", "", "output dmg path")
 	vol := flag.String("vol", "kamiyadown Setup", "volume name")

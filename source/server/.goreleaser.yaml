@@ -1,3 +1,5 @@
+# Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
+
 # This is an example .goreleaser.yml file with some sensible defaults.
 # Make sure to check the documentation at https://goreleaser.com
 
@@ -7,6 +9,10 @@
 # vim: set ts=2 sw=2 tw=0 fo=cnqoj
 
 version: 2
+
+# Legacy local-build configuration; official release must use the checked source-offer pipeline.
+release:
+    disable: true
 
 before:
     hooks:
@@ -60,9 +66,16 @@ archives:
           - goos: windows
             format: zip
       files:
+          - src: ../../LICENSE
+            strip_parent: true
+          - src: ../LICENSE
+            dst: upstream
+            strip_parent: true
+          - src: ../../UPSTREAM.md
+            strip_parent: true
+          - src: ../../THIRD-PARTY-NOTICES.md
+            strip_parent: true
           - static/**
-          - >-
-              {{- if eq .Os "windows" }}bin/ffmpeg.exe{{- end }}
 changelog:
     sort: asc
     filters:

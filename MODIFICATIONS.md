@@ -14,22 +14,22 @@
 
 ## 测试和依赖
 
-将依赖真实账号、扫码及固定机器路径的旧测试替换为隔离测试，补充 HTTP、下载速度、并发、数据库、媒体和浏览器回归检查。升级 Vite 与 golang.org/x/sys，修复扫描发现的已知漏洞。完整结果见 `doc/AUDIT_REPORT.md`。
+将依赖真实账号、扫码及固定机器路径的旧测试替换为隔离测试，补充 HTTP、下载速度、并发、数据库、媒体和浏览器回归检查。升级 Vite 与 golang.org/x/sys，修复扫描发现的已知漏洞。完整结果见 `docs/development/AUDIT_REPORT.md`。
 
 原有 SQLite 数据结构、下载文件命名与许可证署名保持兼容。播放器图标沿用 Plyr 的 MIT 许可资源。原版许可证与署名见 LICENSE，源码恢复记录见 UPSTREAM.md。
 
 ## 前端重新设计
 
-2026-10-22 按 frontend-design 技能全面重新设计前端。采用梅紫配色、等线和 Bahnschrift 字体、顶部导航与手机底部导航。重新组织链接输入、封面信息、分集、下载速度、登录、设置、下载选项、播放器与确认反馈。移除 Bootstrap 全局 CSS 和布局工具类，保留对话框行为。完善错误页重新连接、播放器媒体释放、中文播放控件和键盘焦点返回。设计依据与最新验证记录见 `doc/FRONTEND_DESIGN.md`。
+2026-10-22 按 frontend-design 技能全面重新设计前端。采用梅紫配色、等线和 Bahnschrift 字体、顶部导航与手机底部导航。重新组织链接输入、封面信息、分集、下载速度、登录、设置、下载选项、播放器与确认反馈。移除 Bootstrap 全局 CSS 和布局工具类，保留对话框行为。完善错误页重新连接、播放器媒体释放、中文播放控件和键盘焦点返回。设计依据与最新验证记录见 `docs/design/FRONTEND_DESIGN.md`。
 
 ## UX 与动画
 
-2026-10-23 按 frontend-design 技能与 Apple HIG Motion 优化动效。页面整体淡入、下载结果出现、按钮按压、选中状态、弹窗与提示采用统一节奏。弹窗开关支持中断；关闭时保留键盘焦点返回，切页时清除遮罩。下载进度在真实采样值之间平滑变化，阶段切换直接重置，速度数值保持真实采样。筛选与搜索保留已加载的任务元素，减少列表重建和焦点变化。系统开启减少动态效果时立即停止自定义动画，取消重复旋转与位移。具体设计与验证见 `doc/MOTION_DESIGN.md`。
+2026-10-23 按 frontend-design 技能与 Apple HIG Motion 优化动效。页面整体淡入、下载结果出现、按钮按压、选中状态、弹窗与提示采用统一节奏。弹窗开关支持中断；关闭时保留键盘焦点返回，切页时清除遮罩。下载进度在真实采样值之间平滑变化，阶段切换直接重置，速度数值保持真实采样。筛选与搜索保留已加载的任务元素，减少列表重建和焦点变化。系统开启减少动态效果时立即停止自定义动画，取消重复旋转与位移。具体设计与验证见 `docs/design/MOTION_DESIGN.md`。
 
 
 ## 软件图标
 
-2026-10-23 重新设计软件图标，以播放三角融入下载箭头，采用梅紫与白色。统一网页品牌、浏览器标签图标、托盘图标，并首次在 Windows EXE 中嵌入完整多尺寸图标。矢量源文件、1024 像素 PNG、ICO、导出与校验脚本均保留。见 `doc/ICON_DESIGN.md`。
+2026-10-23 重新设计软件图标，以播放三角融入下载箭头，采用梅紫与白色。统一网页品牌、浏览器标签图标、托盘图标，并首次在 Windows EXE 中嵌入完整多尺寸图标。矢量源文件、1024 像素 PNG、ICO、导出与校验脚本均保留。见 `docs/design/ICON_DESIGN.md`。
 
 ## 全规格流媒体、并发加速与详细进度（2026-11-26）
 
@@ -40,8 +40,8 @@
 
 ## 字体排版、署名与「银盘刻录机」美术资源及双平台安装包（2026-12-01）
 
-- **字体排版与软件署名**：全局字体栈升级为 `Noto Sans SC` + `Segoe UI` + `Cascadia Mono`，启用抗锯齿、字距微调与等宽数字；软件署名统一更新为 `KamiyaShizumi`（涵盖设置页、系统托盘、Windows `VERSIONINFO` 及 macOS `Info.plist` / `LaunchAgent`），并在 `doc/COMMON-TEXTS.md` 汇总全部通用文案供审计。
-- **「银盘刻录机」美术资源接入**：接入 Codex 提供的千禧年拟物风格 B「银盘刻录机」图标与空状态插画（`source/branding/app-icon.svg`、1024px `app-icon.png`、9 档位 `favicon.ico`、macOS `AppIcon.icns` 及 `empty-parse.svg` / `empty-download.svg`），详见 `doc/ART-HANDOFF.md`。
+- **字体排版与软件署名**：全局字体栈升级为 `Noto Sans SC` + `Segoe UI` + `Cascadia Mono`，启用抗锯齿、字距微调与等宽数字；软件署名统一更新为 `KamiyaShizumi`（涵盖设置页、系统托盘、Windows `VERSIONINFO` 及 macOS `Info.plist` / `LaunchAgent`），并在 `docs/design/COMMON-TEXTS.md` 汇总全部通用文案供审计。
+- **「银盘刻录机」美术资源接入**：接入 Codex 提供的千禧年拟物风格 B「银盘刻录机」图标与空状态插画（`source/branding/app-icon.svg`、1024px `app-icon.png`、9 档位 `favicon.ico`、macOS `AppIcon.icns` 及 `empty-parse.svg` / `empty-download.svg`），详见 `docs/design/ART-HANDOFF.md`。
 - **双平台纯英文 Setup 安装包**：提供 `Release/Bilidown-Setup-win-x64.exe`（Windows 原生 GUI 安装包，支持自动解压、桌面快捷方式与默认开机自启）与 `Release/Bilidown-Setup-macos.dmg`（macOS Universal Mach-O 镜像），安装文件名与内部路径均保持纯 ASCII 字符。
 
 ## 统一更名为 kamiyadown 与规范化版本发布（v2.2.0，2026-12-01）
@@ -54,3 +54,10 @@
 - **纯 Go 原生弹幕拉取与 ASS 转换引擎（`source/server/danmaku/`）**：基于 B 站 Protobuf 接口（`x/v2/dm/web/view` + 并发 `seg.so` 分段 + `specialDms` `.bin` 专包）全量拉取并按 `dmid` 去重，完整支持普通滚动/顶部/底部/逆向弹幕、**Mode 7 高级定位与 SVG 路径动画弹幕**及 **Mode 9 BAS 脚本弹幕**（`def text` / `def path` / `set` 时间轴）。
 - **无损软封装与外挂兼容**：下载选项新增「包含弹幕」开关；「自动适配」或 MKV 容器自动将 ASS 无损内嵌为默认字幕轨（`title=danmaku`、`language=chi`、`disposition=default`），保持单文件整洁；手动选择 MP4 时生成同名外挂 `.ass` 字幕（删除任务时联动清理）。
 - **设置项、实时进度与播放器联动**：设置页新增「弹幕」分组（不透明度、显示区域、字号缩放、防重叠策略）；任务详情抽屉新增「弹幕轨」实时进度与高级弹幕统计；网页播放器支持本地播放器提示及 `/api/downloadDanmaku` 一键导出 `.ass`。
+
+## 局域网工作台、界面重构与 kdown（R70–R72 开发候选）
+
+- 当前后端默认仅绑定本机；局域网交付须显式启用，支持主机暂存、直传及主机本地保存，并按会话隔离任务。登录自启默认关闭（与部分历史构建的设置不同）。
+- R71 更新桌面与移动端信息架构、导航、规格选择、队列及局域网页面。
+- R72 增加独立 Go CLI `kdown`，共享现有后端、登录态与任务：交互式终端二维码、规格探测与预检、严格 JSON/JSONL、批量和精确任务 ID 跟踪、用户级 CLI 安装。命令及验证边界见 [docs/CLI.md](docs/CLI.md)。
+- 公开准备候选统一文档目录、补充发行和安装说明、明确保留 AGPL 与上游 Apache 许可；发行脚本采用隔离 staging，加入独立 CLI 打包。此记录不代表已经发布或改变仓库可见性。

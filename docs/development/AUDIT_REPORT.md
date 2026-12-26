@@ -1,6 +1,6 @@
 # Bilidown 审计与验证记录
 
-后续前端重构的设计见 [FRONTEND_DESIGN.md](FRONTEND_DESIGN.md)，最新 UX、动效与验证记录见 [MOTION_DESIGN.md](MOTION_DESIGN.md)。本文件保留此前代码效率与下载功能审计记录。
+后续前端重构的设计见 [FRONTEND_DESIGN.md](../design/FRONTEND_DESIGN.md)，最新 UX、动效与验证记录见 [MOTION_DESIGN.md](../design/MOTION_DESIGN.md)。本文件保留此前代码效率与下载功能审计记录。
 
 日期：2026-10-22。范围：当前工作区的前后端源码、Windows 发行包、随包 FFmpeg、依赖和测试。源码基于上游提交 feeba0d1aa0e831bdb31d9ae6f201e5117e4e657。
 
@@ -64,7 +64,7 @@ Go 单元测试语句覆盖率为 41.4%，task 包为 60.4%。覆盖率来自 Go
 
 ## 数据、兼容性与人工检查
 
-工作区既有 `bilidown/data.db` 的 SHA-256 与审计前一致，自动测试使用隔离目录。审计前源码快照位于 `.backups/audit-20261022-before/source.zip`，历次程序和静态资源备份位于 `.backups/bilidown-*`。源码差异见 [.validation/source-diff.patch](../.validation/source-diff.patch)，交付文件校验与各项结果汇总见 [.validation/release-verification.json](../.validation/release-verification.json)。
+工作区既有 `bilidown/data.db` 的 SHA-256 与审计前一致，自动测试使用隔离目录。审计前源码快照位于 `.backups/audit-20261022-before/source.zip`，历次程序和静态资源备份位于 `.backups/bilidown-*`。源码差异见 `.validation/source-diff.patch`（本地生成，不纳入版本控制），交付文件校验与各项结果汇总见 `.validation/release-verification.json`（本地生成，不纳入版本控制）。
 
 文件访问接口现在使用 `/api/downloadVideo?id=记录编号` 和 `/api/showFile?id=记录编号`。自行编写的旧版路径参数调用需要相应更新。构建要求更新为 Go 1.25 及以上。默认只允许本机访问，需要局域网访问时显式设置 `--host 0.0.0.0`。
 

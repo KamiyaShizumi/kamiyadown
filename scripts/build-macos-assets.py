@@ -2,8 +2,11 @@
 from pathlib import Path
 import argparse
 import io
+import json
+import hashlib
 import shutil
 import struct
+import zipfile
 
 try:
     from PIL import Image
@@ -131,7 +134,6 @@ pkill -f "kamiyadown.app/Contents/MacOS/kamiyadown" >/dev/null 2>&1 || true
 rm -rf "$DEST_APP"
 ditto "$SRC_APP" "$DEST_APP"
 chmod +x "$DEST_APP/Contents/MacOS/kamiyadown"
-xattr -dr com.apple.quarantine "$DEST_APP" >/dev/null 2>&1 || true
 
 # 1. Create Desktop shortcut
 ln -sfn "$DEST_APP" "$HOME/Desktop/kamiyadown.app"
@@ -168,6 +170,9 @@ README_TXT_TEMPLATE = """kamiyadown v{version} Setup (macOS Universal) - KamiyaS
    - If FFmpeg is not installed yet, run: brew install ffmpeg
 
 3. To uninstall, double-click "Uninstall kamiyadown.command".
+
+4. Review LICENSE, LICENSE-UPSTREAM, UPSTREAM.md and THIRD-PARTY-NOTICES.md.
+   macOS signing and notarization must be verified before public binary distribution.
 """
 
 
@@ -176,13 +181,14 @@ def main() -> None:
     parser.add_argument("--arm64", required=True)
     parser.add_argument("--amd64", required=True)
     parser.add_argument("--stage", required=True)
+    parser.add_argument("--source-offer", help="Reviewed corresponding-source ZIP for public distribution")
     parser.add_argument("--version", default="2.3.0")
     args = parser.parse_args()
 
     root = Path(__file__).resolve().parent.parent
     stage = Path(args.stage)
     if stage.exists():
-        shutil.rmtree(stage)
+        raise FileExistsError(f"Refusing to overwrite existing staging directory: {stage}")
 
     # kamiyadown.app
     app_contents = stage / "kamiyadown.app" / "Contents"
@@ -195,11 +201,41 @@ def main() -> None:
     icns_path = app_res / "AppIcon.icns"
     build_icns(root / "source" / "branding" / "app-icon.png", icns_path)
     build_universal_macho(Path(args.arm64), Path(args.amd64), app_macos / "kamiyadown")
+    (app_macos / "kamiyadown").chmod(0o755)
     shutil.copytree(root / "source" / "server" / "static", app_macos / "static")
-    for doc in ["source/LICENSE", "MODIFICATIONS.md", "README.md"]:
+    if args.source_offer:
+        offer = Path(args.source_offer)
+        if not offer.is_file():
+            raise FileNotFoundError(offer)
+        shutil.copy2(offer, app_macos / "static" / "corresponding-source.zip")
+        with zipfile.ZipFile(offer) as source_zip:
+            source_manifest = json.loads(source_zip.read("SOURCE-MANIFEST.json"))
+        h = hashlib.sha256()
+        with offer.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                h.update(chunk)
+        source_note = f"Corresponding source: corresponding-source.zip\nSHA256: {h.hexdigest()}\nGit tree: {source_manifest['project_git_tree']}\n"
+        (app_macos / "static" / "SOURCE-OFFER.txt").write_text(source_note, encoding="utf8")
+        (stage / "SOURCE-OFFER.txt").write_text(source_note, encoding="utf8")
+
+
+    manifest = json.loads((root / "scripts" / "distribution-notices.json").read_text(encoding="utf-8"))
+    for name, relative in manifest["files"].items():
+        if Path(name).name != name:
+            raise ValueError("Invalid distribution notice filename")
+        source = root / relative
+        if not source.is_file():
+            raise FileNotFoundError(source)
+        shutil.copy2(source, app_res / name)
+        shutil.copy2(source, stage / name)
+    shutil.copytree(root / "third_party", app_res / "third_party")
+    shutil.copytree(root / "third_party", stage / "third_party")
+    for doc in ["MODIFICATIONS.md"]:
         src_doc = root / doc
         if src_doc.exists():
             shutil.copy2(src_doc, app_macos / src_doc.name)
+
+    shutil.copy2(root / "docs" / "INSTALLATION.md", app_res / "README.md")
 
     # Install kamiyadown.app (all ASCII paths)
     inst_contents = stage / "Install kamiyadown.app" / "Contents"
@@ -212,6 +248,8 @@ def main() -> None:
     (inst_macos / "install-kamiyadown").write_bytes(INSTALL_SCRIPT.replace("\r\n", "\n").encode("utf-8"))
 
     (stage / "Uninstall kamiyadown.command").write_bytes(UNINSTALL_SCRIPT.replace("\r\n", "\n").encode("utf-8"))
+    (inst_macos / "install-kamiyadown").chmod(0o755)
+    (stage / "Uninstall kamiyadown.command").chmod(0o755)
     (stage / "README-macOS.txt").write_text(README_TXT_TEMPLATE.format(version=args.version), encoding="utf-8")
     print(f"Prepared ASCII-clean macOS staging tree at {stage}")
 

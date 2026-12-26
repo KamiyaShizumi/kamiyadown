@@ -256,7 +256,7 @@ func runUninstall(opts installOptions) error {
 		}
 		_ = registry.DeleteKey(registry.CURRENT_USER, uninstRegKey)
 	}
-	for _, rel := range []string{"kamiyadown.exe", "static", "bin", "LICENSE", "MODIFICATIONS.md", "README.md", "AUDIT_REPORT.md", "FRONTEND_DESIGN.md", "MOTION_DESIGN.md"} {
+	for _, rel := range []string{"kamiyadown.exe", "kdown.exe", "static", "bin", "LICENSE", "LICENSE-UPSTREAM", "UPSTREAM.md", "THIRD-PARTY-NOTICES.md", "UPSTREAM-MODIFICATIONS.md", "third_party", "SOURCE-OFFER.txt", "MODIFICATIONS.md", "README.md", "CLI.md", "HOST_SERVICE.md", "AUDIT_REPORT.md", "FRONTEND_DESIGN.md", "MOTION_DESIGN.md"} {
 		_ = os.RemoveAll(filepath.Join(installDir, rel))
 	}
 	return nil
