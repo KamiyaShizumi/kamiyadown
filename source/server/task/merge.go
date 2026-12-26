@@ -200,6 +200,7 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 		if startErr := command.Start(); startErr != nil {
 			return startErr
 		}
+		qaOnMergeFFmpegStarted(t.ID, command.Process.Pid, tempPath, output)
 		scanner := bufio.NewScanner(stdout)
 		var lastSpeed, lastOutTime string
 		var lastReport time.Time
@@ -250,7 +251,10 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 			}
 			tempPath = fbTmp.Name()
 			fbTmp.Close()
-			tempToken, _ = service.RegisterTempFile(t.ID, "merge_temp", tempPath)
+			tempToken, regErr = service.RegisterTempFile(t.ID, "merge_temp", tempPath)
+			if regErr != nil {
+				tempToken = ""
+			}
 			if err = runFFmpegMux(tempPath, 0); err != nil {
 				return err
 			}
@@ -259,6 +263,7 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 		}
 	}
 	runBeforeMergePromoteHook(output)
+	qaOnMergeBeforePromote(t.ID, tempPath, output)
 	if ctxErr := t.context().Err(); ctxErr != nil {
 		return ctxErr
 	}
