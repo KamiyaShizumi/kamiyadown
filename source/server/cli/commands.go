@@ -12,6 +12,7 @@ import (
 	"kamiyadown/bilibili"
 	"kamiyadown/common"
 	"kamiyadown/task"
+	"kamiyadown/util"
 	"net/url"
 	"os"
 	"os/signal"
@@ -293,6 +294,12 @@ func mapErr(command string, err error) Envelope {
 	var existsErr *FileExistsError
 	if errors.As(err, &existsErr) {
 		return NewErrorEnvelope(command, ExitError, "FILE_EXISTS", existsErr.Error(), "目标文件已存在并已保留；如需覆盖请显式传入 --overwrite", nil)
+	}
+	if errors.Is(err, util.ErrAtomicNoOverwriteUnsupported) {
+		return NewErrorEnvelope(command, ExitError, "ATOMIC_COMMIT_UNSUPPORTED", err.Error(), "当前文件系统不支持原子无覆盖提交，已保留目标路径未改动", nil)
+	}
+	if errors.Is(err, util.ErrUnsafeDestination) {
+		return NewErrorEnvelope(command, ExitError, "UNSAFE_DESTINATION", err.Error(), "请指定常规文件路径，不要指向目录、符号链接/重解析点或系统保留设备", nil)
 	}
 	var incompatErr *IncompatibleBackendError
 	if errors.As(err, &incompatErr) {
@@ -1936,6 +1943,9 @@ func (r *Runner) cmdQueueExportCSV(ctx context.Context, args []string) Envelope 
 		return mapErr("queue export-csv", err)
 	}
 	if err := f.Close(); err != nil {
+		return mapErr("queue export-csv", err)
+	}
+	if err := ctx.Err(); err != nil {
 		return mapErr("queue export-csv", err)
 	}
 	if err := CommitTempFile(tmpPath, *outPath, *overwrite); err != nil {

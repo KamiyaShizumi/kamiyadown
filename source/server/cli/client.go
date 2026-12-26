@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"kamiyadown/service"
+	"kamiyadown/util"
 )
 
 type APIResponse struct {
@@ -334,26 +335,31 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, query url.Valu
 	return &api, nil
 }
 
-// ValidateFileDestination verifies before downloading or exporting that an existing file
-// will not be clobbered unless overwrite is explicitly requested.
+var commitNoOverwriteMove = util.MoveFileNoOverwrite
+
+// ValidateFileDestination verifies before downloading or exporting that outPath is safe
+// and will not clobber an existing file unless overwrite is explicitly requested.
 func ValidateFileDestination(outPath string, overwrite bool) error {
-	if strings.TrimSpace(outPath) == "" {
-		return errors.New("输出文件路径不能为空")
-	}
-	if overwrite {
-		return nil
-	}
-	if _, err := os.Lstat(outPath); err == nil {
-		return &FileExistsError{Path: outPath}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	if err := util.ValidateDestinationPath(outPath, overwrite); err != nil {
+		if errors.Is(err, util.ErrAtomicTargetExists) {
+			return &FileExistsError{Path: outPath}
+		}
 		return err
 	}
 	return nil
 }
 
-// CommitTempFile atomically commits tmpPath to outPath.
-// When overwrite is false it avoids clobbering any existing file created concurrently.
-func CommitTempFile(tmpPath, outPath string, overwrite bool) error {
+func commitTempFileWithMove(tmpPath, outPath string, overwrite bool, moveFn func(src, dst string) error) error {
+	if strings.TrimSpace(tmpPath) == "" {
+		return errors.New("临时文件路径不能为空")
+	}
+	if filepath.Clean(tmpPath) == filepath.Clean(outPath) {
+		return errors.New("临时文件路径与目标路径相同")
+	}
+	if err := ValidateFileDestination(outPath, overwrite); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
 	if overwrite {
 		if err := os.Rename(tmpPath, outPath); err != nil {
 			_ = os.Remove(tmpPath)
@@ -361,22 +367,23 @@ func CommitTempFile(tmpPath, outPath string, overwrite bool) error {
 		}
 		return nil
 	}
-	if err := os.Link(tmpPath, outPath); err == nil {
-		_ = os.Remove(tmpPath)
-		return nil
-	} else if errors.Is(err, os.ErrExist) {
-		_ = os.Remove(tmpPath)
-		return &FileExistsError{Path: outPath}
+	if moveFn == nil {
+		moveFn = util.MoveFileNoOverwrite
 	}
-	if _, statErr := os.Lstat(outPath); statErr == nil {
+	if err := moveFn(tmpPath, outPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return &FileExistsError{Path: outPath}
-	}
-	if err := os.Rename(tmpPath, outPath); err != nil {
-		_ = os.Remove(tmpPath)
+		if errors.Is(err, util.ErrAtomicTargetExists) || errors.Is(err, os.ErrExist) {
+			return &FileExistsError{Path: outPath}
+		}
 		return err
 	}
 	return nil
+}
+
+// CommitTempFile atomically commits tmpPath to outPath using the shared fail-closed
+// native no-replace primitive (no Lstat+Rename TOCTOU or copy-to-existing fallback).
+func CommitTempFile(tmpPath, outPath string, overwrite bool) error {
+	return commitTempFileWithMove(tmpPath, outPath, overwrite, commitNoOverwriteMove)
 }
 
 type prefixSniffWriter struct {
@@ -532,6 +539,9 @@ func (c *Client) DownloadToFile(ctx context.Context, path string, query url.Valu
 		return 0, err
 	}
 	if err := f.Close(); err != nil {
+		return 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
 	if err := CommitTempFile(tmpPath, outPath, opts.Overwrite); err != nil {

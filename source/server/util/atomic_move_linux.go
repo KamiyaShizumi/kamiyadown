@@ -1,7 +1,7 @@
 //go:build linux
 
 // SPDX-License-Identifier: AGPL-3.0-only
-package task
+package util
 
 import (
 	"errors"
@@ -10,10 +10,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var errDestExists = os.ErrExist
-
 func moveFileNoOverwrite(src, dst string) error {
-	return moveNoOverwriteWithOps(
+	return MoveNoOverwriteWithOps(
 		src,
 		dst,
 		func(s, d string) error {
@@ -31,4 +29,8 @@ func moveFileNoOverwrite(src, dst string) error {
 			return errors.Is(err, os.ErrExist) || errors.Is(err, unix.EEXIST)
 		},
 	)
+}
+
+func isSymlinkOrReparse(_ string, info os.FileInfo) bool {
+	return info != nil && info.Mode()&os.ModeSymlink != 0
 }

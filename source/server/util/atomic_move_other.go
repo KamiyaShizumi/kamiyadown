@@ -1,7 +1,7 @@
 //go:build !windows && !linux && !darwin
 
 // SPDX-License-Identifier: AGPL-3.0-only
-package task
+package util
 
 import (
 	"errors"
@@ -9,10 +9,8 @@ import (
 	"syscall"
 )
 
-var errDestExists = os.ErrExist
-
 func moveFileNoOverwrite(src, dst string) error {
-	return moveNoOverwriteWithOps(
+	return MoveNoOverwriteWithOps(
 		src,
 		dst,
 		nil,
@@ -26,4 +24,8 @@ func moveFileNoOverwrite(src, dst string) error {
 			return errors.Is(err, os.ErrExist) || errors.Is(err, syscall.EEXIST)
 		},
 	)
+}
+
+func isSymlinkOrReparse(_ string, info os.FileInfo) bool {
+	return info != nil && info.Mode()&os.ModeSymlink != 0
 }
