@@ -285,18 +285,24 @@ func (r *sizeLimitedReader) Read(p []byte) (int, error) {
 
 // hasExtraByte probes at most 1 extra byte beyond a bounded LimitReader to detect
 // servers that send more bytes than their declared Content-Range length.
-func hasExtraByte(r io.Reader) bool {
+// It strictly distinguishes normal io.EOF from non-EOF errors (e.g. context.Canceled,
+// context.DeadlineExceeded, io.ErrUnexpectedEOF, or network reset) so an interrupted
+// or unterminated response is never mistaken for a clean end-of-body.
+func hasExtraByte(r io.Reader) (bool, error) {
 	if r == nil {
-		return false
+		return false, nil
 	}
 	var b [1]byte
 	for {
 		n, err := r.Read(b[:])
 		if n > 0 {
-			return true
+			return true, nil
+		}
+		if errors.Is(err, io.EOF) {
+			return false, nil
 		}
 		if err != nil {
-			return false
+			return false, err
 		}
 	}
 }
@@ -738,12 +744,19 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		downloaded.Add(n)
 	}, idleGuard.Touch)
 	extraProbeByte := false
+	var extraProbeErr error
 	if err == nil && firstChunkBytes == expectedFirst {
-		extraProbeByte = hasExtraByte(response.Body)
+		extraProbeByte, extraProbeErr = hasExtraByte(response.Body)
 	}
 	releaseInitial()
 	if err != nil {
 		return err
+	}
+	if extraProbeErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("下载首段响应未正常结束: %w", extraProbeErr)
 	}
 	if extraProbeByte {
 		return fmt.Errorf("下载首段超出声明范围（预期 %d 字节），已中止并发分段下载", expectedFirst)
@@ -754,10 +767,19 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 
 	// If the entire file fit into the probe response, finish immediately.
 	if end+1 >= total {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := t.context().Err(); err != nil {
+			return err
+		}
 		if err = file.Close(); err != nil {
 			return err
 		}
 		if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
+			return err
+		}
+		if err := t.context().Err(); err != nil {
 			return err
 		}
 		if err = os.Rename(temporary, fragment); err != nil {
@@ -877,11 +899,18 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		}()
 	}
 	wg.Wait()
+	preCancelCtxErr := ctx.Err()
 	cancel()
 	<-samplerDone
 
 	if firstErr != nil {
 		return firstErr
+	}
+	if preCancelCtxErr != nil {
+		return preCancelCtxErr
+	}
+	if err := t.context().Err(); err != nil {
+		return err
 	}
 	if downloaded.Load() != total {
 		return fmt.Errorf("下载内容不完整：收到 %d 字节，预期 %d 字节", downloaded.Load(), total)
@@ -890,6 +919,9 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		return err
 	}
 	if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
+		return err
+	}
+	if err := t.context().Err(); err != nil {
 		return err
 	}
 	if err = os.Rename(temporary, fragment); err != nil {
@@ -1049,8 +1081,9 @@ func downloadChunkWithRetry(
 			downloaded.Add(delta)
 		}, idleGuard.Touch)
 		extraChunkByte := false
+		var extraChunkErr error
 		if writeErr == nil && n == remaining {
-			extraChunkByte = hasExtraByte(resp.Body)
+			extraChunkByte, extraChunkErr = hasExtraByte(resp.Body)
 		}
 		resp.Body.Close()
 		activeAfter := activeInFlight.Add(-1)
@@ -1060,6 +1093,12 @@ func downloadChunkWithRetry(
 		}
 		if extraChunkByte {
 			return fmt.Errorf("分段响应超出声明范围（预期 %d 字节），已中止并发分段下载", remaining)
+		}
+		if extraChunkErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return ctxErr
+			}
+			return fmt.Errorf("分段响应未正常结束: %w", extraChunkErr)
 		}
 		writtenForChunk += n
 		if writeErr == nil && writtenForChunk == expected {
@@ -1336,13 +1375,22 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 			report(baseWritten + cur)
 		})
 		extraSubByte := false
+		var extraSubErr error
 		if expectedSub > 0 && cerr == nil && more == expectedSub {
-			extraSubByte = hasExtraByte(resumeResp.Body)
+			extraSubByte, extraSubErr = hasExtraByte(resumeResp.Body)
 		}
 		resumeResp.Body.Close()
 		release()
 		if extraSubByte {
 			err = fmt.Errorf("单流续传响应超出声明范围（预期 %d 字节）", expectedSub)
+			break
+		}
+		if extraSubErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				err = ctxErr
+			} else {
+				err = fmt.Errorf("单流续传响应未正常结束: %w", extraSubErr)
+			}
 			break
 		}
 		written += more
@@ -1383,10 +1431,19 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 	if written == 0 {
 		return errors.New("下载内容为空")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := t.context().Err(); err != nil {
+		return err
+	}
 	if err = file.Close(); err != nil {
 		return err
 	}
 	if err := checkNoOverwrite(fragment, opts.NoOverwrite); err != nil {
+		return err
+	}
+	if err := t.context().Err(); err != nil {
 		return err
 	}
 	if err = os.Rename(temporary, fragment); err != nil {

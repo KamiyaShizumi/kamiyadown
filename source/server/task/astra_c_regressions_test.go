@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -279,5 +280,226 @@ func TestAstraR73CMergeFallbackTempFileNoLeak(t *testing.T) {
 		if strings.HasPrefix(e.Name(), ".kamiyadown-merge-") {
 			t.Fatalf("leaked fallback merge temp file: %s", e.Name())
 		}
+	}
+}
+
+func TestAstraR73CCancelOnUnterminatedExactProbe(t *testing.T) {
+	resetOriginThrottlesForTest()
+	data := bytes.Repeat([]byte{0x64}, 32768)
+	sent := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"probe-cancel"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+		w.WriteHeader(206)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		_, _ = w.Write(data)
+		fl.Flush()
+		close(sent)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	tk := newTestTask(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.ctx = ctx
+	tk.cancel = cancel
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- DownloadMediaWithOptions(&bilibili.BiliClient{}, []string{srv.URL}, tk, "video", DownloadOptions{Threads: 4})
+	}()
+	select {
+	case <-sent:
+	case <-time.After(time.Second):
+		t.Fatal("server never sent")
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("user cancellation before response EOF was reported successful")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not stop")
+	}
+	if _, e := os.Stat(filepath.Join(tk.Folder, "1.video")); !os.IsNotExist(e) {
+		t.Fatal("canceled probe promoted final file")
+	}
+	entries, e := os.ReadDir(tk.Folder)
+	if e != nil || len(entries) != 0 {
+		t.Fatalf("cancel residues %v %v", entries, e)
+	}
+}
+
+func TestAstraR73CCancelOnUnterminatedChunk206(t *testing.T) {
+	resetOriginThrottlesForTest()
+	const total = 1024 * 1024
+	payload := bytes.Repeat([]byte{0x65}, total)
+	chunkSent := make(chan struct{})
+	var sentOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		s, e, ok := parseRangeHeader(r.Header.Get("Range"), total)
+		if !ok {
+			http.Error(w, "bad", 416)
+			return
+		}
+		slice := payload[s : e+1]
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("ETag", `"chunk-cancel"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, total))
+		if s == 0 {
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
+		// Omit Content-Length to use chunked encoding and hold open without EOF.
+		w.WriteHeader(http.StatusPartialContent)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		_, _ = w.Write(slice)
+		fl.Flush()
+		sentOnce.Do(func() { close(chunkSent) })
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	tk := newTestTask(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.ctx = ctx
+	tk.cancel = cancel
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- DownloadMediaWithOptions(&bilibili.BiliClient{}, []string{srv.URL}, tk, "video", DownloadOptions{Threads: 4})
+	}()
+	select {
+	case <-chunkSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never sent chunk")
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("user cancellation before chunk 206 EOF was reported successful")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not stop chunk download")
+	}
+	if _, e := os.Stat(filepath.Join(tk.Folder, "1.video")); !os.IsNotExist(e) {
+		t.Fatal("canceled chunk 206 promoted final file")
+	}
+	entries, e := os.ReadDir(tk.Folder)
+	if e != nil || len(entries) != 0 {
+		t.Fatalf("cancel residues %v %v", entries, e)
+	}
+}
+
+func TestAstraR73CCancelOnUnterminatedSingleStreamResume206(t *testing.T) {
+	resetOriginThrottlesForTest()
+	const total = 512 * 1024
+	payload := bytes.Repeat([]byte{0x66}, total)
+	resumeSent := make(chan struct{})
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := hits.Add(1)
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.Header().Set("ETag", `"resume-cancel"`)
+		if n == 1 {
+			w.Header().Set("Content-Length", strconv.Itoa(total))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(payload[:256*1024])
+			if hj, ok := w.(http.Hijacker); ok {
+				if conn, _, err := hj.Hijack(); err == nil {
+					_ = conn.Close()
+				}
+			}
+			return
+		}
+		// Omit Content-Length to use chunked encoding and hold open without EOF.
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", 256*1024, total-1, total))
+		w.WriteHeader(http.StatusPartialContent)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		_, _ = w.Write(payload[256*1024:])
+		fl.Flush()
+		close(resumeSent)
+		select {
+		case <-r.Context().Done():
+		case <-time.After(2 * time.Second):
+		}
+	}))
+	defer srv.Close()
+	tk := newTestTask(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	tk.ctx = ctx
+	tk.cancel = cancel
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		done <- DownloadMediaWithOptions(&bilibili.BiliClient{}, []string{srv.URL}, tk, "video", DownloadOptions{Threads: 1})
+	}()
+	select {
+	case <-resumeSent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never sent single-stream resume 206")
+	}
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("user cancellation before single-stream resume 206 EOF was reported successful")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancel did not stop single-stream resume download")
+	}
+	if _, e := os.Stat(filepath.Join(tk.Folder, "1.video")); !os.IsNotExist(e) {
+		t.Fatal("canceled single-stream resume promoted final file")
+	}
+	entries, e := os.ReadDir(tk.Folder)
+	if e != nil || len(entries) != 0 {
+		t.Fatalf("cancel residues %v %v", entries, e)
+	}
+}
+
+func TestAstraR73CNonEOFResetAfterExactProbe206(t *testing.T) {
+	resetOriginThrottlesForTest()
+	data := bytes.Repeat([]byte{0x65}, 32768)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("ETag", `"probe-reset"`)
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(data)-1, len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		fl := w.(http.Flusher)
+		fl.Flush()
+		_, _ = w.Write(data)
+		fl.Flush()
+		// Close raw connection without sending chunked 0\r\n\r\n terminator.
+		if hj, ok := w.(http.Hijacker); ok {
+			if conn, _, err := hj.Hijack(); err == nil {
+				_ = conn.Close()
+			}
+		}
+	}))
+	defer srv.Close()
+	tk := newTestTask(t)
+	err := DownloadMediaWithOptions(&bilibili.BiliClient{}, []string{srv.URL}, tk, "video", DownloadOptions{Threads: 4})
+	if err == nil {
+		t.Fatal("non-EOF reset after exact 206 probe bytes was reported successful")
+	}
+	if _, e := os.Stat(filepath.Join(tk.Folder, "1.video")); !os.IsNotExist(e) {
+		t.Fatal("truncated-terminator probe promoted final file")
+	}
+	entries, e := os.ReadDir(tk.Folder)
+	if e != nil || len(entries) != 0 {
+		t.Fatalf("reset residues %v %v", entries, e)
 	}
 }
