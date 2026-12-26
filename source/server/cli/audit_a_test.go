@@ -112,7 +112,7 @@ func TestAuditA_StrictHealthIdentityRejectsFakeRedirectVersionDataDir(t *testing
 		{
 			name: "matching_identity_accepted",
 			handler: func(w http.ResponseWriter, r *http.Request) {
-				_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","dataDirId":"%s"}}`, common.VersionTag, wantID)))
+				_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":%d,"dataDirId":"%s"}}`, common.VersionTag, service.ProtocolVersion, wantID)))
 			},
 			wantID: wantID,
 			wantOK: true,

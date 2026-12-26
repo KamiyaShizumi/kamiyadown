@@ -2,10 +2,12 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -15,6 +17,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -741,4 +744,154 @@ func TestManagedLoopbackAutoStartAndStop_RealBinary(t *testing.T) {
 		t.Fatalf("managed backend still listening on %s after server stop", baseURL)
 	}
 	t.Logf("PASS TestManagedLoopbackAutoStartAndStop_RealBinary (port=%d)", port)
+}
+
+func TestAuditB_RealBinaryStopLockCleanupAndFakeGuard(t *testing.T) {
+	if os.Getenv("KAMIYADOWN_R72_E2E") != "1" {
+		t.Skip("set KAMIYADOWN_R72_E2E=1 to run real binary Audit B E2E")
+	}
+	serverExe := os.Getenv("KAMIYADOWN_QA_EXE")
+	cliExe := os.Getenv("KAMIYADOWN_CLI_EXE")
+	if serverExe == "" || cliExe == "" {
+		t.Fatal("missing KAMIYADOWN_QA_EXE / KAMIYADOWN_CLI_EXE")
+	}
+
+	runCLI := func(stdin string, args ...string) (string, string, int) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, cliExe, args...)
+		cmd.Env = append(os.Environ(), "KAMIYADOWN_BIN="+serverExe, "KAMIYADOWN_SERVER=")
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		var out, errB bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errB
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				code = ee.ExitCode()
+			} else {
+				code = -1
+			}
+		}
+		return out.String(), errB.String(), code
+	}
+
+	// 1. Managed backend: missing --yes -> exit 3, -- --yes -> rejected, trailing --yes -> exit 0 + lock metadata removed!
+	dataDir := t.TempDir()
+	out, errS, code := runCLI("", "--data-dir", dataDir, "health")
+	if code != 0 || !strings.Contains(out, `"managed":true`) {
+		t.Fatalf("managed health failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	lockMeta := filepath.Join(dataDir, "backend.lock.json")
+	if _, err := os.Stat(lockMeta); err != nil {
+		t.Fatalf("expected backend.lock.json while running: %v", err)
+	}
+
+	out, _, code = runCLI("", "--data-dir", dataDir, "server", "stop")
+	if code != 3 || !strings.Contains(out, `"CONFIRMATION_REQUIRED"`) {
+		t.Fatalf("missing --yes must exit 3: code=%d out=%s", code, out)
+	}
+	out, _, code = runCLI("", "--data-dir", dataDir, "server", "stop", "--", "--yes")
+	if code == 0 {
+		t.Fatalf("server stop -- --yes must not confirm: code=%d out=%s", code, out)
+	}
+
+	out, errS, code = runCLI("", "--data-dir", dataDir, "server", "stop", "--yes")
+	if code != 0 || !strings.Contains(out, `"ok":true`) {
+		t.Fatalf("trailing --yes server stop failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	removed := false
+	for i := 0; i < 40; i++ {
+		if _, err := os.Stat(lockMeta); os.IsNotExist(err) {
+			removed = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !removed {
+		raw, _ := os.ReadFile(lockMeta)
+		t.Fatalf("backend.lock.json remained after server stop --yes: %s", string(raw))
+	}
+
+	// 2. Failed startup with blocked service.mutex MUST preserve unrelated pre-existing backend.lock.json.
+	blockedDir := t.TempDir()
+	_ = os.MkdirAll(filepath.Join(blockedDir, "service.mutex"), 0755)
+	foreignMeta := filepath.Join(blockedDir, "backend.lock.json")
+	const foreignBody = `{"foreign":"do-not-delete"}`
+	_ = os.WriteFile(foreignMeta, []byte(foreignBody), 0600)
+	cmd := exec.Command(serverExe, "--headless", "--data-dir", blockedDir, "--port", "0")
+	if err := cmd.Run(); err == nil {
+		t.Fatalf("expected blocked mutex startup to exit non-zero")
+	}
+	gotForeign, err := os.ReadFile(foreignMeta)
+	if err != nil || string(gotForeign) != foreignBody {
+		t.Fatalf("failed startup modified/deleted unrelated backend.lock.json: err=%v body=%q", err, string(gotForeign))
+	}
+
+	// 3. Real kdown.exe against unrelated local server: zero POST /api/quit across all paths.
+	var mu sync.Mutex
+	var recorded []string
+	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		recorded = append(recorded, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/health" {
+			_, _ = w.Write([]byte(`{"success":true,"data":{"ok":true,"app":"unrelated-service","version":"0"}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"message":"should-never-hit"}`))
+	}))
+	defer fake.Close()
+
+	fakePort := fake.Listener.Addr().(*net.TCPAddr).Port
+	fakeDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(fakeDir, "service-config.json"), []byte(fmt.Sprintf(`{"port":%d}`, fakePort)), 0600)
+
+	checkFake := func(label, stdin string, args ...string) {
+		t.Helper()
+		mu.Lock()
+		recorded = nil
+		mu.Unlock()
+		o, e, c := runCLI(stdin, args...)
+		mu.Lock()
+		reqs := append([]string(nil), recorded...)
+		mu.Unlock()
+		for _, r := range reqs {
+			if r != "GET /api/health" {
+				t.Fatalf("%s leaked %q to unrelated server (reqs=%v out=%s err=%s)", label, r, reqs, o, e)
+			}
+		}
+		if label != "session" && (c != 4 || !strings.Contains(o, `"INCOMPATIBLE_BACKEND"`)) {
+			t.Fatalf("%s expected exit 4 INCOMPATIBLE_BACKEND: code=%d out=%s err=%s", label, c, o, e)
+		}
+	}
+
+	checkFake("health", "", "--server", fake.URL, "health")
+	checkFake("session", "{\"id\":1,\"command\":\"health\"}\n{\"id\":2,\"command\":\"server stop\",\"args\":[\"--yes\"]}\n{\"id\":3,\"command\":\"exit\"}\n", "--server", fake.URL, "session")
+	checkFake("data-dir-global-yes-stop", "", "--data-dir", fakeDir, "--yes", "server", "stop")
+	checkFake("data-dir-trailing-yes-stop", "", "--data-dir", fakeDir, "server", "stop", "--yes")
+	checkFake("data-dir-no-autostart-health", "", "--data-dir", fakeDir, "--no-autostart", "health")
+	checkFake("data-dir-status", "", "--data-dir", fakeDir, "server", "status")
+
+	// version / --help must send ZERO HTTP requests.
+	mu.Lock()
+	recorded = nil
+	mu.Unlock()
+	if _, _, c := runCLI("", "--server", fake.URL, "version"); c != 0 {
+		t.Fatalf("version exit=%d", c)
+	}
+	if _, _, c := runCLI("", "--server", fake.URL, "--help"); c != 0 {
+		t.Fatalf("--help exit=%d", c)
+	}
+	mu.Lock()
+	if len(recorded) != 0 {
+		t.Fatalf("version/--help made unexpected HTTP requests: %v", recorded)
+	}
+	mu.Unlock()
+	t.Logf("PASS TestAuditB_RealBinaryStopLockCleanupAndFakeGuard")
 }

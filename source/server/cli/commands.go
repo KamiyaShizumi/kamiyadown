@@ -11,7 +11,6 @@ import (
 	"io"
 	"kamiyadown/bilibili"
 	"kamiyadown/common"
-	"kamiyadown/service"
 	"kamiyadown/task"
 	"net/url"
 	"os"
@@ -128,6 +127,16 @@ func Run(args []string, env Env) int {
 		return e.ExitCode
 	}
 
+	if rest[0] == "version" && len(rest) == 1 {
+		_ = WriteEnvelope(env.Stdout, NewOKEnvelope("version", map[string]any{
+			"name":           "kdown",
+			"version":        CLIVersion,
+			"schema_version": SchemaVersion,
+			"author":         common.Author,
+		}), gf.Pretty)
+		return ExitOK
+	}
+
 	explicitServer := gf.Server != "" || strings.TrimSpace(os.Getenv("KAMIYADOWN_SERVER")) != ""
 	serverURL := gf.Server
 	if serverURL == "" {
@@ -138,6 +147,7 @@ func Run(args []string, env Env) int {
 		_ = WriteEnvelope(env.Stdout, NewErrorEnvelope(rest[0], ExitUsage, "INVALID_SERVER", err.Error(), "", nil), gf.Pretty)
 		return ExitUsage
 	}
+	client.ExpectedDataDirID = ResolveExpectedDataDirID(explicitServer, gf.DataDir)
 
 	r := &Runner{env: env, global: gf, client: client}
 
@@ -152,6 +162,7 @@ func Run(args []string, env Env) int {
 	}
 
 	// Auto-start a managed loopback backend only in default local mode (no explicit --server).
+	// Strict identity verification runs on every API call inside Client.DoJSON / DownloadToFile.
 	skipBootstrap := explicitServer || rest[0] == "version" || rest[0] == "help" ||
 		(rest[0] == "server" && len(rest) > 1 && (rest[1] == "status" || rest[1] == "stop" || rest[1] == "quit"))
 	if !skipBootstrap && !gf.NoAutostart {
@@ -162,22 +173,12 @@ func Run(args []string, env Env) int {
 				_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
 				return e.ExitCode
 			}
-			// Do not fail pure session/interactive startup if backend is explicitly down; individual calls report accurately.
+			// Do not fail pure session startup if backend is explicitly down; individual calls report accurately.
 			if rest[0] != "session" {
 				e := mapErr(rest[0], &BackendUnreachableError{Err: berr})
 				_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
 				return e.ExitCode
 			}
-		}
-	} else if explicitServer && rest[0] != "version" && rest[0] != "help" && rest[0] != "session" && rest[0] != "interactive" {
-		expectedID := ""
-		if strings.TrimSpace(gf.DataDir) != "" {
-			expectedID = service.ComputeDataDirID(gf.DataDir)
-		}
-		if _, perr := ProbeBackendHealth(ctx, serverURL, expectedID, 800*time.Millisecond); perr != nil {
-			e := mapErr(rest[0], perr)
-			_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
-			return e.ExitCode
 		}
 	}
 
@@ -511,6 +512,26 @@ func (r *Runner) cmdHealth(ctx context.Context) Envelope {
 	return NewOKEnvelope("health", data)
 }
 
+// extractYesFlag extracts explicit --yes / -y ONLY before a literal "--" separator.
+// Tokens at or after "--" are preserved verbatim and never treated as confirmation.
+func extractYesFlag(args []string) ([]string, bool) {
+	out := make([]string, 0, len(args))
+	hasYes := false
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if a == "--yes" || a == "-y" {
+			hasYes = true
+			continue
+		}
+		out = append(out, a)
+	}
+	return out, hasYes
+}
+
 func (r *Runner) cmdServer(ctx context.Context, args []string) Envelope {
 	if len(args) == 0 {
 		args = []string{"status"}
@@ -537,7 +558,11 @@ func (r *Runner) cmdServer(ctx context.Context, args []string) Envelope {
 		return NewOKEnvelope("server start", map[string]any{"started": started, "running": true, "server": r.client.BaseURL, "health": data})
 	case "stop", "quit":
 		cmdName := "server " + args[0]
-		if !r.global.Yes {
+		subArgs, yesFlag := extractYesFlag(args[1:])
+		if len(subArgs) > 0 {
+			return NewErrorEnvelope(cmdName, ExitUsage, "INVALID_ARGS", "用法：kdown server stop --yes", "", nil)
+		}
+		if !r.global.Yes && !yesFlag {
 			return NewErrorEnvelope(cmdName, ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "退出本机后端服务需要显式确认", "请附加 --yes 执行", nil)
 		}
 		api, err := r.client.DoJSON(ctx, "POST", "/api/quit", nil, nil, nil)
@@ -589,7 +614,11 @@ func (r *Runner) cmdAuth(ctx context.Context, args []string) Envelope {
 		}
 		return NewOKEnvelope("auth login", res)
 	case "logout":
-		if !r.global.Yes {
+		subArgs, yesFlag := extractYesFlag(args)
+		if len(subArgs) > 0 {
+			return NewErrorEnvelope("auth logout", ExitUsage, "INVALID_ARGS", "用法：kdown auth logout --yes", "", nil)
+		}
+		if !r.global.Yes && !yesFlag {
 			return NewErrorEnvelope("auth logout", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "退出登录会清除与 GUI 共享的登录态，请显式确认", "请附加 --yes 执行", nil)
 		}
 		api, err := r.client.DoJSON(ctx, "POST", "/api/logout", nil, nil, nil)
@@ -1551,13 +1580,14 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		}
 		return NewOKEnvelope("queue "+sub, map[string]any{"message": api.Message, "result": out})
 	case "delete":
-		if len(rest) != 1 {
+		subArgs, yesFlag := extractYesFlag(rest)
+		if len(subArgs) != 1 || subArgs[0] == "--" || strings.HasPrefix(subArgs[0], "-") {
 			return NewErrorEnvelope("queue delete", ExitUsage, "INVALID_ARGS", "用法：kdown queue delete <id> --yes", "", nil)
 		}
-		if !r.global.Yes {
+		if !r.global.Yes && !yesFlag {
 			return NewErrorEnvelope("queue delete", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "删除任务记录与本地文件需要显式确认", "请附加 --yes 执行", nil)
 		}
-		api, err := r.client.DoJSON(ctx, "POST", "/api/deleteTask", url.Values{"id": {rest[0]}}, nil, nil)
+		api, err := r.client.DoJSON(ctx, "POST", "/api/deleteTask", url.Values{"id": {subArgs[0]}}, nil, nil)
 		if err != nil {
 			return mapErr("queue delete", err)
 		}
@@ -2015,7 +2045,15 @@ func (r *Runner) cmdStartup(ctx context.Context, args []string) Envelope {
 		}
 		return NewOKEnvelope("startup status", st)
 	case "enable", "disable":
-		if !r.global.Yes {
+		var tail []string
+		if len(args) > 1 {
+			tail = args[1:]
+		}
+		subArgs, yesFlag := extractYesFlag(tail)
+		if len(subArgs) > 0 {
+			return NewErrorEnvelope("startup "+sub, ExitUsage, "INVALID_ARGS", "用法：kdown startup enable|disable --yes", "", nil)
+		}
+		if !r.global.Yes && !yesFlag {
 			return NewErrorEnvelope("startup "+sub, ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "修改系统登录后自启需要显式确认", "请附加 --yes 执行", nil)
 		}
 		var st map[string]any
@@ -2093,14 +2131,8 @@ func (r *Runner) cmdSession(ctx context.Context) Envelope {
 			}
 			rawArgs := append(strings.Fields(cmdTrim), req.Args...)
 			prevYes := r.global.Yes
-			filteredArgs := make([]string, 0, len(rawArgs))
-			for _, a := range rawArgs {
-				if a == "--yes" || a == "-y" {
-					r.global.Yes = true
-					continue
-				}
-				filteredArgs = append(filteredArgs, a)
-			}
+			filteredArgs, yesFlag := extractYesFlag(rawArgs)
+			r.global.Yes = prevYes || yesFlag
 			reqCtx := ctx
 			var reqCancel context.CancelFunc
 			if r.global.Timeout > 0 {

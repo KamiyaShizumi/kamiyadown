@@ -196,7 +196,7 @@ func TestAuthQRFlowsAndUnattendedNoHang(t *testing.T) {
 				"data":    map[string]any{"key": "secret-qr-key-abc", "matrix": mat},
 			})
 		case "/api/health":
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2,"dataDirId":"00000000000000000000000000000000"}}`, common.VersionTag)))
 		case "/api/getQRStatus":
 			p := pollCount.Add(1)
 			switch p {
@@ -272,7 +272,7 @@ func TestSessionJSONLCorrelatedAndErrorRecovery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/health" {
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2,"dataDirId":"00000000000000000000000000000000"}}`, common.VersionTag)))
 			return
 		}
 		_, _ = w.Write([]byte(`{"success":false,"message":"not mocked"}`))
@@ -372,7 +372,7 @@ func TestInspectHonestErrorCodes(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/health":
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2,"dataDirId":"00000000000000000000000000000000"}}`, common.VersionTag)))
 		case "/api/checkLogin":
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case "/api/getVideoInfo":
@@ -427,7 +427,7 @@ func TestDownloadWaitTracksExactIDAgainstNewerConcurrentDone(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/health":
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2,"dataDirId":"00000000000000000000000000000000"}}`, common.VersionTag)))
 		case "/api/checkLogin":
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case "/api/getFields":
@@ -498,7 +498,7 @@ func TestQueueRetryStrictPreservationAndPagination(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/health":
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2,"dataDirId":"00000000000000000000000000000000"}}`, common.VersionTag)))
 		case "/api/getTaskList":
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			ps, _ := strconv.Atoi(r.URL.Query().Get("pageSize"))
@@ -660,7 +660,7 @@ func TestSafeAtomicFileWritesPreserveExisting(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/api/health" {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2,"dataDirId":"00000000000000000000000000000000"}}`, common.VersionTag)))
 			return
 		}
 		switch bodyMode.Load().(string) {
@@ -747,7 +747,7 @@ func TestInteractiveDownloadWizardCancelAndConfirm(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/api/health":
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2,"dataDirId":"00000000000000000000000000000000"}}`, common.VersionTag)))
 		case "/api/checkLogin":
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case "/api/getFields":

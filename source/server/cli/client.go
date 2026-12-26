@@ -16,6 +16,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"kamiyadown/service"
 )
 
 type APIResponse struct {
@@ -25,9 +27,10 @@ type APIResponse struct {
 }
 
 type Client struct {
-	BaseURL string
-	HTTP    *http.Client
-	Timeout time.Duration
+	BaseURL           string
+	HTTP              *http.Client
+	Timeout           time.Duration
+	ExpectedDataDirID string
 }
 
 type BackendUnreachableError struct {
@@ -84,8 +87,15 @@ func ResolveDefaultServerURL(dataDir string) string {
 	if env := strings.TrimSpace(os.Getenv("KAMIYADOWN_SERVER")); env != "" {
 		return strings.TrimRight(env, "/")
 	}
-	if strings.TrimSpace(dataDir) != "" {
-		lockPath := filepath.Join(dataDir, "backend.lock.json")
+	hasExplicitDir := strings.TrimSpace(dataDir) != ""
+	effectiveDir := strings.TrimSpace(dataDir)
+	if !hasExplicitDir {
+		if res, err := ResolveCLIDefaultPaths(""); err == nil {
+			effectiveDir = res.DataDir
+		}
+	}
+	if effectiveDir != "" {
+		lockPath := filepath.Join(effectiveDir, "backend.lock.json")
 		if raw, err := os.ReadFile(lockPath); err == nil {
 			var meta struct {
 				Host string `json:"host"`
@@ -96,20 +106,20 @@ func ResolveDefaultServerURL(dataDir string) string {
 				if h == "" {
 					h = "127.0.0.1"
 				}
-				return "http://" + net.JoinHostPort(h, fmt.Sprintf("%d", meta.Port))
+				candidate := "http://" + net.JoinHostPort(h, fmt.Sprintf("%d", meta.Port))
+				if _, _, ok := isLoopbackURL(candidate); ok {
+					return candidate
+				}
 			}
 		}
-		cfgPath := filepath.Join(dataDir, "service-config.json")
-		if raw, err := os.ReadFile(cfgPath); err == nil {
-			var cfg struct {
-				Port int `json:"port"`
-			}
-			if json.Unmarshal(raw, &cfg) == nil && cfg.Port > 0 && cfg.Port <= 65535 {
-				return fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
-			}
+		cfgPath := filepath.Join(effectiveDir, "service-config.json")
+		if cfg, found, err := service.LoadServiceConfig(cfgPath); err == nil && found && cfg.Port > 0 && cfg.Port <= 65535 {
+			return fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
 		}
 		// Never fall through to live port 8098 when an explicit fresh --data-dir was requested.
-		return allocateEphemeralLoopbackURL()
+		if hasExplicitDir {
+			return allocateEphemeralLoopbackURL()
+		}
 	}
 	return "http://127.0.0.1:8098"
 }
@@ -147,7 +157,37 @@ func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	}, nil
 }
 
+// VerifyIdentity checks /api/health strictly before any non-health API read or write.
+func (c *Client) VerifyIdentity(ctx context.Context) error {
+	if _, _, ok := isLoopbackURL(c.BaseURL); !ok {
+		return &IncompatibleBackendError{Reason: "拒绝连接非回环地址"}
+	}
+	timeout := c.Timeout
+	if timeout <= 0 || timeout > 1500*time.Millisecond {
+		timeout = 1500 * time.Millisecond
+	}
+	ok, incompatErr, netErr := probeBackendHealthDetailed(ctx, c.BaseURL, c.ExpectedDataDirID, timeout)
+	if incompatErr != nil {
+		return incompatErr
+	}
+	if netErr != nil {
+		return &BackendUnreachableError{Err: netErr}
+	}
+	if !ok {
+		return &IncompatibleBackendError{Reason: "健康检查未通过"}
+	}
+	return nil
+}
+
 func (c *Client) DoJSON(ctx context.Context, method, path string, query url.Values, body any, out any) (*APIResponse, error) {
+	if _, _, ok := isLoopbackURL(c.BaseURL); !ok {
+		return nil, &IncompatibleBackendError{Reason: "拒绝连接非回环地址"}
+	}
+	if path != "/api/health" {
+		if err := c.VerifyIdentity(ctx); err != nil {
+			return nil, err
+		}
+	}
 	target := c.BaseURL + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
@@ -206,6 +246,11 @@ func (c *Client) DoJSON(ctx context.Context, method, path string, query url.Valu
 	dataBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
 		return nil, err
+	}
+	if path == "/api/health" {
+		if verr := validateHealthPayload(dataBytes, resp.StatusCode, c.ExpectedDataDirID); verr != nil {
+			return nil, verr
+		}
 	}
 	var api APIResponse
 	if err := json.Unmarshal(dataBytes, &api); err != nil {
@@ -336,6 +381,9 @@ func validateSniffedPayload(prefix []byte, kind ExpectedContentKind) error {
 }
 
 func (c *Client) DownloadToFile(ctx context.Context, path string, query url.Values, outPath string, opts DownloadFileOptions) (int64, error) {
+	if err := c.VerifyIdentity(ctx); err != nil {
+		return 0, err
+	}
 	if err := ValidateFileDestination(outPath, opts.Overwrite); err != nil {
 		return 0, err
 	}

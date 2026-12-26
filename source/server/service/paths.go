@@ -91,13 +91,29 @@ func ResolvePaths(env PathEnv) (ResolvedPaths, error) {
 		InMacAppBundle: isMacAppBundleDir(env.GOOS, exeDir),
 	}
 
+	// Resolve static assets independently of --data-dir so custom data directories
+	// always keep packaged or relocatable GUI assets intact.
+	relLinuxStatic := filepath.Clean(filepath.Join(exeDir, "..", "share", "kamiyadown", "static"))
+	sysLinuxStatic := "/usr/share/kamiyadown/static"
+	_, localStaticErr := statFn(res.StaticDir)
+	_, relLinuxStaticErr := statFn(relLinuxStatic)
+	_, sysLinuxStaticErr := statFn(sysLinuxStatic)
+
 	// macOS .app bundles commonly place static assets in Contents/Resources/static.
 	if env.GOOS == "darwin" {
-		if _, err := statFn(res.StaticDir); err != nil {
+		if localStaticErr != nil {
 			bundleStatic := filepath.Clean(filepath.Join(exeDir, "..", "Resources", "static"))
 			if _, rerr := statFn(bundleStatic); rerr == nil {
 				res.StaticDir = bundleStatic
 			}
+		}
+	}
+	// Linux .deb and relocatable extracted packages place static assets under share/kamiyadown/static.
+	if env.GOOS == "linux" && localStaticErr != nil {
+		if relLinuxStaticErr == nil {
+			res.StaticDir = relLinuxStatic
+		} else if sysLinuxStaticErr == nil {
+			res.StaticDir = sysLinuxStatic
 		}
 	}
 
@@ -147,17 +163,11 @@ func ResolvePaths(env PathEnv) (ResolvedPaths, error) {
 		return res, nil
 	}
 
-	// 3. Linux system package installation (/usr/bin, /usr/local/bin, /bin) uses XDG user dirs.
+	// 3. Linux system or extracted package installation uses XDG user dirs.
 	if env.GOOS == "linux" {
-		sysStatic := "/usr/share/kamiyadown/static"
-		_, localStaticErr := statFn(res.StaticDir)
-		_, sysStaticErr := statFn(sysStatic)
 		normExeDir := filepath.ToSlash(exeDir)
 		inSysBin := normExeDir == "/usr/bin" || normExeDir == "/usr/local/bin" || normExeDir == "/bin"
-		if inSysBin || (localStaticErr != nil && sysStaticErr == nil) {
-			if sysStaticErr == nil {
-				res.StaticDir = sysStatic
-			}
+		if inSysBin || (localStaticErr != nil && (relLinuxStaticErr == nil || sysLinuxStaticErr == nil)) {
 			var dataBase string
 			if xdgData := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdgData != "" {
 				dataBase = filepath.Join(xdgData, "kamiyadown")

@@ -3,7 +3,9 @@
 package main
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -19,6 +21,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -55,6 +58,36 @@ var staticDir string
 var exeDir string
 var instanceLock *service.FileLock
 var lockMetaPath string
+var instanceToken string
+var lockMetaOwned bool
+var lockCleanupOnce sync.Once
+
+func newInstanceToken() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return strconv.FormatInt(time.Now().UnixNano(), 16)
+	}
+	return hex.EncodeToString(b[:])
+}
+
+func releaseOwnedInstanceLock() {
+	lockCleanupOnce.Do(func() {
+		if lockMetaPath != "" && lockMetaOwned {
+			if raw, err := os.ReadFile(lockMetaPath); err == nil {
+				var meta struct {
+					PID           int    `json:"pid"`
+					InstanceToken string `json:"instanceToken"`
+				}
+				if json.Unmarshal(raw, &meta) == nil && meta.PID == os.Getpid() && meta.InstanceToken != "" && meta.InstanceToken == instanceToken {
+					_ = os.Remove(lockMetaPath)
+				}
+			}
+		}
+		if instanceLock != nil {
+			_ = instanceLock.Release()
+		}
+	})
+}
 
 func isLoopbackHost(h string) bool {
 	trimmed := strings.Trim(strings.TrimSpace(h), "[]")
@@ -98,11 +131,12 @@ func probeMatchingLocal(addr, expectedDataDirID string) bool {
 	var payload struct {
 		Success bool `json:"success"`
 		Data    struct {
-			OK        bool   `json:"ok"`
-			App       string `json:"app"`
-			Mode      string `json:"mode"`
-			Version   string `json:"version"`
-			DataDirID string `json:"dataDirId"`
+			OK              bool   `json:"ok"`
+			App             string `json:"app"`
+			Mode            string `json:"mode"`
+			Version         string `json:"version"`
+			ProtocolVersion int    `json:"protocolVersion"`
+			DataDirID       string `json:"dataDirId"`
 		} `json:"data"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
@@ -111,7 +145,10 @@ func probeMatchingLocal(addr, expectedDataDirID string) bool {
 	if !payload.Success || !payload.Data.OK {
 		return false
 	}
-	if payload.Data.App != service.AppName || payload.Data.Mode != service.LocalMode || payload.Data.Version != common.VersionTag {
+	if payload.Data.App != service.AppName || payload.Data.Mode != service.LocalMode || payload.Data.Version != common.VersionTag || payload.Data.ProtocolVersion != service.ProtocolVersion {
+		return false
+	}
+	if strings.TrimSpace(payload.Data.DataDirID) == "" {
 		return false
 	}
 	if expectedDataDirID != "" && payload.Data.DataDirID != expectedDataDirID {
@@ -120,24 +157,27 @@ func probeMatchingLocal(addr, expectedDataDirID string) bool {
 	return true
 }
 
-func writeLockMeta(path, host string, port int, managed bool, dataDirID string) {
+func writeLockMeta(path, host string, port int, managed bool, dataDirID, token string) error {
 	if path == "" {
-		return
+		return nil
 	}
 	payload := map[string]any{
-		"pid":       os.Getpid(),
-		"app":       service.AppName,
-		"mode":      service.LocalMode,
-		"host":      host,
-		"port":      port,
-		"version":   common.VersionTag,
-		"dataDirId": dataDirID,
-		"managed":   managed,
-		"startedAt": time.Now().UTC().Format(time.RFC3339),
+		"pid":           os.Getpid(),
+		"instanceToken": token,
+		"app":           service.AppName,
+		"mode":          service.LocalMode,
+		"host":          host,
+		"port":          port,
+		"version":       common.VersionTag,
+		"dataDirId":     dataDirID,
+		"managed":       managed,
+		"startedAt":     time.Now().UTC().Format(time.RFC3339),
 	}
-	if b, err := json.MarshalIndent(payload, "", "  "); err == nil {
-		_ = os.WriteFile(path, append(b, '\n'), 0600)
+	b, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return err
 	}
+	return os.WriteFile(path, append(b, '\n'), 0600)
 }
 
 func readLockMetaAddr(dataDir string) (addr, browserURL string, ok bool) {
@@ -280,12 +320,9 @@ func run() int {
 		return 1
 	} else {
 		instanceLock = fl
-		defer func() {
-			if lockMetaPath != "" {
-				_ = os.Remove(lockMetaPath)
-			}
-			_ = instanceLock.Release()
-		}()
+		instanceToken = newInstanceToken()
+		router.SetShutdownHook(releaseOwnedInstanceLock)
+		defer releaseOwnedInstanceLock()
 	}
 
 	// Reserve the loopback port before touching SQLite.
@@ -309,8 +346,6 @@ func run() int {
 	}
 	urlLocal = formatBrowserURL(listener.Addr(), listenHost, activePort)
 	urlLocalUnix = fmt.Sprintf("%s?___%d", urlLocal, time.Now().UnixMilli())
-	lockMetaPath = filepath.Join(resolved.DataDir, "backend.lock.json")
-	writeLockMeta(lockMetaPath, listenHost, activePort, *managedLocal, activeDataDirID)
 
 	if shouldPersistPort {
 		if serr := service.SaveServiceConfig(resolved.ConfigPath, service.ServiceConfig{Port: activePort}); serr != nil {
@@ -327,12 +362,19 @@ func run() int {
 	}
 
 	mustInitTables()
+	lockMetaPath = filepath.Join(resolved.DataDir, "backend.lock.json")
+	if werr := writeLockMeta(lockMetaPath, listenHost, activePort, *managedLocal, activeDataDirID, instanceToken); werr != nil {
+		log.Printf("写入实例元数据失败：%v", werr)
+	} else {
+		lockMetaOwned = true
+	}
 	if _, ferr := util.GetFFmpegPath(); ferr != nil {
 		log.Printf("FFmpeg 提示：%v", ferr)
 	}
 	if *headless {
 		mustRunServer()
 		done := make(chan struct{})
+		idleExit := make(chan struct{})
 		if *managedLocal && *idleTimeout > 0 {
 			go func() {
 				ticker := time.NewTicker(idleCheckInterval(*idleTimeout))
@@ -344,14 +386,8 @@ func run() int {
 					case <-ticker.C:
 						if task.ActiveCount() == 0 && time.Since(service.LastActivity()) >= *idleTimeout {
 							log.Printf("受管本机后端空闲已达 %s，正在优雅退出", *idleTimeout)
-							router.StopApplication()
-							if lockMetaPath != "" {
-								_ = os.Remove(lockMetaPath)
-							}
-							if instanceLock != nil {
-								_ = instanceLock.Release()
-							}
-							os.Exit(0)
+							close(idleExit)
+							return
 						}
 					}
 				}
@@ -359,7 +395,10 @@ func run() int {
 		}
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
-		<-sig
+		select {
+		case <-sig:
+		case <-idleExit:
+		}
 		close(done)
 		router.StopApplication()
 		return 0

@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"kamiyadown/common"
@@ -22,10 +23,16 @@ import (
 )
 
 var (
-	mainHTTPServer *http.Server
-	managedMode    bool
-	exitProcess    = os.Exit
+	mainHTTPServer   *http.Server
+	managedMode      bool
+	exitProcess      = os.Exit
+	shutdownHook     func()
+	shutdownHookOnce sync.Once
 )
+
+func SetShutdownHook(fn func()) {
+	shutdownHook = fn
+}
 
 func SetMainServer(srv *http.Server) {
 	mainHTTPServer = srv
@@ -117,6 +124,11 @@ func StopApplication() {
 	task.Shutdown(ctx)
 	util.CloseDatabase()
 	service.CloseRollingLogger()
+	shutdownHookOnce.Do(func() {
+		if shutdownHook != nil {
+			shutdownHook()
+		}
+	})
 }
 
 func quit(w http.ResponseWriter, r *http.Request) {

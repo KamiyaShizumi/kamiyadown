@@ -136,6 +136,94 @@ func TestResolvePathsLinuxSystemInstallUsesXDG(t *testing.T) {
 	}
 }
 
+func TestResolvePathsLinuxStaticAssetsIndependentOfExplicitDataDir(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home", "tester")
+	customData := filepath.Join(t.TempDir(), "custom-data")
+	makeStat := func(existing ...string) func(string) (os.FileInfo, error) {
+		set := make(map[string]bool, len(existing))
+		for _, p := range existing {
+			set[filepath.ToSlash(filepath.Clean(p))] = true
+		}
+		return func(p string) (os.FileInfo, error) {
+			if set[filepath.ToSlash(filepath.Clean(p))] {
+				return nil, nil
+			}
+			return nil, os.ErrNotExist
+		}
+	}
+
+	// Case A: /usr/bin/kamiyadown + /usr/share/kamiyadown/static WITH explicit --data-dir
+	resA, err := ResolvePaths(PathEnv{
+		GOOS:          "linux",
+		ExePath:       "/usr/bin/kamiyadown",
+		UserConfigDir: filepath.Join(home, ".config"),
+		UserHomeDir:   home,
+		FlagDataDir:   customData,
+		Stat:          makeStat("/usr/share/kamiyadown/static"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resA.ExplicitDataDir || resA.DataDir != filepath.Clean(customData) {
+		t.Fatalf("Case A expected explicit DataDir %q, got %q", customData, resA.DataDir)
+	}
+	if filepath.ToSlash(resA.StaticDir) != "/usr/share/kamiyadown/static" {
+		t.Fatalf("Case A expected /usr/share/kamiyadown/static, got %s", resA.StaticDir)
+	}
+
+	// Case B: extracted relocatable <prefix>/usr/bin/kamiyadown + <prefix>/usr/share/kamiyadown/static WITH explicit --data-dir
+	prefix := filepath.Join(t.TempDir(), "extracted-deb")
+	relStatic := filepath.Clean(filepath.Join(prefix, "usr", "share", "kamiyadown", "static"))
+	resB, err := ResolvePaths(PathEnv{
+		GOOS:          "linux",
+		ExePath:       filepath.Join(prefix, "usr", "bin", "kamiyadown"),
+		UserConfigDir: filepath.Join(home, ".config"),
+		UserHomeDir:   home,
+		FlagDataDir:   customData,
+		Stat:          makeStat(relStatic),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resB.DataDir != filepath.Clean(customData) || filepath.Clean(resB.StaticDir) != relStatic {
+		t.Fatalf("Case B unexpected paths: DataDir=%q StaticDir=%q wantStatic=%q", resB.DataDir, resB.StaticDir, relStatic)
+	}
+
+	// Case C: extracted relocatable <prefix>/usr/bin/kamiyadown + <prefix>/usr/share/kamiyadown/static WITHOUT --data-dir
+	resC, err := ResolvePaths(PathEnv{
+		GOOS:          "linux",
+		ExePath:       filepath.Join(prefix, "usr", "bin", "kamiyadown"),
+		UserConfigDir: filepath.Join(home, ".config"),
+		UserHomeDir:   home,
+		Stat:          makeStat(relStatic),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Clean(resC.StaticDir) != relStatic {
+		t.Fatalf("Case C expected relStatic %q, got %q", relStatic, resC.StaticDir)
+	}
+	if !strings.Contains(filepath.ToSlash(resC.DataDir), ".local/share/kamiyadown") {
+		t.Fatalf("Case C expected XDG DataDir, got %s", resC.DataDir)
+	}
+
+	// Case D: portable <dir>/kamiyadown + <dir>/static WITH explicit --data-dir prefers <dir>/static
+	portDir := filepath.Join(t.TempDir(), "portable")
+	portStatic := filepath.Join(portDir, "static")
+	resD, err := ResolvePaths(PathEnv{
+		GOOS:        "linux",
+		ExePath:     filepath.Join(portDir, "kamiyadown"),
+		FlagDataDir: customData,
+		Stat:        makeStat(portStatic, "/usr/share/kamiyadown/static"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filepath.Clean(resD.StaticDir) != filepath.Clean(portStatic) {
+		t.Fatalf("Case D expected portable static %q, got %q", portStatic, resD.StaticDir)
+	}
+}
+
 func TestServiceConfigPortPersistenceRoundTrip(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "测试 目录", "service-config.json")
 
