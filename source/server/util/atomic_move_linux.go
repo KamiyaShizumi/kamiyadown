@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
-	"strings"
 
 	"golang.org/x/sys/unix"
 )
@@ -41,14 +39,10 @@ func isSymlinkOrReparse(_ string, info os.FileInfo) (bool, error) {
 	return info.Mode()&os.ModeSymlink != 0, nil
 }
 
-// isAllowedSystemSymlinkAncestor permits only OS-level temp root aliases above or equal to os.TempDir(),
-// never any symlink created inside temporary or user directories.
-func isAllowedSystemSymlinkAncestor(cleanPath string) bool {
-	tmp := filepath.Clean(os.TempDir())
-	if tmp == "" || tmp == "/" || tmp == "." {
-		return false
-	}
-	return cleanPath == tmp || strings.HasPrefix(tmp, cleanPath+string(os.PathSeparator))
+// isAllowedSystemSymlinkAncestor rejects all symlink ancestors on Linux by default.
+// User-controllable environment variables like TMPDIR must never whitelist a symlink.
+func isAllowedSystemSymlinkAncestor(_ string) bool {
+	return false
 }
 
 func validatePlatformPathSyntax(_ string) error {

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -355,5 +356,50 @@ func TestR73GAudit_NormalAbsoluteAndRelativePathsAllowed(t *testing.T) {
 	}
 	if err := ValidateDestinationPath("exists.txt", true); err != nil {
 		t.Fatalf("expected nil for relative existing file with overwrite=true, got %v", err)
+	}
+}
+
+func TestR73GAudit_UserTMPDIRMustNotWhitelistSymlink(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(filepath.Join(target, "existing"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "user-alias")
+	createUtilDirLink(t, alias, target)
+	t.Setenv("TMPDIR", alias)
+	t.Setenv("TEMP", alias)
+	t.Setenv("TMP", alias)
+	dst := filepath.Join(alias, "existing", "data.csv")
+	if err := ValidateDestinationPath(dst, false); !errors.Is(err, ErrUnsafeDestination) {
+		t.Fatalf("user-controlled TMPDIR bypassed symlink ancestor check (overwrite=false): %v", err)
+	}
+	if err := ValidateDestinationPath(dst, true); !errors.Is(err, ErrUnsafeDestination) {
+		t.Fatalf("user-controlled TMPDIR bypassed symlink ancestor check (overwrite=true): %v", err)
+	}
+
+	// Normal non-symlink TMPDIR and relative outputs inside it remain allowed.
+	realTmp := filepath.Join(root, "real-tmp")
+	if err := os.Mkdir(realTmp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TMPDIR", realTmp)
+	t.Setenv("TEMP", realTmp)
+	t.Setenv("TMP", realTmp)
+	if err := ValidateDestinationPath(filepath.Join(realTmp, "ok.csv"), false); err != nil {
+		t.Fatalf("normal non-symlink TMPDIR path rejected: %v", err)
+	}
+}
+
+func TestR73GAudit_LinuxOtherDoNotUseEnvTempDirWhitelist(t *testing.T) {
+	for _, file := range []string{"atomic_move_linux.go", "atomic_move_other.go"} {
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(raw)
+		if strings.Contains(text, "os.TempDir(") {
+			t.Fatalf("%s must not use os.TempDir() to whitelist symlink ancestors", file)
+		}
 	}
 }
