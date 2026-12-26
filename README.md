@@ -7,64 +7,46 @@
 <p align="center"><strong>一个在本地运行的哔哩哔哩下载工作台</strong></p>
 
 <p align="center">
-  Windows · macOS · CLI · 局域网跨设备交付
+  Windows x64 · Linux x64 · macOS arm64 · 统一 GUI + kdown CLI · v2.4.0
 </p>
 
 <p align="center">
   <a href="#开始使用">开始使用</a> ·
   <a href="#命令行-kdown">命令行</a> ·
-  <a href="#文件存到哪里">交付方式</a> ·
+  <a href="#画质音轨和弹幕">画质与弹幕</a> ·
   <a href="#从源码构建">源码构建</a> ·
   <a href="#许可证与致谢">许可证</a>
 </p>
 
-kamiyadown 让你在电脑、手机或平板上选择视频画质和音轨，再由一台主机完成下载、封装和排队。它支持多轨 MKV 与可选弹幕，文件既可留在主机，也可保存到正在使用的设备。
+kamiyadown 是一个在本机回环地址运行的统一哔哩哔哩下载工作台，同时包含桌面网页界面与 `kdown` 命令行工具。它支持画质与音轨选择、多轨 MKV、可选弹幕与队列管理；所有文件直接保存到本机下载目录。
+
+> **v2.4.0 变更说明**：产品已收束为统一 GUI+CLI 安装包（不再单独发布 CLI ZIP），并已**彻底移除局域网托管、跨设备领取码、暂存/直传及会话同意功能**。旧数据库中的历史本地记录保留，历史局域网记录安全冻结为只读 `legacy_removed`。
 
 ## 开始使用
 
-1. **打开工作台。** 在 Windows 上解压完整便携包后运行 `kamiyadown.exe`，保留同目录的 `static/`；先独立安装 FFmpeg 加入 PATH，或将 ffmpeg.exe 放入程序旁的 `bin/`。默认地址是 <http://127.0.0.1:8098>；已配置其他端口时使用自己的端口。手上只有仓库源码？见[构建步骤](#从源码构建)。
-2. **在主机上登录。** 用哔哩哔哩 App 扫描页面上的二维码并确认。登录凭据留在主机；同一局域网里的设备不用分别输入账号。
-3. **选内容和规格。** 在「新建下载」粘贴链接、分享文本或 BV / EP / SS 号。按需勾选分集，点「下一步：下载设置」，再选画质、编码、音轨和弹幕。能选哪些取决于这个视频和当前账号。
-4. **开始下载。** 选好保存位置后点「开始下载」，去「任务队列」看进度。关闭浏览器标签页不影响任务；下载期间请让主机保持运行。
+1. **安装或运行。** Windows x64 使用 `kamiyadown-v2.4.0-setup-win-x64.exe`（默认勾选将 `kdown` 加入用户 PATH，仅按归属安全管理；登录自启默认关闭）；Linux x64 使用 `kamiyadown_2.4.0_amd64.deb`；macOS Apple Silicon（arm64）`.pkg` 目前提供 stage 归档与 `scripts/build-macos-pkg.sh`（最终 `.pkg` 打包、签名与公证待原生 macOS 环境完成）。请单独安装外部 FFmpeg（如 `winget install Gyan.FFmpeg` / `sudo apt install ffmpeg` / `brew install ffmpeg`），也可在「设置 → 外部 FFmpeg」中指定路径。默认地址为 <http://127.0.0.1:8098>（严格仅限本机回环）。
+2. **登录或公开访问。** 用哔哩哔哩 App 扫码登录；`kdown` 亦支持 `--public` 免登录解析/下载公开许可视频。
+3. **选内容和规格。** 在「新建下载」粘贴链接或 BV / EP / SS 号，勾选分集并选择画质、编码、音轨、容器与弹幕。
+4. **开始下载。** 所有任务直接写入本机下载目录，在「任务队列」查看进度。
 
 请下载你有权保存的内容。可用画质和音轨以视频及当前账户权限为准。
 
 ## 命令行 kdown
 
-和网页共用下载引擎、登录态和任务队列。先启动本机 kamiyadown 服务，再运行：
+`kdown` 与桌面工作台在同一统一安装包内发行，共享下载引擎、登录态和任务队列。在全新终端中直接运行 `kdown` 时，若本机后端尚未启动，`kdown` 会通过跨进程文件锁自动按需拉起受管回环后端（`--managed-local --idle-timeout 120s`）：
 
 ```sh
 kdown health
 kdown auth status
 kdown auth login
-kdown --help
+kdown config set --ffmpeg "路径/ffmpeg"
+kdown --public inspect "<公开许可视频BV号>"
+kdown --public download "<公开许可视频BV号>" --quality 16 --container mp4 --wait
+kdown server status
+kdown server stop --yes
 ```
 
-首次登录在终端直接显示黑白字符二维码，用哔哩哔哩 App 扫码即可。直接运行 `kdown` 进入交互式菜单，也可在脚本中使用结构化 JSON 响应和 `kdown session` 的 JSONL 会话。
-
-下面的例子先列规格，再预检和下载。将示例文字替换为你有权保存的视频链接或 BV 号：
-
-```sh
-kdown inspect "视频链接或 BV 号"
-kdown plan "视频链接或 BV 号" --quality 112 --codec hev1 --audio aac --container mp4
-kdown download "视频链接或 BV 号" --quality 112 --codec hev1 --audio aac --container mp4 --wait
-```
-
-示例选择 1080P+、HEVC、AAC 与 MP4，默认不附弹幕。显式规格不可用时会报错并列出可选项；通过 `--allow-fallback` 明确允许回退。
-
-Windows x64、Linux x64 已完成冻结候选的独立 CLI 验证；Apple Silicon 有 arm64 交叉构建产物，原生 Mac 安装和实际账号扫码仍待验收。[CLI 安装、参数与完整命令](docs/CLI.md)。
-
-## 文件存到哪里
-
-在「设置 → 局域网托管」中开启工作台，同一可信局域网内的设备便可通过浏览器访问。该功能默认关闭；请勿将本机管理接口或领取地址暴露到公网。
-
-| 交付方式 | 适合什么情况 | 要知道的事 |
-| --- | --- | --- |
-| **主机暂存后保存** | 在 iPad 上选视频，下载好后再拿走 | 成品先在主机暂存；就绪后可保存到当前设备。暂存文件仍有效时支持断点续传。 |
-| **直传到当前设备** | 主机不想留一份完整文件 | 主机边取边传；设备需保持连接，中断后重新发起。不支持多轨 MKV。 |
-| **仅保留在主机** | 就想把文件存到电脑的下载目录 | 手机仍可发起任务，文件不会自动出现在手机上。 |
-
-**工作台与领取页是两个入口。** 用局域网地址的根路径 `/` 新建、查看自己的任务；已有单次领取码时才用 `/claim` 取件。远端会话不能管理主机账号、自启或下载目录。见[托管与恢复说明](docs/HOST_SERVICE.md)。
+旧版 `kdown lan ...`、`--lan-server` 与 `--delivery staged|direct` 已显式返回 `FEATURE_REMOVED`（退出码 `2`）。详情见 [docs/CLI.md](docs/CLI.md)。
 
 ## 画质、音轨和弹幕
 
@@ -74,7 +56,7 @@ Windows x64、Linux x64 已完成冻结候选的独立 CLI 验证；Apple Silico
 
 ## 从源码构建
 
-使用独立的源码目录。前端需要 Node.js 22.12+ 和 npm，后端需要 Go 1.25+（完整发行构建需 Go 1.26+），运行时需要 [FFmpeg](https://ffmpeg.org/)。当前源码与历史安装包的功能可能不同；请按所用版本的说明操作。
+使用独立的源码目录。前端需要 Node.js 22.12+ 和 npm，后端需要 Go 1.25+（v2.4.0 发行构建使用 Go 1.27.3），运行时需要外部 [FFmpeg](https://ffmpeg.org/)（绝不随包分发）。
 
 ### Windows x64 / PowerShell
 

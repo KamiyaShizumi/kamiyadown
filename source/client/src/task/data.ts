@@ -1,7 +1,6 @@
 // Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
 
 import { ResJSON } from "../mixin"
-import { csrfHeaders } from "../lan/workbench"
 import { TaskInDB, TaskStatus, VideoFormat } from "../work/type"
 
 export class TaskAPIError extends Error {
@@ -23,7 +22,7 @@ async function parseTaskResponse<T>(res: Response): Promise<T> {
         parsed = null
     }
     if (res.status === 401) {
-        throw new TaskAPIError(401, parsed?.message || '当前局域网会话已过期，请重新接入工作台')
+        throw new TaskAPIError(401, parsed?.message || '未授权访问')
     }
     if (!res.ok) {
         throw new TaskAPIError(res.status, parsed?.message || `请求失败（HTTP ${res.status}）`)
@@ -160,12 +159,12 @@ export type ActiveTask = TaskInDB & {
 }
 
 export const deleteTask = async (id: number) => {
-    const res = await fetch(`/api/deleteTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } }).then(res => res.json()) as ResJSON
+    const res = await fetch(`/api/deleteTask?id=${id}`, { method: 'POST' }).then(res => res.json()) as ResJSON
     if (!res.success) throw new Error(res.message)
 }
 
 export const cancelTask = async (id: number) => {
-    const res = await fetch(`/api/cancelTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } }).then(res => res.json()) as ResJSON
+    const res = await fetch(`/api/cancelTask?id=${id}`, { method: 'POST' }).then(res => res.json()) as ResJSON
     if (!res.success) throw new Error(res.message)
 }
 
@@ -184,7 +183,7 @@ export type HoldTaskResult = {
 }
 
 export const prioritizeTask = async (id: number): Promise<ResJSON<PrioritizeTaskResult>> => {
-    const res = await fetch(`/api/prioritizeTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } })
+    const res = await fetch(`/api/prioritizeTask?id=${id}`, { method: 'POST' })
     let parsed: ResJSON<PrioritizeTaskResult> | null = null
     try {
         parsed = await res.json() as ResJSON<PrioritizeTaskResult>
@@ -192,7 +191,7 @@ export const prioritizeTask = async (id: number): Promise<ResJSON<PrioritizeTask
         parsed = null
     }
     if (res.status === 401) {
-        throw new TaskAPIError(401, parsed?.message || '当前局域网会话已过期，请重新接入工作台')
+        throw new TaskAPIError(401, parsed?.message || '未授权访问')
     }
     if (!res.ok || !parsed || !parsed.success) {
         throw new TaskAPIError(res.status, parsed?.message || '调整优先级失败，请重试')
@@ -201,7 +200,7 @@ export const prioritizeTask = async (id: number): Promise<ResJSON<PrioritizeTask
 }
 
 export const holdTask = async (id: number): Promise<ResJSON<HoldTaskResult>> => {
-    const res = await fetch(`/api/holdTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } })
+    const res = await fetch(`/api/holdTask?id=${id}`, { method: 'POST' })
     let parsed: ResJSON<HoldTaskResult> | null = null
     try {
         parsed = await res.json() as ResJSON<HoldTaskResult>
@@ -209,7 +208,7 @@ export const holdTask = async (id: number): Promise<ResJSON<HoldTaskResult>> => 
         parsed = null
     }
     if (res.status === 401) {
-        throw new TaskAPIError(401, parsed?.message || '当前局域网会话已过期，请重新接入工作台')
+        throw new TaskAPIError(401, parsed?.message || '未授权访问')
     }
     if (!res.ok || !parsed || !parsed.success) {
         throw new TaskAPIError(res.status, parsed?.message || '暂缓排队失败，请重试')
@@ -218,7 +217,7 @@ export const holdTask = async (id: number): Promise<ResJSON<HoldTaskResult>> => 
 }
 
 export const resumeTask = async (id: number): Promise<ResJSON<HoldTaskResult>> => {
-    const res = await fetch(`/api/resumeTask?id=${id}`, { method: 'POST', headers: { ...csrfHeaders() } })
+    const res = await fetch(`/api/resumeTask?id=${id}`, { method: 'POST' })
     let parsed: ResJSON<HoldTaskResult> | null = null
     try {
         parsed = await res.json() as ResJSON<HoldTaskResult>
@@ -226,7 +225,7 @@ export const resumeTask = async (id: number): Promise<ResJSON<HoldTaskResult>> =
         parsed = null
     }
     if (res.status === 401) {
-        throw new TaskAPIError(401, parsed?.message || '当前局域网会话已过期，请重新接入工作台')
+        throw new TaskAPIError(401, parsed?.message || '未授权访问')
     }
     if (!res.ok || !parsed || !parsed.success) {
         throw new TaskAPIError(res.status, parsed?.message || '恢复排队失败，请重试')

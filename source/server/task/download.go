@@ -779,7 +779,6 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 
 	for w := 0; w < workerCount; w++ {
 		wg.Add(1)
-		workerID := w
 		go func() {
 			defer wg.Done()
 			for {
@@ -791,7 +790,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 					return
 				}
 				c := chunks[idx]
-				chunkErr := downloadChunkWithRetry(ctx, client, urls, workerID, threads, t, media, file, c.start, c.end, total, probeETag, &downloaded, &retries, &activeInFlight, idleGuard, gate, budget, limiter, opts.TaskConnSem)
+				chunkErr := downloadChunkWithRetry(ctx, client, []string{usedURL}, 0, threads, t, media, file, c.start, c.end, total, probeETag, &downloaded, &retries, &activeInFlight, idleGuard, gate, budget, limiter, opts.TaskConnSem)
 				if chunkErr != nil {
 					errOnce.Do(func() {
 						firstErr = chunkErr
@@ -853,7 +852,9 @@ func downloadChunkWithRetry(
 	targetURL := urls[mirrorOffset%len(urls)]
 	non429Attempts := 0
 	rate429Attempts := 0
+	subRangeHops := 0
 	const max429Attempts = maxConsecutive429Waves + 2
+	const maxSubRangeHops = 32
 	for non429Attempts < 4 && rate429Attempts < max429Attempts {
 		if err := gate.Wait(ctx); err != nil {
 			return err
@@ -979,6 +980,10 @@ func downloadChunkWithRetry(
 		}
 		if writeErr == nil && n == remaining && writtenForChunk < expected {
 			// Server served a valid sub-range ending before our requested end; fetch remaining tail.
+			subRangeHops++
+			if subRangeHops > maxSubRangeHops {
+				return fmt.Errorf("分段连续返回过多子范围（超过 %d 次），已中止防止死循环", maxSubRangeHops)
+			}
 			continue
 		}
 		if IsDiskFullError(writeErr) {
@@ -1112,8 +1117,11 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 		releaseInitial()
 	}
 	// Transparently resume dropped single-stream downloads ONLY with a strong ETag validator (If-Range).
-	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && strongValidator != "" && totalExpected > 0 && written > 0 && written < totalExpected && retries < 3 {
-		retries++
+	// Separate 429 cooldown attempts from non-429 retry budget, with bounded backoff on transient failures.
+	non429Retries := 0
+	rate429Retries := 0
+	const max429Retries = maxConsecutive429Waves + 2
+	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && strongValidator != "" && totalExpected > 0 && written >= 0 && written < totalExpected && non429Retries < 3 && rate429Retries < max429Retries {
 		t.setTrackMeta(media, host, 0, 0, 1, retries)
 		originLim, reqEpoch, release, perr := AcquireOriginPermits(ctx, usedURL, threads, opts.TaskConnSem, func(until time.Time, effCap int, reason string) {
 			t.setTrackThrottle(media, threads, effCap, reason, until)
@@ -1123,10 +1131,18 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 			break
 		}
 		t.setTrackMeta(media, host, 1, 0, 1, retries)
-		resumeResp, rerr := client.StreamRequest(ctx, usedURL, fmt.Sprintf("bytes=%d-", written), strongValidator)
+		rangeHdr := fmt.Sprintf("bytes=%d-", written)
+		ifRange := strongValidator
+		if written == 0 {
+			rangeHdr = ""
+			ifRange = ""
+		}
+		resumeResp, rerr := client.StreamRequest(ctx, usedURL, rangeHdr, ifRange)
 		if rerr != nil {
 			var status *bilibili.HTTPStatusError
 			if errors.As(rerr, &status) && status.Code == http.StatusTooManyRequests {
+				rate429Retries++
+				retries++
 				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
 				_, effCap, until, _, terr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
 				release()
@@ -1145,21 +1161,50 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				err = longErr
 				break
 			}
+			if errors.As(rerr, &status) && status.Code != http.StatusTooManyRequests && status.Code < 500 {
+				err = rerr
+				break
+			}
+			non429Retries++
+			retries++
 			err = rerr
+			if non429Retries >= 3 {
+				break
+			}
+			delay := time.Duration(1<<(non429Retries-1)) * 200 * time.Millisecond
+			if errors.As(rerr, &status) && status.RetryAfter > delay {
+				delay = status.RetryAfter
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 			continue
 		}
-		if resumeResp.StatusCode != http.StatusPartialContent {
-			resumeResp.Body.Close()
-			release()
-			err = errors.New("单流续传未返回 206 Partial Content")
-			break
-		}
-		crStart, _, crTotal, ok := parseContentRange(resumeResp.Header.Get("Content-Range"))
-		if !ok || crStart != written || (crTotal > 0 && crTotal != totalExpected) {
-			resumeResp.Body.Close()
-			release()
-			err = errors.New("单流续传 Content-Range 不匹配")
-			break
+		if written == 0 {
+			if resumeResp.StatusCode != http.StatusOK {
+				resumeResp.Body.Close()
+				release()
+				err = errors.New("单流重连未返回 200 OK")
+				break
+			}
+		} else {
+			if resumeResp.StatusCode != http.StatusPartialContent {
+				resumeResp.Body.Close()
+				release()
+				err = errors.New("单流续传未返回 206 Partial Content")
+				break
+			}
+			crStart, _, crTotal, ok := parseContentRange(resumeResp.Header.Get("Content-Range"))
+			if !ok || crStart != written || (crTotal > 0 && crTotal != totalExpected) {
+				resumeResp.Body.Close()
+				release()
+				err = errors.New("单流续传 Content-Range 不匹配")
+				break
+			}
 		}
 		resumeETag := strongETag(resumeResp.Header)
 		if resumeResp.Header.Get("ETag") != "" && resumeETag != strongValidator {
@@ -1188,6 +1233,10 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 		release()
 		written += more
 		err = cerr
+		if err != nil {
+			non429Retries++
+			retries++
+		}
 	}
 	if err != nil {
 		return err

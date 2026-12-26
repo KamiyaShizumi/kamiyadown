@@ -1,24 +1,30 @@
-# 使用 kamiyadown 发行包
+# 安装与使用 kamiyadown v2.4.0
 
-## Windows
+v2.4.0 为**统一 GUI + CLI 产品**（不再单独发布 CLI ZIP），**彻底移除局域网托管、领取码、暂存与直传**，仅监听本机回环地址（默认 `http://127.0.0.1:8098`）。所有平台均使用**外部 FFmpeg**，绝不随包内置 FFmpeg 二进制。
 
-- 便携包：完整解压到新目录，保留 EXE 与 static；媒体封装另需独立安装 FFmpeg 并加入 PATH，或由你将可用 ffmpeg.exe 放在程序旁的 bin 目录。双击 kamiyadown.exe 打开本机工作台，默认地址 http://127.0.0.1:8098。
-- Setup：安装前关闭当前 kamiyadown 并确认活动任务已结束。安装完成打开工作台；登录自启默认关闭。卸载只移除程序和对应安装项，保留下载与数据库。
-- kdown.exe 为独立控制台客户端，需连接正在运行的 kamiyadown 后端。命令行入口的用户级安装见 CLI.md（如果随包提供）。
+## Windows x64
 
-## macOS
+- **Setup 安装包 (`kamiyadown-v2.4.0-setup-win-x64.exe`)**：统一包含 `kamiyadown.exe` 与 `kdown.exe`。
+  - 默认勾选「将 `kdown` 命令行加入用户 PATH（推荐）」；仅在安装器实际新增条目时记录归属，卸载时按归属安全移除并保留无关项及原有格式。
+  - 「登录后自动启动」默认**关闭**，可随时在安装向导或设置页手动开关。
+  - 卸载仅移除安装清单记录的程序文件与自身注册表项，保留用户下载文件、数据库及目录中任何非托管文件。
 
-独立的 Universal App 支持 Apple Silicon 和 Intel 架构。参照 DMG 中的 README-macOS.txt；保留 macOS 安全检查。需要可用 FFmpeg；可安装 Homebrew 的 ffmpeg。独立的 CLI ZIP 提供 arm64 kdown 与用户级安装脚本。
+## Linux x64 (Debian / Ubuntu)
 
-实际公证、签名、安装、登录自启及长期运行须由维护者在目标设备验证后，才能当作正式发行说明。历史构建与当前源码功能可能不同。
+- **Debian 安装包 (`kamiyadown_2.4.0_amd64.deb`)**：安装 `/usr/bin/kamiyadown`、`/usr/bin/kdown`、`/usr/share/kamiyadown/static/`、桌面入口与图标。
+- `DEBIAN/control` 声明 `Recommends: ffmpeg`；可通过 `sudo apt install ffmpeg` 安装外部 FFmpeg。
+- 默认数据目录遵循 XDG 规范（`~/.local/share/kamiyadown`）。
 
-## 初次使用
+## macOS Apple Silicon (arm64)
 
-1. 启动程序并用哔哩哔哩 App 扫码。
-2. 在「新建下载」粘贴你有权保存的视频链接或编号，选择分集与实际提供的规格。
-3. 选保存位置后开始下载；在「任务队列」查看进度。关闭浏览器不停止后端。
-4. 需要跨设备交付时，在本机设置显式开启局域网托管；请勿把管理地址暴露到公网。
+- 当前 Windows 构建环境生成 `kamiyadown-v2.4.0-macos-arm64-pkg-stage.tar.gz`（保留 POSIX `0755`/`0644` 权限与 `Info.plist` / `postinstall` / `Distribution.xml` / `build-macos-pkg.sh`）。
+- 最终 `.pkg` 封装（`pkgbuild`/`productbuild`）、Developer ID 签名、公证及原生 macOS 运行验收状态为 **`PENDING_NATIVE_MACOS`**。
+- 外部 FFmpeg 可通过 `brew install ffmpeg` 安装。
 
-## 许可
+## 外部 FFmpeg 与自定义路径
 
-随包提供 LICENSE（GNU AGPL v3）、LICENSE-UPSTREAM（上游 Apache 2.0）、UPSTREAM.md 和 THIRD-PARTY-NOTICES.md。独立第三方组件依其适用许可；FFmpeg 是独立外部依赖，当前公开候选不随包分发。官方下载入口：https://ffmpeg.org/download.html。
+未检测到 FFmpeg 时应用仍可正常启动，并在「设置 → 外部 FFmpeg」与 `/api/health` 中明确提示状态与安装命令。也可通过 `kdown config set --ffmpeg <路径>` 或网页设置保存自定义路径。
+
+## 许可与对应源码
+
+根目录采用 **GNU AGPL v3 (`AGPL-3.0-only`)**，并保留上游 `iuroc/bilidown` 的 **Apache License 2.0** 原文与第三方许可清单。完整对应源码 `kamiyadown-v2.4.0-corresponding-source.zip` 与安装包一并独立发布，校验值见随包 `SOURCE-OFFER.txt` 与 `SHA256SUMS.txt`。

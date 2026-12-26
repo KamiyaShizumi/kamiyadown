@@ -111,6 +111,31 @@ func TestResolvePathsWindowsDefaultPreservesExeDir(t *testing.T) {
 	}
 }
 
+func TestResolvePathsLinuxSystemInstallUsesXDG(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "home", "tester")
+	res, err := ResolvePaths(PathEnv{
+		GOOS:          "linux",
+		ExePath:       "/usr/bin/kamiyadown",
+		UserConfigDir: filepath.Join(home, ".config"),
+		UserHomeDir:   home,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.ExplicitDataDir {
+		t.Fatalf("expected ExplicitDataDir=false")
+	}
+	if !strings.Contains(filepath.ToSlash(res.DataDir), ".local/share/kamiyadown") {
+		t.Fatalf("expected Linux DataDir under XDG data dir, got %s", res.DataDir)
+	}
+	if !strings.Contains(filepath.ToSlash(res.LogDir), "logs") {
+		t.Fatalf("expected Linux LogDir under logs, got %s", res.LogDir)
+	}
+	if !strings.Contains(filepath.ToSlash(res.DefaultDownloadDir), "Downloads/kamiyadown") {
+		t.Fatalf("expected Linux DefaultDownloadDir under Downloads/kamiyadown, got %s", res.DefaultDownloadDir)
+	}
+}
+
 func TestServiceConfigPortPersistenceRoundTrip(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "测试 目录", "service-config.json")
 

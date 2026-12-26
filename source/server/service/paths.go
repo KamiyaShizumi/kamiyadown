@@ -147,7 +147,48 @@ func ResolvePaths(env PathEnv) (ResolvedPaths, error) {
 		return res, nil
 	}
 
-	// 3. Windows / Linux default keeps backward compatibility with executable directory.
+	// 3. Linux system package installation (/usr/bin, /usr/local/bin, /bin) uses XDG user dirs.
+	if env.GOOS == "linux" {
+		sysStatic := "/usr/share/kamiyadown/static"
+		_, localStaticErr := statFn(res.StaticDir)
+		_, sysStaticErr := statFn(sysStatic)
+		normExeDir := filepath.ToSlash(exeDir)
+		inSysBin := normExeDir == "/usr/bin" || normExeDir == "/usr/local/bin" || normExeDir == "/bin"
+		if inSysBin || (localStaticErr != nil && sysStaticErr == nil) {
+			if sysStaticErr == nil {
+				res.StaticDir = sysStatic
+			}
+			var dataBase string
+			if xdgData := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdgData != "" {
+				dataBase = filepath.Join(xdgData, "kamiyadown")
+			} else if strings.TrimSpace(env.UserHomeDir) != "" {
+				dataBase = filepath.Join(strings.TrimSpace(env.UserHomeDir), ".local", "share", "kamiyadown")
+			} else if strings.TrimSpace(env.UserConfigDir) != "" {
+				dataBase = filepath.Join(strings.TrimSpace(env.UserConfigDir), "kamiyadown")
+			} else {
+				return ResolvedPaths{}, errors.New("无法确定 Linux 用户可写数据目录，请通过 --data-dir 指定")
+			}
+			dataBase = filepath.Clean(dataBase)
+			res.DataDir = dataBase
+			res.DBPath = filepath.Join(dataBase, "data.db")
+			res.ConfigPath = filepath.Join(dataBase, "service-config.json")
+			if xdgState := strings.TrimSpace(os.Getenv("XDG_STATE_HOME")); xdgState != "" {
+				res.LogDir = filepath.Clean(filepath.Join(xdgState, "kamiyadown", "logs"))
+			} else if strings.TrimSpace(env.UserHomeDir) != "" {
+				res.LogDir = filepath.Clean(filepath.Join(strings.TrimSpace(env.UserHomeDir), ".local", "state", "kamiyadown", "logs"))
+			} else {
+				res.LogDir = filepath.Join(dataBase, "logs")
+			}
+			if strings.TrimSpace(env.UserHomeDir) != "" {
+				res.DefaultDownloadDir = filepath.Clean(filepath.Join(strings.TrimSpace(env.UserHomeDir), "Downloads", "kamiyadown"))
+			} else {
+				res.DefaultDownloadDir = filepath.Join(dataBase, "download")
+			}
+			return res, nil
+		}
+	}
+
+	// 4. Windows / portable Linux default keeps backward compatibility with executable directory.
 	res.DataDir = exeDir
 	res.DBPath = filepath.Join(exeDir, "data.db")
 	res.LogDir = filepath.Join(exeDir, "logs")

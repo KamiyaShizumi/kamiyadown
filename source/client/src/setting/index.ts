@@ -3,12 +3,10 @@
 import van from 'vanjs-core'
 import { Route } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
-import { getFields, saveFields, getStartup, setStartup, StartupStatus } from './data'
+import { getFields, saveFields, getHealth, getStartup, setStartup, FFmpegStatus, StartupStatus } from './data'
 import { appearance, setAppearance, Appearance } from '../theme'
 import { Icon, IconName } from '../icons'
 import { PageHeading, confirmAction } from '../view'
-import { cleanLANStage, formatBinaryBytes, getLANStatus, LANInterface, LANStatus, revokeAllLANSessions, saveLANConfig } from '../lan/data'
-import { isLANMode, logoutLANSession, WORKBENCH_CTX } from '../lan/workbench'
 import {
     DEFAULT_DOWNLOAD_THREADS,
     describeLegacyThreads,
@@ -18,10 +16,11 @@ import {
     normalizeLoadedDownloadThreads,
 } from './downloadTier'
 
-const { a, button, dd, div, dl, dt, fieldset, h2, img, input, label, legend, p, span, form, select, option } = van.tags
+const { a, button, div, fieldset, h2, input, label, legend, p, span, form, select, option } = van.tags
 
 export type Fields = {
     download_folder: string
+    ffmpeg_path?: string
     max_concurrent_downloads?: string
     download_threads?: string
     danmaku_opacity?: string
@@ -36,6 +35,13 @@ export class SettingRoute {
     folderLoading = van.state(true)
     folderMessage = van.state('')
     folderError = van.state(false)
+    ffmpegPath = van.state('')
+    savedFFmpegPath = van.state('')
+    ffmpegStatus = van.state<FFmpegStatus | null>(null)
+    ffmpegBusy = van.state(false)
+    ffmpegLoading = van.state(true)
+    ffmpegMessage = van.state('')
+    ffmpegError = van.state(false)
     maxConcurrent = van.state('3')
     savedMaxConcurrent = van.state('3')
     downloadThreads = van.state(DEFAULT_DOWNLOAD_THREADS)
@@ -50,24 +56,6 @@ export class SettingRoute {
     danmakuBusy = van.state(false)
     danmakuMessage = van.state('')
     danmakuError = van.state(false)
-    lanEnabled = van.state(false)
-    lanBindIp = van.state('')
-    lanPort = van.state('8099')
-    lanUseTls = van.state(false)
-    lanStageTtlHours = van.state('24')
-    lanStageMaxMb = van.state('2048')
-    lanClaimTtlMinutes = van.state('30')
-    lanRunning = van.state(false)
-    lanClaimBaseUrl = van.state('')
-    lanTlsFingerprint = van.state('')
-    lanInterfaces = van.state<LANInterface[]>([])
-    lanStatus = van.state<LANStatus | null>(null)
-    lanRefreshing = van.state(false)
-    lanStagingBytes = van.state(0)
-    lanStagingFiles = van.state(0)
-    lanBusy = van.state(false)
-    lanMessage = van.state('')
-    lanError = van.state('')
     startup = van.state<StartupStatus>({ supported: false, enabled: false, otherCopy: false })
     startupBusy = van.state(false)
     startupChecked = van.state(false)
@@ -83,28 +71,20 @@ export class SettingRoute {
         this.element = Route({
             rule: 'setting',
             Loader: () => div({ class: 'settings-page' },
-                () => PageHeading(isLANMode() ? '会话与外观' : '设置', isLANMode() ? '当前设备会话状态与显示偏好；主机目录、网络、账号与自启仅限本机管理。' : '外观、保存位置、下载档位、局域网与启动偏好。'),
+                PageHeading('设置', '外观、保存位置、下载档位、弹幕、外部 FFmpeg 与启动偏好。'),
                 div({ hidden: this.stopped },
-                    () => isLANMode()
-                        ? div({ class: 'settings-layout' },
-                            van.tags.nav({ class: 'settings-nav', 'aria-label': '设置分组' },
-                                a({ class: 'settings-nav-link', href: '#setting-appearance', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-appearance')?.scrollIntoView({ behavior: 'smooth' }) } }, '外观'),
-                                a({ class: 'settings-nav-link', href: '#setting-session', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-session')?.scrollIntoView({ behavior: 'smooth' }) } }, '当前会话'),
-                            ),
-                            div({ class: 'settings-list' }, this.AppearanceSection(), this.LANSessionSection()),
-                        )
-                        : div({ class: 'settings-layout' },
-                            van.tags.nav({ class: 'settings-nav', 'aria-label': '设置分组' },
-                                a({ class: 'settings-nav-link', href: '#setting-appearance', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-appearance')?.scrollIntoView({ behavior: 'smooth' }) } }, '外观'),
-                                a({ class: 'settings-nav-link', href: '#setting-download', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-download')?.scrollIntoView({ behavior: 'smooth' }) } }, '下载'),
-                                a({ class: 'settings-nav-link', href: '#setting-danmaku', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-danmaku')?.scrollIntoView({ behavior: 'smooth' }) } }, '弹幕'),
-                                a({ class: 'settings-nav-link', href: '#setting-lan', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-lan')?.scrollIntoView({ behavior: 'smooth' }) } }, '局域网托管'),
-                                a({ class: 'settings-nav-link', href: '#setting-startup', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-startup')?.scrollIntoView({ behavior: 'smooth' }) } }, '启动'),
-                                a({ class: 'settings-nav-link', href: '#setting-app', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-app')?.scrollIntoView({ behavior: 'smooth' }) } }, '应用'),
-                            ),
-                            div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.LANSection(), this.StartupSection(), this.AppSection()),
+                    div({ class: 'settings-layout' },
+                        van.tags.nav({ class: 'settings-nav', 'aria-label': '设置分组' },
+                            a({ class: 'settings-nav-link', href: '#setting-appearance', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-appearance')?.scrollIntoView({ behavior: 'smooth' }) } }, '外观'),
+                            a({ class: 'settings-nav-link', href: '#setting-download', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-download')?.scrollIntoView({ behavior: 'smooth' }) } }, '下载'),
+                            a({ class: 'settings-nav-link', href: '#setting-danmaku', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-danmaku')?.scrollIntoView({ behavior: 'smooth' }) } }, '弹幕'),
+                            a({ class: 'settings-nav-link', href: '#setting-ffmpeg', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-ffmpeg')?.scrollIntoView({ behavior: 'smooth' }) } }, '外部 FFmpeg'),
+                            a({ class: 'settings-nav-link', href: '#setting-startup', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-startup')?.scrollIntoView({ behavior: 'smooth' }) } }, '启动'),
+                            a({ class: 'settings-nav-link', href: '#setting-app', onclick: (e: Event) => { e.preventDefault(); document.getElementById('setting-app')?.scrollIntoView({ behavior: 'smooth' }) } }, '应用'),
                         ),
-                    p({ class: 'version-note' }, 'kamiyadown 2.3.0 · KamiyaShizumi'),
+                        div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.FFmpegSection(), this.StartupSection(), this.AppSection()),
+                    ),
+                    p({ class: 'version-note' }, 'kamiyadown 2.4.0 · KamiyaShizumi'),
                 ),
                 div({ class: 'stopped-panel', hidden: () => !this.stopped.val, role: 'status' },
                     Icon('check'), h2('kamiyadown 已退出'), p('需要时，重新打开程序即可继续使用。'),
@@ -115,20 +95,19 @@ export class SettingRoute {
     }
 
     async load() {
-        if (isLANMode()) {
-            this.folderLoading.val = false
-            this.startupLoading.val = false
-            return
-        }
         this.folderLoading.val = true
+        this.ffmpegLoading.val = true
         this.startupLoading.val = true
         this.folderMessage.val = ''
+        this.ffmpegMessage.val = ''
         this.startupError.val = ''
         this.startupMessage.val = ''
         await Promise.allSettled([
             getFields().then(fields => {
                 this.folder.val = fields.download_folder || ''
                 this.savedFolder.val = this.folder.val
+                this.ffmpegPath.val = fields.ffmpeg_path || ''
+                this.savedFFmpegPath.val = this.ffmpegPath.val
                 this.maxConcurrent.val = fields.max_concurrent_downloads || '3'
                 this.savedMaxConcurrent.val = this.maxConcurrent.val
                 this.downloadThreads.val = normalizeLoadedDownloadThreads(fields.download_threads)
@@ -139,38 +118,26 @@ export class SettingRoute {
                 this.danmakuOverlap.val = fields.danmaku_overlap || 'smart'
             }).catch(error => { this.folderError.val = true; this.folderMessage.val = error.message })
                 .finally(() => this.folderLoading.val = false),
-            this.loadLAN(),
+            this.loadFFmpegStatus(),
             this.loadStartup(),
         ])
     }
 
-    private applyLANStatus(st: LANStatus, updateForm = true) {
-        this.lanStatus.val = st
-        this.lanInterfaces.val = st.interfaces || []
-        this.lanRunning.val = st.running
-        this.lanClaimBaseUrl.val = st.claimBaseUrl || ''
-        this.lanTlsFingerprint.val = st.tlsFingerprint || ''
-        this.lanStagingBytes.val = st.stagingBytes || 0
-        this.lanStagingFiles.val = st.stagingFiles || 0
-        if (updateForm) {
-            this.lanEnabled.val = st.config.enabled
-            this.lanBindIp.val = st.config.bindIp || this.lanBindIp.val || (st.interfaces?.[0]?.ip || '127.0.0.1')
-            this.lanPort.val = String(st.config.port || 8099)
-            this.lanUseTls.val = Boolean(st.config.useTls)
-            this.lanStageTtlHours.val = String(st.config.stageTtlHours || 24)
-            this.lanStageMaxMb.val = String(st.config.stageMaxMb || 2048)
-            this.lanClaimTtlMinutes.val = String(st.config.claimTtlMinutes || 30)
-        }
-        if (st.lastError) this.lanError.val = st.lastError
-    }
-
-    async loadLAN(refresh = false) {
-        if (refresh) this.lanRefreshing.val = true
+    async loadFFmpegStatus() {
+        this.ffmpegLoading.val = true
         try {
-            const st = await getLANStatus(refresh)
-            if (st) this.applyLANStatus(st, !refresh)
+            const health = await getHealth()
+            if (health?.ffmpeg) {
+                this.ffmpegStatus.val = health.ffmpeg
+                if (!this.savedFFmpegPath.val && health.ffmpeg.configuredPath) {
+                    this.ffmpegPath.val = health.ffmpeg.configuredPath
+                    this.savedFFmpegPath.val = health.ffmpeg.configuredPath
+                }
+            }
+        } catch {
+            // Health probe failure leaves previous state intact.
         } finally {
-            if (refresh) this.lanRefreshing.val = false
+            this.ffmpegLoading.val = false
         }
     }
 
@@ -376,333 +343,57 @@ export class SettingRoute {
         )
     }
 
-    private formatUpdatedAt(iso?: string): string {
-        if (!iso) return '未读取'
-        const d = new Date(iso)
-        if (Number.isNaN(d.getTime())) return iso
-        return d.toLocaleTimeString('zh-CN', { hour12: false })
-    }
-
-    private formatInterfaceName(iface?: LANInterface): string {
-        if (!iface) return '未知'
-        if (iface.connectionType === 'loopback' || iface.loopback) return '本机回环'
-        if (iface.connectionType === 'wifi') {
-            return iface.networkName && iface.networkName !== '未知'
-                ? `${iface.networkName}（${iface.name}）`
-                : `未知（${iface.name}）`
+    FFmpegSection() {
+        const savePath = async (value: string) => {
+            if (this.ffmpegBusy.val) return
+            this.ffmpegBusy.val = true
+            this.ffmpegMessage.val = ''
+            this.ffmpegError.val = false
+            try {
+                await saveFields([['ffmpeg_path', value]])
+                this.ffmpegPath.val = value
+                this.savedFFmpegPath.val = value
+                await this.loadFFmpegStatus()
+                this.ffmpegMessage.val = value ? '外部 FFmpeg 路径已保存。' : '已清除自定义路径，改为自动检测外部 FFmpeg。'
+            } catch (error) {
+                this.ffmpegError.val = true
+                this.ffmpegMessage.val = error instanceof Error ? error.message : '保存失败，请重试'
+            } finally {
+                this.ffmpegBusy.val = false
+            }
         }
-        const label = iface.networkName && iface.networkName !== '未知' ? iface.networkName : iface.name
-        if (iface.description && iface.description !== label) {
-            return `${label}（${iface.description}）`
-        }
-        return label || '未知'
-    }
-
-    private LANInfoPanel() {
-        const infoRow = (key: string, value: () => string, mono = false) =>
-            div({ class: 'lan-info-item' },
-                dt({ class: 'lan-info-label' }, key),
-                dd({ class: mono ? 'lan-info-value is-mono' : 'lan-info-value' }, value),
-            )
-        const activeIface = (): LANInterface | undefined => {
-            const st = this.lanStatus.val
-            if (!st) return undefined
-            const targetIp = st.running && st.boundAddr ? st.boundAddr.split(':')[0] : this.lanBindIp.val
-            return st.interfaces?.find(i => i.ip === targetIp) || st.activeInterface || st.interfaces?.[0]
-        }
-        return div({ class: 'lan-info-panel', 'aria-label': '本机局域网信息' },
-            div({ class: 'lan-info-head' },
-                div(
-                    span({ class: 'setting-label' }, '本机局域网信息'),
-                    p({ class: 'lan-info-meta' }, () => `仅本机管理页可见 · 最后更新：${this.formatUpdatedAt(this.lanStatus.val?.updatedAt)}`),
-                ),
-                button({
-                    type: 'button',
-                    class: 'btn btn-secondary btn-sm lan-refresh-btn',
-                    disabled: this.lanRefreshing,
-                    onclick: () => this.loadLAN(true),
-                }, () => this.lanRefreshing.val ? '刷新中…' : '刷新状态'),
-            ),
-            dl({ class: 'lan-info-grid' },
-                infoRow('监听状态', () => {
-                    const st = this.lanStatus.val
-                    if (!st) return '未读取'
-                    if (st.running) return `已启用（运行中）`
-                    return st.lastError ? `已关闭（${st.lastError}）` : '已关闭'
-                }),
-                infoRow('网卡 / 网络名称', () => this.formatInterfaceName(activeIface())),
-                infoRow('MAC 地址', () => activeIface()?.macAddress || '未知', true),
-                infoRow('本机 IPv4', () => activeIface()?.prefix || activeIface()?.ip || this.lanBindIp.val || '未知', true),
-                infoRow('监听端口与连接地址', () => {
-                    const st = this.lanStatus.val
-                    if (st?.running && st.claimBaseUrl) {
-                        return `端口 ${st.config.port} · ${st.claimBaseUrl}/claim`
-                    }
-                    return '未监听'
-                }, true),
-                infoRow('协商链路速率 (Link Speed)', () => activeIface()?.linkSpeedDisplay || '未知', true),
-                infoRow('连接数与传输状态', () => {
-                    const st = this.lanStatus.val
-                    if (!st) return '未知'
-                    return `连接 ${st.activeConnections ?? 0} · 传输 ${st.activeTransfers ?? 0}/${st.maxConcurrentTransfers ?? 6} · ${st.transferStatus || '未启用'}`
-                }),
-                infoRow('主机暂存空间', () => `${formatBinaryBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`),
-                infoRow('直传主机内存缓冲', () => {
-                    const st = this.lanStatus.val
-                    const inUse = st?.directBufferInUseBytes ?? 0
-                    const cap = st?.directBufferCapBytes || 96 * 1024 * 1024
-                    return `${formatBinaryBytes(inUse)} / ${formatBinaryBytes(cap)}（纯内存硬上限 · 临时磁盘 0 B）`
-                }, true),
-            ),
-        )
-    }
-
-    LANSessionSection() {
-        return div({ id: 'setting-session', class: 'settings-section' }, h2('当前会话'),
-            div({ class: 'setting-panel lan-session-panel' },
-                p({ class: 'setting-description' }, () => `设备备注：${WORKBENCH_CTX.val.sessionLabel || '当前浏览器'} · 会话有效期至 ${WORKBENCH_CTX.val.expiresAt || '-'}`),
-                p({ class: 'setting-description' }, '出于安全隔离，主机下载目录、局域网接口、登录凭据与开机自启仅限在主机本机操作。'),
-                div({ class: 'lan-actions-row' },
-                    a({ class: 'btn btn-secondary', href: '/claim' }, '打开跨设备领取页'),
-                    button({
-                        type: 'button',
-                        class: 'btn btn-outline-danger lan-logout-btn',
-                        onclick: async () => {
-                            try {
-                                await logoutLANSession()
-                                location.hash = '#/work'
-                                location.reload()
-                            } catch (err) {
-                                this.actionError.val = err instanceof Error ? err.message : '退出失败'
-                            }
-                        },
-                    }, '退出当前会话'),
-                ),
-                p({ class: 'field-message text-danger', role: 'alert', hidden: () => !this.actionError.val }, this.actionError),
-            ),
-        )
-    }
-
-    private LANDiscoveryPanel() {
-        const deviceTypeLabel: Record<string, string> = {
-            mobile: '手机',
-            tablet: '平板',
-            desktop: '电脑',
-            browser: '浏览器',
-        }
-        return div({ class: 'lan-discovery-panel', 'aria-label': '局域网设备发现与接收入口' },
-            div({ class: 'lan-info-head' },
-                div(
-                    span({ class: 'setting-label' }, '局域网设备发现与接收入口'),
-                    p({ class: 'lan-info-meta' }, '仅列出已主动打开本产品 /claim 接收页的同局域网浏览器会话，不会扫描网段或列出未运行本产品的普通硬件；发现仅表示在线可达，不代表固定配对、已授权或已保存。'),
-                ),
-                button({
-                    type: 'button',
-                    class: 'btn btn-secondary btn-sm lan-discovery-refresh-btn',
-                    disabled: this.lanRefreshing,
-                    onclick: () => this.loadLAN(true),
-                }, () => this.lanRefreshing.val ? '刷新中…' : '刷新发现'),
-            ),
-            p({ class: 'lan-discovery-sd' }, () => {
-                const sd = this.lanStatus.val?.serviceDiscovery
-                if (!sd) return '可发现服务 (mDNS / DNS-SD)：未启用'
-                const state = sd.active ? `已开启（${sd.serviceName || sd.serviceType}）` : '未开启'
-                return `可发现服务 (mDNS / DNS-SD)：${state} · ${sd.reason}`
-            }),
-            () => {
-                const st = this.lanStatus.val
-                const wbUrl = st?.workbenchEntryUrl || (st?.claimBaseUrl ? `${st.claimBaseUrl}/` : '')
-                const claimUrl = st?.claimEntryUrl || ''
-                if (!this.lanRunning.val || !wbUrl) return ''
-                const qrSrc = `/api/lan/qrcode?v=${encodeURIComponent(st?.updatedAt || wbUrl)}`
-                return div({ class: 'lan-entry-box' },
-                    img({ class: 'lan-entry-qr', src: qrSrc, alt: '局域网工作台二维码', width: 112, height: 112 }),
-                    div({ class: 'lan-entry-copy' },
-                        span({ class: 'setting-label' }, '完整工作台入口（直接打开即可解析下载，免安装、无固定配对）'),
-                        p({ class: 'lan-entry-url is-mono' }, wbUrl),
-                        claimUrl ? p({ class: 'lan-info-meta' }, `辅助跨设备领取码入口：${claimUrl}`) : '',
-                        p({ class: 'lan-info-meta' }, `当前活动工作台会话：${st?.activeSessions ?? 0} 个 · 若 mDNS 不可用，请直接使用此二维码或地址打开。`),
-                        div({ class: 'lan-actions-row' },
-                            button({
-                                type: 'button',
-                                class: 'btn btn-outline-danger btn-sm lan-revoke-sessions-btn',
-                                disabled: () => this.lanBusy.val || (st?.activeSessions ?? 0) === 0,
-                                onclick: async () => {
-                                    this.lanBusy.val = true
-                                    try {
-                                        const res = await revokeAllLANSessions()
-                                        if (res.status) this.applyLANStatus(res.status, false)
-                                        this.lanMessage.val = res.message
-                                    } catch (err) {
-                                        this.lanError.val = err instanceof Error ? err.message : '撤销会话失败'
-                                    } finally {
-                                        this.lanBusy.val = false
-                                    }
-                                },
-                            }, '撤销全部局域网会话'),
-                        ),
-                    ),
-                )
-            },
-            () => {
-                const devices = this.lanStatus.val?.discoveredDevices || []
-                if (!devices.length) {
-                    return p({ class: 'lan-device-empty' }, '暂无在线接收页：请在同局域网设备浏览器扫描上方二维码或打开接收地址，开启「愿意接收」后将自动出现在此列表。')
-                }
-                return div({ class: 'lan-device-list' },
-                    devices.map(dev => div({ class: 'lan-device-row', 'data-session-id': dev.sessionId },
-                        div({ class: 'lan-device-main' },
-                            span({ class: 'lan-device-name' }, dev.label),
-                            span({ class: 'lan-device-tag' }, deviceTypeLabel[dev.deviceType] || '浏览器'),
-                            span({ class: 'lan-device-ip is-mono' }, dev.remoteIp),
-                        ),
-                        div({ class: 'lan-device-meta' },
-                            span({ class: `lan-device-badge ${dev.status === 'online' ? 'is-online' : 'is-stale'}` }, dev.status === 'online' ? '在线' : '失联'),
-                            span({ class: 'lan-device-willing' }, dev.willing ? '愿意接收' : '暂不接收'),
-                            span({ class: 'lan-device-time' }, `最近心跳 ${this.formatUpdatedAt(dev.lastSeen)}`),
-                        ),
-                    )),
-                )
-            },
-        )
-    }
-
-    LANSection() {
-        return div({ id: 'setting-lan', class: 'settings-section' }, h2('局域网托管'),
+        return div({ id: 'setting-ffmpeg', class: 'settings-section' }, h2('外部 FFmpeg'),
             form({ class: 'setting-panel', onsubmit: async event => {
                 event.preventDefault()
-                if (this.lanBusy.val) return
-                this.lanBusy.val = true
-                this.lanMessage.val = ''
-                this.lanError.val = ''
-                try {
-                    const st = await saveLANConfig({
-                        enabled: this.lanEnabled.val,
-                        bindIp: this.lanBindIp.val,
-                        port: Number(this.lanPort.val) || 8099,
-                        useTls: this.lanUseTls.val,
-                        stageTtlHours: Number(this.lanStageTtlHours.val) || 24,
-                        stageMaxMb: Number(this.lanStageMaxMb.val) || 2048,
-                        claimTtlMinutes: Number(this.lanClaimTtlMinutes.val) || 30,
-                    })
-                    this.applyLANStatus(st)
-                    this.lanMessage.val = st.running
-                        ? `局域网托管已开启：${st.claimBaseUrl}`
-                        : '局域网托管已关闭，未监听任何局域网端口。'
-                } catch (err) {
-                    this.lanError.val = err instanceof Error ? err.message : '保存局域网设置失败'
-                } finally {
-                    this.lanBusy.val = false
-                }
+                await savePath(this.ffmpegPath.val.trim())
             } },
-                div({ class: 'setting-row' },
-                    div(
-                        label({ for: 'lan-enabled-switch', class: 'setting-label' }, '启用局域网托管'),
-                        p({ class: 'setting-description' }, '默认关闭。仅监听所选私网地址，仅暴露限时领取页面与文件传输接口，不开放公网或管理接口。'),
-                    ),
-                    input({
-                        id: 'lan-enabled-switch',
-                        type: 'checkbox',
-                        role: 'switch',
-                        class: 'form-check-input startup-switch',
-                        checked: this.lanEnabled,
-                        disabled: this.lanBusy,
-                        onchange: event => { this.lanEnabled.val = (event.target as HTMLInputElement).checked },
-                    }),
-                ),
-                div({ class: 'danmaku-settings-grid lan-settings-grid' },
-                    div({ class: 'perf-field' },
-                        label({ for: 'lan-bind-ip', class: 'setting-label' }, '绑定私网接口'),
-                        () => select({
-                            id: 'lan-bind-ip',
-                            class: 'form-select',
-                            value: this.lanBindIp,
-                            disabled: this.lanBusy,
-                            onchange: event => { this.lanBindIp.val = (event.target as HTMLSelectElement).value },
-                        }, (this.lanInterfaces.val.length ? this.lanInterfaces.val : [{ name: 'Loopback', ip: '127.0.0.1', prefix: '127.0.0.1/8', loopback: true }]).map(it =>
-                            option({ value: it.ip, selected: () => this.lanBindIp.val === it.ip }, it.loopback ? `${it.ip} (仅本机测试)` : `${it.ip} (${it.name})`),
-                        )),
-                    ),
-                    div({ class: 'perf-field' },
-                        label({ for: 'lan-port', class: 'setting-label' }, '局域网端口'),
-                        input({
-                            id: 'lan-port',
-                            type: 'number',
-                            min: 1024,
-                            max: 65535,
-                            class: 'form-control',
-                            value: this.lanPort,
-                            disabled: this.lanBusy,
-                            oninput: event => { this.lanPort.val = (event.target as HTMLInputElement).value },
-                        }),
-                    ),
-                    div({ class: 'perf-field' },
-                        label({ for: 'lan-stage-ttl', class: 'setting-label' }, '暂存保留期限'),
-                        select({
-                            id: 'lan-stage-ttl',
-                            class: 'form-select',
-                            value: this.lanStageTtlHours,
-                            disabled: this.lanBusy,
-                            onchange: event => { this.lanStageTtlHours.val = (event.target as HTMLSelectElement).value },
-                        }, option({ value: '1' }, '1 小时'), option({ value: '6' }, '6 小时'), option({ value: '24' }, '24 小时 (默认)'), option({ value: '72' }, '72 小时')),
-                    ),
-                    div({ class: 'perf-field' },
-                        label({ for: 'lan-stage-max-mb', class: 'setting-label' }, '暂存磁盘上限 (MiB)'),
-                        input({
-                            id: 'lan-stage-max-mb',
-                            type: 'number',
-                            min: 1,
-                            max: 102400,
-                            class: 'form-control',
-                            value: this.lanStageMaxMb,
-                            disabled: this.lanBusy,
-                            oninput: event => { this.lanStageMaxMb.val = (event.target as HTMLInputElement).value },
-                        }),
-                    ),
-                ),
-                div({ class: 'lan-tls-row' },
-                    label({ class: 'danmaku-option-row', for: 'lan-use-tls' },
-                        input({
-                            id: 'lan-use-tls',
-                            type: 'checkbox',
-                            class: 'form-check-input',
-                            checked: this.lanUseTls,
-                            disabled: this.lanBusy,
-                            onchange: event => { this.lanUseTls.val = (event.target as HTMLInputElement).checked },
-                        }),
-                        span('启用本地 HTTPS（自签名 TLS 证书）'),
-                    ),
-                ),
-                div({ class: 'lan-actions-row' },
-                    button({ class: 'btn btn-primary lan-save-btn', type: 'submit', disabled: this.lanBusy }, () => this.lanBusy.val ? '正在应用…' : '保存局域网设置'),
-                    button({
-                        class: 'btn btn-secondary lan-clean-expired-btn',
-                        type: 'button',
-                        disabled: this.lanBusy,
-                        onclick: async () => {
-                            this.lanBusy.val = true
-                            this.lanError.val = ''
-                            try {
-                                const res = await cleanLANStage(0)
-                                if (res.status) this.applyLANStatus(res.status)
-                                this.lanMessage.val = res.message
-                            } catch (err) {
-                                this.lanError.val = err instanceof Error ? err.message : '清理失败'
-                            } finally {
-                                this.lanBusy.val = false
-                            }
-                        },
-                    }, '清理过期暂存'),
-                ),
-                this.LANInfoPanel(),
-                this.LANDiscoveryPanel(),
-                p({ class: 'setting-description lan-status-summary', role: 'status' }, () => {
-                    const base = this.lanRunning.val
-                        ? `运行中：${this.lanClaimBaseUrl.val}${this.lanTlsFingerprint.val ? ` · TLS 指纹 ${this.lanTlsFingerprint.val.slice(0, 23)}…` : ''}`
-                        : '当前状态：已关闭'
-                    return `${base} · 暂存已用 ${formatBinaryBytes(this.lanStagingBytes.val)}（${this.lanStagingFiles.val} 个文件）`
+                p({ class: 'setting-description' }, '本应用不内置 FFmpeg。请安装外部 FFmpeg 用于无损音视频合并与弹幕封装；若未在系统 PATH 中找到，可在此手动指定可执行文件路径。'),
+                p({ class: () => `field-message ${this.ffmpegStatus.val?.available ? 'text-success' : 'text-danger'}`, role: 'status' }, () => {
+                    if (this.ffmpegLoading.val) return '正在检测外部 FFmpeg…'
+                    const st = this.ffmpegStatus.val
+                    if (!st) return '尚未读取外部 FFmpeg 状态'
+                    if (st.available) return `已检测到外部 FFmpeg：${st.path || '可用'}`
+                    return `未检测到外部 FFmpeg。${st.guidance || ''}`
                 }),
-                p({ class: () => `field-message ${this.lanError.val ? 'text-danger' : 'text-success'}`, role: 'status', hidden: () => !this.lanMessage.val && !this.lanError.val }, () => this.lanError.val || this.lanMessage.val),
+                label({ for: 'ffmpeg-path-input', class: 'setting-label' }, '自定义 FFmpeg 路径（可选）'),
+                div({ class: 'folder-control' },
+                    div({ class: 'folder-input-wrap' }, Icon('settings'), input({
+                        id: 'ffmpeg-path-input',
+                        class: 'form-control',
+                        value: this.ffmpegPath,
+                        placeholder: '留空则自动从系统 PATH 或常见安装位置查找',
+                        disabled: this.ffmpegBusy,
+                        oninput: event => { this.ffmpegPath.val = event.target.value; this.ffmpegMessage.val = ''; this.ffmpegError.val = false },
+                    })),
+                    button({ class: 'btn btn-primary', type: 'submit', disabled: () => this.ffmpegBusy.val || this.ffmpegPath.val === this.savedFFmpegPath.val },
+                        () => this.ffmpegBusy.val ? '正在保存…' : '保存',
+                    ),
+                ),
+                div({ class: 'connection-actions' },
+                    button({ type: 'button', class: 'btn btn-secondary btn-sm', disabled: this.ffmpegBusy, onclick: () => savePath('') }, '恢复自动检测'),
+                    button({ type: 'button', class: 'btn btn-secondary btn-sm', disabled: this.ffmpegLoading, onclick: () => this.loadFFmpegStatus() }, '重新检测'),
+                ),
+                p({ id: 'ffmpeg-message', class: () => `field-message ${this.ffmpegError.val ? 'text-danger' : 'text-success'}`, role: 'status', hidden: () => !this.ffmpegMessage.val }, this.ffmpegMessage),
             ),
         )
     }

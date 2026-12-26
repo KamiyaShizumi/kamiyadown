@@ -78,7 +78,7 @@ export class WorkRoute {
             rule: 'work',
             Loader() {
                 return div(
-                    PageHeading('新建下载', '粘贴链接并选择分集，在下一步明确文件保存到本机、主机暂存还是直传当前设备。'),
+                    PageHeading('新建下载', '粘贴链接并选择分集，在下一步选择画质、音轨、容器与弹幕，保存到本机下载目录。'),
                     ol({ class: 'step-indicator', 'aria-label': '下载步骤' },
                         li({
                             class: () => `step-item ${_that.videoInfoCardMode.val === 'hide' ? 'is-current' : 'is-done'}`,

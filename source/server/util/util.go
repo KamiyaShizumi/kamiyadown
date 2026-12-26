@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,42 +72,111 @@ func FilterFileName(name string) string {
 	return name
 }
 
-var ffmpegOnce sync.Once
-var ffmpegExecutable string
-var ffmpegError error
+// FFmpegInfo reports the resolved external FFmpeg executable and platform installation guidance.
+type FFmpegInfo struct {
+	Available      bool   `json:"available"`
+	Path           string `json:"path,omitempty"`
+	ConfiguredPath string `json:"configuredPath,omitempty"`
+	Guidance       string `json:"guidance"`
+}
+
+var ffmpegCfgMu sync.RWMutex
+var configuredFFmpegPath string
+
+// SetConfiguredFFmpegPath sets or clears the user-configured external FFmpeg path.
+func SetConfiguredFFmpegPath(p string) {
+	ffmpegCfgMu.Lock()
+	configuredFFmpegPath = strings.TrimSpace(p)
+	ffmpegCfgMu.Unlock()
+}
+
+// GetConfiguredFFmpegPath returns the currently configured external FFmpeg path (if any).
+func GetConfiguredFFmpegPath() string {
+	ffmpegCfgMu.RLock()
+	defer ffmpegCfgMu.RUnlock()
+	return configuredFFmpegPath
+}
+
+// FFmpegInstallGuidance returns OS-appropriate installation guidance for external FFmpeg.
+func FFmpegInstallGuidance() string {
+	switch runtime.GOOS {
+	case "windows":
+		return "请安装外部 FFmpeg（例如 winget install Gyan.FFmpeg），或在「设置 → FFmpeg」中指定 ffmpeg.exe 路径。"
+	case "darwin":
+		return "请安装外部 FFmpeg（例如 brew install ffmpeg），或在「设置 → FFmpeg」中指定 ffmpeg 路径。"
+	default:
+		return "请安装外部 FFmpeg（例如 sudo apt install ffmpeg），或在「设置 → FFmpeg」中指定 ffmpeg 路径。"
+	}
+}
+
+// FFmpegStatus inspects the current external FFmpeg availability dynamically.
+func FFmpegStatus() FFmpegInfo {
+	cfg := GetConfiguredFFmpegPath()
+	path, err := GetFFmpegPath()
+	if err != nil {
+		return FFmpegInfo{
+			Available:      false,
+			ConfiguredPath: cfg,
+			Guidance:       FFmpegInstallGuidance(),
+		}
+	}
+	return FFmpegInfo{
+		Available:      true,
+		Path:           path,
+		ConfiguredPath: cfg,
+		Guidance:       FFmpegInstallGuidance(),
+	}
+}
 
 func GetFFmpegPath() (string, error) {
-	ffmpegOnce.Do(func() {
-		candidates := []string{os.Getenv("KAMIYADOWN_FFMPEG"), os.Getenv("BILIDOWN_FFMPEG")}
-		if path, err := exec.LookPath("ffmpeg"); err == nil {
-			candidates = append(candidates, path)
+	cfg := GetConfiguredFFmpegPath()
+	candidates := []string{cfg, os.Getenv("KAMIYADOWN_FFMPEG"), os.Getenv("BILIDOWN_FFMPEG")}
+	if path, err := exec.LookPath("ffmpeg"); err == nil {
+		candidates = append(candidates, path)
+	}
+	if runtime.GOOS == "windows" {
+		// On Windows, an unmatched double quote in an earlier PATH entry can poison exec.LookPath.
+		for _, entry := range strings.Split(os.Getenv("PATH"), ";") {
+			dir := strings.TrimSpace(strings.Trim(entry, `"`))
+			if dir != "" {
+				candidates = append(candidates, filepath.Join(dir, "ffmpeg.exe"))
+			}
 		}
-		if executable, err := os.Executable(); err == nil {
-			execDir := filepath.Dir(executable)
-			candidates = append(candidates,
-				filepath.Join(execDir, "bin", "ffmpeg.exe"),
-				filepath.Join(execDir, "bin", "ffmpeg"),
-				filepath.Join(execDir, "..", "Resources", "bin", "ffmpeg"),
-			)
+		if local := os.Getenv("LOCALAPPDATA"); local != "" {
+			candidates = append(candidates, filepath.Join(local, "Microsoft", "WinGet", "Links", "ffmpeg.exe"))
 		}
+		if pd := os.Getenv("ProgramData"); pd != "" {
+			candidates = append(candidates, filepath.Join(pd, "chocolatey", "bin", "ffmpeg.exe"))
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			candidates = append(candidates, filepath.Join(home, "scoop", "shims", "ffmpeg.exe"))
+		}
+	}
+	if executable, err := os.Executable(); err == nil {
+		execDir := filepath.Dir(executable)
 		candidates = append(candidates,
-			filepath.Join("bin", "ffmpeg.exe"),
-			filepath.Join("bin", "ffmpeg"),
-			"/opt/homebrew/bin/ffmpeg",
-			"/usr/local/bin/ffmpeg",
+			filepath.Join(execDir, "bin", "ffmpeg.exe"),
+			filepath.Join(execDir, "bin", "ffmpeg"),
+			filepath.Join(execDir, "..", "Resources", "bin", "ffmpeg"),
 		)
-		for _, path := range candidates {
-			if path == "" {
-				continue
-			}
-			if info, err := os.Stat(path); err == nil && !info.IsDir() {
-				ffmpegExecutable, ffmpegError = filepath.Abs(path)
-				return
-			}
+	}
+	candidates = append(candidates,
+		filepath.Join("bin", "ffmpeg.exe"),
+		filepath.Join("bin", "ffmpeg"),
+		"/opt/homebrew/bin/ffmpeg",
+		"/usr/local/bin/ffmpeg",
+		"/usr/bin/ffmpeg",
+	)
+	for _, path := range candidates {
+		path = strings.TrimSpace(path)
+		if path == "" {
+			continue
 		}
-		ffmpegError = errors.New("未找到 FFmpeg，请检查 bin 文件夹")
-	})
-	return ffmpegExecutable, ffmpegError
+		if info, err := os.Stat(path); err == nil && !info.IsDir() {
+			return filepath.Abs(path)
+		}
+	}
+	return "", errors.New("未找到外部 FFmpeg。" + FFmpegInstallGuidance())
 }
 
 // GetRedirectedLocation 获取响应头中的 Location，不会自动跟随重定向。

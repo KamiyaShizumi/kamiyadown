@@ -61,3 +61,10 @@
 - R71 更新桌面与移动端信息架构、导航、规格选择、队列及局域网页面。
 - R72 增加独立 Go CLI `kdown`，共享现有后端、登录态与任务：交互式终端二维码、规格探测与预检、严格 JSON/JSONL、批量和精确任务 ID 跟踪、用户级 CLI 安装。命令及验证边界见 [docs/CLI.md](docs/CLI.md)。
 - 公开准备候选统一文档目录、补充发行和安装说明、明确保留 AGPL 与上游 Apache 许可；发行脚本采用隔离 staging，加入独立 CLI 打包。此记录不代表已经发布或改变仓库可见性。
+
+## 统一 GUI+CLI、彻底移除局域网功能与跨平台打包（v2.4.0 / R73，2026-12-26）
+
+- **彻底移除局域网功能**：删除 `source/server/lan/`、`source/server/router/lan*.go`、`source/client/src/lan/`、`source/client/src/task/directThrottle.ts` 及全部局域网监听、领取码、暂存/直传、会话同意与设备发现代码与界面。旧版 `staged`/`direct`/`lan` 数据库行在迁移时非破坏冻结为 `error` / `legacy_removed`，历史本地 `done` 记录与文件完整保留。
+- **统一本机回环 CLI（`kdown`）**：与桌面 GUI 同包发行，移除独立 CLI ZIP。新增受管本机回环后端按需自动拉起（`--headless --managed-local --host 127.0.0.1 --idle-timeout 120s`）与跨进程文件锁；严格拒绝非回环监听地址。`lan`、`--lan-server` 与 `--delivery staged|direct` 显式返回 `FEATURE_REMOVED`（退出码 `2`）。新增 `--public` 免登录公开视频模式与 `config set --ffmpeg` / `server status|start|stop|quit`。
+- **外部 FFmpeg 动态检测与设置**：Windows 下修复 `%PATH%` 含未配对双引号导致 `exec.LookPath("ffmpeg")` 失效的问题，并补充 WinGet/Chocolatey/Scoop 常见外部路径探测；网页「设置 → 外部 FFmpeg」与 `/api/health` 显示可用状态、路径与平台安装提示。公开构建绝不捆绑 FFmpeg。
+- **统一跨平台打包与合规**：Windows Setup（v2.4.0，默认勾选用户 PATH、登录自启默认关闭，支持 `--test-reg-root` 隔离测试与 `uninstall.exe` 默认卸载）、Linux `amd64` `.deb` 纯 Python 构建校验器、macOS `arm64` `.pkg` stage（`PENDING_NATIVE_MACOS`）与 `build-macos-pkg.sh`。`third_party/manifest.json` 新增 `go1.27.3` 工具链许可记录；对应源码归档 `kamiyadown-v2.4.0-corresponding-source.zip` 仅在安装包外部独立发布。

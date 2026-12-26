@@ -5,10 +5,12 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"kamiyadown/service"
 )
 
-// The browser UI uses literal loopback/LAN addresses. Reject arbitrary DNS hosts,
-// foreign origins and cross-site requests before exposing native actions or data.
+// ProtectAPI restricts all API access to literal loopback hosts (127.0.0.1 / ::1 / localhost),
+// rejects cross-site origins, and records activity for managed idle shutdown.
 func ProtectAPI(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host, _, err := net.SplitHostPort(r.Host)
@@ -16,8 +18,8 @@ func ProtectAPI(next http.Handler) http.Handler {
 			host = strings.Trim(r.Host, "[]")
 		}
 		ip := net.ParseIP(host)
-		if !strings.EqualFold(host, "localhost") && (ip == nil || ip.IsUnspecified() || ip.IsMulticast()) {
-			http.Error(w, "无效的访问地址", http.StatusForbidden)
+		if !strings.EqualFold(host, "localhost") && (ip == nil || !ip.IsLoopback()) {
+			http.Error(w, "仅允许本机回环地址访问", http.StatusForbidden)
 			return
 		}
 		if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
@@ -31,6 +33,7 @@ func ProtectAPI(next http.Handler) http.Handler {
 				return
 			}
 		}
+		service.TouchActivity()
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		next.ServeHTTP(w, r)

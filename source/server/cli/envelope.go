@@ -4,13 +4,14 @@ import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"kamiyadown/common"
 	"regexp"
 	"strings"
 )
 
 const (
 	SchemaVersion = 1
-	CLIVersion    = "v2.3.0-r72"
+	CLIVersion    = common.VersionTag
 )
 
 // Stable exit codes shared by direct commands and `kdown session` JSONL responses.

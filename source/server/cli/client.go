@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -17,8 +18,6 @@ import (
 	"time"
 )
 
-const lanCSRFHeaderName = "X-Kamiya-CSRF"
-
 type APIResponse struct {
 	Success bool            `json:"success"`
 	Message string          `json:"message"`
@@ -26,11 +25,9 @@ type APIResponse struct {
 }
 
 type Client struct {
-	BaseURL    string
-	LANBaseURL string
-	HTTP       *http.Client
-	CSRFToken  string
-	Timeout    time.Duration
+	BaseURL string
+	HTTP    *http.Client
+	Timeout time.Duration
 }
 
 type BackendUnreachableError struct {
@@ -38,19 +35,16 @@ type BackendUnreachableError struct {
 }
 
 func (e *BackendUnreachableError) Error() string {
-	return fmt.Sprintf("无法连接 kamiyadown 后端：%s", RedactSecrets(e.Err.Error()))
+	return fmt.Sprintf("无法连接 kamiyadown 本机后端：%s", RedactSecrets(e.Err.Error()))
 }
 func (e *BackendUnreachableError) Unwrap() error { return e.Err }
 
-type HostAdminRequiredError struct {
-	Message string
+type IncompatibleBackendError struct {
+	Reason string
 }
 
-func (e *HostAdminRequiredError) Error() string {
-	if e.Message != "" {
-		return e.Message
-	}
-	return "当前仅指定了 --lan-server，该命令需要本机管理员后端（请使用 --server）"
+func (e *IncompatibleBackendError) Error() string {
+	return fmt.Sprintf("本机端口服务不兼容：%s", RedactSecrets(e.Reason))
 }
 
 type FileExistsError struct {
@@ -74,11 +68,37 @@ type DownloadFileOptions struct {
 	ExpectedKind ExpectedContentKind
 }
 
+func allocateEphemeralLoopbackURL() string {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "http://127.0.0.1:0"
+	}
+	defer ln.Close()
+	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp != nil {
+		return fmt.Sprintf("http://127.0.0.1:%d", tcp.Port)
+	}
+	return "http://127.0.0.1:0"
+}
+
 func ResolveDefaultServerURL(dataDir string) string {
 	if env := strings.TrimSpace(os.Getenv("KAMIYADOWN_SERVER")); env != "" {
 		return strings.TrimRight(env, "/")
 	}
-	if dataDir != "" {
+	if strings.TrimSpace(dataDir) != "" {
+		lockPath := filepath.Join(dataDir, "backend.lock.json")
+		if raw, err := os.ReadFile(lockPath); err == nil {
+			var meta struct {
+				Host string `json:"host"`
+				Port int    `json:"port"`
+			}
+			if json.Unmarshal(raw, &meta) == nil && meta.Port > 0 && meta.Port <= 65535 {
+				h := strings.Trim(strings.TrimSpace(meta.Host), "[]")
+				if h == "" {
+					h = "127.0.0.1"
+				}
+				return "http://" + net.JoinHostPort(h, fmt.Sprintf("%d", meta.Port))
+			}
+		}
 		cfgPath := filepath.Join(dataDir, "service-config.json")
 		if raw, err := os.ReadFile(cfgPath); err == nil {
 			var cfg struct {
@@ -88,56 +108,47 @@ func ResolveDefaultServerURL(dataDir string) string {
 				return fmt.Sprintf("http://127.0.0.1:%d", cfg.Port)
 			}
 		}
+		// Never fall through to live port 8098 when an explicit fresh --data-dir was requested.
+		return allocateEphemeralLoopbackURL()
 	}
 	return "http://127.0.0.1:8098"
 }
 
-func NewClient(baseURL, lanBaseURL string, timeout time.Duration) (*Client, error) {
+func NewClient(baseURL string, timeout time.Duration) (*Client, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	lanBaseURL = strings.TrimRight(strings.TrimSpace(lanBaseURL), "/")
-	if baseURL == "" && lanBaseURL == "" {
+	if baseURL == "" {
 		return nil, errors.New("后端地址不能为空")
 	}
-	if baseURL != "" {
-		if _, err := url.ParseRequestURI(baseURL); err != nil {
-			return nil, fmt.Errorf("后端地址无效：%s", baseURL)
-		}
+	u, err := url.ParseRequestURI(baseURL)
+	if err != nil {
+		return nil, fmt.Errorf("后端地址无效：%s", baseURL)
 	}
-	if lanBaseURL != "" {
-		if _, err := url.ParseRequestURI(lanBaseURL); err != nil {
-			return nil, fmt.Errorf("LAN 地址无效：%s", lanBaseURL)
+	if _, _, ok := isLoopbackURL(baseURL); !ok {
+		return nil, fmt.Errorf("拒绝连接非回环后端地址 %q：kamiyadown CLI 仅允许本机回环（127.0.0.1 / ::1 / localhost）", u.Host)
+	}
+	if strings.EqualFold(u.Hostname(), "localhost") {
+		if p := u.Port(); p != "" {
+			u.Host = net.JoinHostPort("127.0.0.1", p)
+		} else {
+			u.Host = "127.0.0.1"
 		}
+		baseURL = strings.TrimRight(u.String(), "/")
 	}
 	jar, _ := cookiejar.New(nil)
 	return &Client{
-		BaseURL:    baseURL,
-		LANBaseURL: lanBaseURL,
+		BaseURL: baseURL,
 		HTTP: &http.Client{
 			Jar: jar,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
 		},
 		Timeout: timeout,
 	}, nil
 }
 
-func (c *Client) targetBase(useLAN bool) (string, error) {
-	if useLAN {
-		if c.LANBaseURL == "" {
-			return "", errors.New("未指定 --lan-server 局域网工作台地址")
-		}
-		return c.LANBaseURL, nil
-	}
-	if c.BaseURL == "" {
-		return "", &HostAdminRequiredError{}
-	}
-	return c.BaseURL, nil
-}
-
-func (c *Client) DoJSON(ctx context.Context, useLAN bool, method, path string, query url.Values, body any, out any) (*APIResponse, error) {
-	base, err := c.targetBase(useLAN)
-	if err != nil {
-		return nil, err
-	}
-	target := base + path
+func (c *Client) DoJSON(ctx context.Context, method, path string, query url.Values, body any, out any) (*APIResponse, error) {
+	target := c.BaseURL + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
@@ -176,9 +187,6 @@ func (c *Client) DoJSON(ctx context.Context, useLAN bool, method, path string, q
 		if rawBody != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		if useLAN && c.CSRFToken != "" && method != http.MethodGet && method != http.MethodHead {
-			req.Header.Set(lanCSRFHeaderName, c.CSRFToken)
-		}
 		resp, reqErr = c.HTTP.Do(req)
 		if reqErr == nil {
 			break
@@ -191,6 +199,9 @@ func (c *Client) DoJSON(ctx context.Context, useLAN bool, method, path string, q
 		return nil, &BackendUnreachableError{Err: reqErr}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return nil, &IncompatibleBackendError{Reason: fmt.Sprintf("拒绝跟随 HTTP %d 重定向", resp.StatusCode)}
+	}
 
 	dataBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
 	if err != nil {
@@ -242,7 +253,6 @@ func CommitTempFile(tmpPath, outPath string, overwrite bool) error {
 		}
 		return nil
 	}
-	// Prefer non-clobbering hard link when supported on the destination filesystem.
 	if err := os.Link(tmpPath, outPath); err == nil {
 		_ = os.Remove(tmpPath)
 		return nil
@@ -250,7 +260,6 @@ func CommitTempFile(tmpPath, outPath string, overwrite bool) error {
 		_ = os.Remove(tmpPath)
 		return &FileExistsError{Path: outPath}
 	}
-	// Fallback when hard links are unsupported: re-check existence before atomic rename.
 	if _, statErr := os.Lstat(outPath); statErr == nil {
 		_ = os.Remove(tmpPath)
 		return &FileExistsError{Path: outPath}
@@ -326,15 +335,11 @@ func validateSniffedPayload(prefix []byte, kind ExpectedContentKind) error {
 	return nil
 }
 
-func (c *Client) DownloadToFile(ctx context.Context, useLAN bool, path string, query url.Values, outPath string, opts DownloadFileOptions) (int64, error) {
+func (c *Client) DownloadToFile(ctx context.Context, path string, query url.Values, outPath string, opts DownloadFileOptions) (int64, error) {
 	if err := ValidateFileDestination(outPath, opts.Overwrite); err != nil {
 		return 0, err
 	}
-	base, err := c.targetBase(useLAN)
-	if err != nil {
-		return 0, err
-	}
-	target := base + path
+	target := c.BaseURL + path
 	if len(query) > 0 {
 		target += "?" + query.Encode()
 	}
@@ -350,6 +355,9 @@ func (c *Client) DownloadToFile(ctx context.Context, useLAN bool, path string, q
 		return 0, &BackendUnreachableError{Err: err}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return 0, &IncompatibleBackendError{Reason: fmt.Sprintf("拒绝跟随 HTTP %d 重定向", resp.StatusCode)}
+	}
 	if resp.StatusCode == http.StatusUnauthorized {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		var api APIResponse
@@ -375,7 +383,6 @@ func (c *Client) DownloadToFile(ctx context.Context, useLAN bool, path string, q
 			return 0, err
 		}
 	}
-	// Re-check destination before creating temp file to fail fast if raced.
 	if err := ValidateFileDestination(outPath, opts.Overwrite); err != nil {
 		return 0, err
 	}

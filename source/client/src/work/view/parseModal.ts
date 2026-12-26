@@ -27,20 +27,8 @@ import {
     extractMultiTrackCatalog,
     MultiTrackCatalog,
 } from '../multitrack'
-import {
-    checkDirectModeEligibility,
-    checkStagingSpace,
-    DeliveryMode,
-    DIRECT_BUFFER_CHUNK_KIB,
-    DIRECT_BUFFER_GLOBAL_CAP_MIB,
-    DIRECT_BUFFER_TIERS,
-    DirectBufferTier,
-    getLANStatus,
-    StagingSpaceAssessment,
-} from '../../lan/data'
-import { isLANMode, WORKBENCH_CTX } from '../../lan/workbench'
 
-const { button, details, div, fieldset, h2, h3, input, legend, select, option, label, p, span, summary, ul, li } = van.tags
+const { button, details, div, h2, h3, input, select, option, label, p, span, summary, ul, li } = van.tags
 
 type Option = {
     workRoute: WorkRoute
@@ -101,26 +89,7 @@ export class ParseModalComp implements VanComponent {
         if (!first) return null
         return extractMultiTrackCatalog(first)
     })
-    /** 交付方式：local 本机保存 | staged 主机暂存（LAN 默认） | direct 直传 */
-    deliveryMode = van.state<DeliveryMode>('local')
-    /** 直传主机纯内存缓冲档位：small 4 MiB | medium 16 MiB（默认） | large 48 MiB */
-    directBufferTier = van.state<DirectBufferTier>('medium')
-    lanRunning = van.state(false)
     hostFolder = van.state('')
-    stagingSpace = van.state<StagingSpaceAssessment | null>(null)
-    stagingSpaceLoading = van.state(false)
-    stagingSpaceError = van.state('')
-    private deliveryModeTouched = false
-    private spaceCheckGen = 0
-    private spaceCheckTimer?: ReturnType<typeof setTimeout>
-    private spaceCheckAbort?: AbortController
-    directEligibility = van.derive(() => {
-        if (this.multiTrackEnabled.val) {
-            return { ok: false, reason: '直传模式暂不支持多轨 MKV 封装，请改选「主机暂存」或「本机保存」。', suggestMkv: false, notice: '' }
-        }
-        const wantDanmaku = this.downloadType.val !== 'audio' && this.includeDanmaku.val
-        return checkDirectModeEligibility(this.downloadType.val, this.containerMode.val, wantDanmaku)
-    })
 
     errorList: State<string[]> = van.state([])
     downloadError = van.state('')
@@ -150,12 +119,6 @@ export class ParseModalComp implements VanComponent {
 
         this.element.addEventListener('hidden.bs.modal', () => {
             this.parseGeneration++
-            this.spaceCheckGen++
-            clearTimeout(this.spaceCheckTimer)
-            this.spaceCheckAbort?.abort()
-            this.stagingSpace.val = null
-            this.stagingSpaceLoading.val = false
-            this.stagingSpaceError.val = ''
             this.allPlayInfo.val = []
             this.finishCount.val = this.totalCount.val
             for (const controller of this.abortControllers) {
@@ -178,27 +141,9 @@ export class ParseModalComp implements VanComponent {
         this.finishCount.val = 0
         this.errorList.val = []
         this.downloadError.val = ''
-        this.deliveryModeTouched = false
-        if (isLANMode()) {
-            this.lanRunning.val = true
-            this.deliveryMode.val = 'staged'
-            this.hostFolder.val = ''
-        } else {
-            getFields().then(f => {
-                if (version === this.parseGeneration) this.hostFolder.val = f.download_folder || ''
-            }).catch(() => {})
-            getLANStatus().then(st => {
-                if (version !== this.parseGeneration) return
-                const running = Boolean(st?.running)
-                this.lanRunning.val = running
-                if (this.deliveryModeTouched) return
-                if (running) {
-                    this.deliveryMode.val = 'staged'
-                } else {
-                    this.deliveryMode.val = 'local'
-                }
-            })
-        }
+        getFields().then(f => {
+            if (version === this.parseGeneration) this.hostFolder.val = f.download_folder || ''
+        }).catch(() => {})
         const collected: {
             page: PageInParseResult
             info: PlayInfo | null
@@ -265,71 +210,8 @@ export class ParseModalComp implements VanComponent {
         this.mtDefaultSub.val = ''
     }
 
-    private scheduleStagingSpaceCheck(immediate = false) {
-        clearTimeout(this.spaceCheckTimer)
-        if (!this.lanRunning.val || this.deliveryMode.val !== 'staged') {
-            this.spaceCheckGen++
-            this.spaceCheckAbort?.abort()
-            this.stagingSpace.val = null
-            this.stagingSpaceLoading.val = false
-            this.stagingSpaceError.val = ''
-            return
-        }
-        const run = () => { void this.refreshStagingSpace() }
-        if (immediate) {
-            run()
-            return
-        }
-        this.spaceCheckTimer = setTimeout(run, 120)
-    }
-
-    private async refreshStagingSpace() {
-        if (!this.lanRunning.val || this.deliveryMode.val !== 'staged') return
-        const selectedItems = this.allPlayInfo.val.filter(item => item.selected.val && item.info)
-        if (!selectedItems.length) {
-            this.stagingSpace.val = null
-            this.stagingSpaceLoading.val = false
-            this.stagingSpaceError.val = ''
-            return
-        }
-        const gen = ++this.spaceCheckGen
-        this.spaceCheckAbort?.abort()
-        const controller = new AbortController()
-        this.spaceCheckAbort = controller
-        this.stagingSpaceLoading.val = true
-        this.stagingSpaceError.val = ''
-        const payload = selectedItems.map(item => {
-            const sel = item.selection ? item.selection.val : this.resolveItemSelection({ info: item.info!, formatIndex: item.formatIndex })
-            return {
-                estimatedBytes: sel.estimatedBytes > 0 ? sel.estimatedBytes : 0,
-                downloadType: this.downloadType.val,
-                outputExt: sel.outputExt,
-                includeDanmaku: sel.wantDanmaku,
-            }
-        })
-        try {
-            const res = await checkStagingSpace(payload, controller.signal)
-            if (gen !== this.spaceCheckGen) return
-            this.stagingSpace.val = res
-        } catch (err) {
-            if (gen !== this.spaceCheckGen) return
-            if (err instanceof Error && err.name === 'AbortError') return
-            this.stagingSpace.val = {
-                status: 'unknown',
-                statusLabel: '暂时无法估算',
-                sizeBasis: 'unknown',
-                sizeBasisLabel: '未知',
-                estimatedOutputBytes: payload.reduce((acc, p) => acc + (p.estimatedBytes || 0), 0),
-                requiredPeakBytes: 0,
-                canSubmit: true,
-                directEligible: this.directEligibility.val.ok,
-                summary: '暂时无法检查主机空间，将允许降级提交。',
-                nextStep: '写入途中若空间不足，任务会中止并仅释放本任务临时占用，不会删除已有文件。',
-            }
-            this.stagingSpaceError.val = err instanceof Error ? err.message : ''
-        } finally {
-            if (gen === this.spaceCheckGen) this.stagingSpaceLoading.val = false
-        }
+    private scheduleStagingSpaceCheck(_immediate = false) {
+        // LAN staging removed in v2.4.0; local downloads go directly to download_folder.
     }
 
     async download() {
@@ -421,7 +303,6 @@ export class ParseModalComp implements VanComponent {
                         videoHeight: defV?.height || 0,
                         epid: info.page.epid || 0,
                         multiTrack: mtSpec,
-                        ...(this.deliveryMode.val !== 'local' ? { deliveryMode: this.deliveryMode.val } : {}),
                         duration: info.info!.dash.duration,
                         downloadType: defV && defA ? 'merge' : defV ? 'video' : 'audio',
                     }
@@ -464,8 +345,6 @@ export class ParseModalComp implements VanComponent {
                     videoWidth: activeVideoInfo.width,
                     videoHeight: activeVideoInfo.height,
                     epid: info.page.epid || 0,
-                    ...(this.deliveryMode.val !== 'local' ? { deliveryMode: this.deliveryMode.val } : {}),
-                    ...(this.deliveryMode.val === 'direct' ? { directBufferTier: this.directBufferTier.val } : {}),
                     ...(estimateSizeBytes(info.info!.dash.duration || 0, activeVideoInfo.bandwidth, activeAudioInfo.bandwidth, outputExt) > 0
                         ? { estimatedBytes: estimateSizeBytes(info.info!.dash.duration || 0, activeVideoInfo.bandwidth, activeAudioInfo.bandwidth, outputExt) }
                         : {}),
@@ -630,40 +509,10 @@ export class ParseModalComp implements VanComponent {
                 this.scheduleStagingSpaceCheck()
             }
         }
-        const makeDestCard = (value: DeliveryMode, title: string, desc: string) => label({
-            class: () => `choice-card ${this.deliveryMode.val === value ? 'is-selected' : ''}`,
-            for: `delivery-mode-${value}`,
-        },
-            input({
-                id: `delivery-mode-${value}`,
-                type: 'radio',
-                name: 'delivery-mode',
-                value,
-                checked: () => this.deliveryMode.val === value,
-                onchange: () => {
-                    this.deliveryModeTouched = true
-                    this.deliveryMode.val = value
-                    this.scheduleStagingSpaceCheck(value === 'staged')
-                },
-            }),
-            div({ class: 'choice-card-body' },
-                span({ class: 'choice-card-title' }, title),
-                span({ class: 'choice-card-desc' }, desc),
-            ),
-        )
         return div({ class: 'download-options' },
             div({ class: 'danmaku-option-block delivery-mode-block' },
-                h3({ class: 'modal-section-heading' }, '2. 文件去向'),
-                () => !this.lanRunning.val
-                    ? DestinationLine('local', () => destinationText('local', { isLAN: false, folder: this.hostFolder.val }))
-                    : div({ class: 'stack' },
-                        fieldset({ class: 'choice-card-group', role: 'radiogroup', 'aria-label': '选择文件去向' },
-                            legend({ class: 'visually-hidden' }, '选择文件去向'),
-                            makeDestCard('staged', '主机暂存后保存（默认 · 可续传）', '先下载到主机暂存区 → 就绪后点「保存到当前设备」，多设备可领取。'),
-                            makeDestCard('direct', '直传到当前设备（不留副本）', '确认后由主机直接传到当前设备，纯内存缓冲（4/16/48 MiB），不支持断点续传。'),
-                            makeDestCard('local', isLANMode() ? '仅保留在主机预设目录' : '仅本机保存（不开局域网领取）', isLANMode() ? '文件只保存在主机上，当前设备不会收到文件。' : '直接写入本机下载目录，不生成局域网领取码。'),
-                        ),
-                    ),
+                h3({ class: 'modal-section-heading' }, '2. 保存位置'),
+                () => DestinationLine('local', () => destinationText('local', { folder: this.hostFolder.val })),
             ),
             div({ class: 'stack' },
                 h3({ class: 'modal-section-heading' }, '3. 格式与弹幕'),
@@ -728,104 +577,6 @@ export class ParseModalComp implements VanComponent {
                     if (this.containerMode.val === 'mp4') return 'MP4 容器将输出同名外挂 .ass 字幕，本地播放器可自动加载。'
                     return '将自动使用 MKV 容器，无损内嵌默认 danmaku 高级字幕轨。'
                 }),
-            ),
-            div({ class: 'danmaku-option-block delivery-detail-block', hidden: () => !this.lanRunning.val },
-                () => {
-                    if (this.deliveryMode.val === 'direct') {
-                        const chk = this.directEligibility.val
-                        if (!chk.ok) {
-                            return div({ class: 'direct-mode-blocker', role: 'alert' },
-                                p(chk.reason),
-                                div({ class: 'direct-mode-actions' },
-                                    chk.suggestMkv ? button({
-                                        type: 'button',
-                                        class: 'btn btn-secondary btn-sm switch-to-mkv-btn',
-                                        onclick: () => { this.containerMode.val = 'mkv' },
-                                    }, '改选「MKV 容器」') : '',
-                                    button({
-                                        type: 'button',
-                                        class: 'btn btn-secondary btn-sm switch-to-staged-btn',
-                                        onclick: () => {
-                                            this.deliveryModeTouched = true
-                                            this.deliveryMode.val = 'staged'
-                                            this.scheduleStagingSpaceCheck(true)
-                                        },
-                                    }, '改选「主机暂存」'),
-                                ),
-                            )
-                        }
-                        const tierSpec = DIRECT_BUFFER_TIERS.find(t => t.tier === this.directBufferTier.val) || DIRECT_BUFFER_TIERS[1]
-                        return div({ class: 'direct-buffer-block' },
-                            p({ class: 'field-help direct-mode-notice' }, chk.notice || ''),
-                            label({ for: 'direct-buffer-tier', class: 'direct-buffer-label' }, '直传主机缓冲（纯内存 · 单流与 FFmpeg 合并均生效）'),
-                            select({
-                                id: 'direct-buffer-tier',
-                                class: 'form-select',
-                                value: this.directBufferTier,
-                                onchange: event => { this.directBufferTier.val = (event.target as HTMLSelectElement).value as DirectBufferTier },
-                            }, DIRECT_BUFFER_TIERS.map(t => option({ value: t.tier, selected: () => this.directBufferTier.val === t.tier }, `${t.label} · ${t.capacityMiB} MiB（纯内存）`))),
-                            div({ class: 'direct-buffer-spec', role: 'status' },
-                                p(() => `队列总容量：${tierSpec.capacityMiB} MiB（单次 I/O 块 ${DIRECT_BUFFER_CHUNK_KIB} KiB；收到首字节即发送，无需等缓冲填满）`),
-                                p(() => `主机内存占用：单任务峰值 ≤ ${tierSpec.capacityMiB} MiB（并发直传共享硬上限 ${DIRECT_BUFFER_GLOBAL_CAP_MIB} MiB）`),
-                                p('临时磁盘占用：0 B（纯内存，不在主机留完整副本，不静默转暂存）'),
-                                p({ class: 'direct-buffer-note' }, () => tierSpec.note),
-                            ),
-                        )
-                    }
-                    if (this.deliveryMode.val === 'staged') {
-                        const sp = this.stagingSpace.val
-                        const loading = this.stagingSpaceLoading.val
-                        const chk = this.directEligibility.val
-                        return div({ class: 'staging-space-wrap' },
-                            p({ class: 'field-help' }, '队列后台下载并合并一次，保存在主机暂存区，本机保存与局域网领取共享同一成品并支持断点续传。'),
-                            loading && !sp ? div({ class: 'staging-space-card is-unknown', role: 'status' },
-                                div({ class: 'staging-space-head' },
-                                    span({ class: 'space-badge is-unknown' }, '正在检查主机空间…'),
-                                ),
-                            ) : sp ? div({
-                                class: `staging-space-card is-${sp.status}`,
-                                'data-space-status': sp.status,
-                                role: sp.status === 'insufficient' ? 'alert' : 'status',
-                            },
-                                div({ class: 'staging-space-head' },
-                                    span({ class: `space-badge is-${sp.status}` }, sp.statusLabel),
-                                    span({ class: 'space-basis-tag' }, `体积：${sp.sizeBasisLabel}`),
-                                    loading ? span({ class: 'space-checking-note' }, '更新中…') : '',
-                                ),
-                                p({ class: 'staging-space-summary' }, sp.summary),
-                                sp.nextStep ? p({ class: 'staging-space-next' }, sp.nextStep) : '',
-                                (sp.status === 'insufficient' || sp.status === 'tight' || sp.status === 'unknown') ? div({ class: 'staging-space-actions' },
-                                    (sp.status === 'insufficient' || sp.status === 'tight') && sp.directEligible && chk.ok ? button({
-                                        type: 'button',
-                                        class: 'btn btn-secondary btn-sm staging-switch-direct-btn',
-                                        onclick: () => {
-                                            this.deliveryModeTouched = true
-                                            this.deliveryMode.val = 'direct'
-                                            this.scheduleStagingSpaceCheck()
-                                        },
-                                    }, '改选「直传」') : '',
-                                    (sp.status === 'insufficient' || sp.status === 'tight') && !chk.ok && chk.suggestMkv ? button({
-                                        type: 'button',
-                                        class: 'btn btn-secondary btn-sm staging-switch-mkv-direct-btn',
-                                        onclick: () => {
-                                            this.containerMode.val = 'mkv'
-                                            this.deliveryModeTouched = true
-                                            this.deliveryMode.val = 'direct'
-                                            this.scheduleStagingSpaceCheck()
-                                        },
-                                    }, '改选 MKV 并直传') : '',
-                                    button({
-                                        type: 'button',
-                                        class: 'btn btn-link btn-sm staging-recheck-btn',
-                                        disabled: () => this.stagingSpaceLoading.val,
-                                        onclick: () => this.scheduleStagingSpaceCheck(true),
-                                    }, '重新检查'),
-                                ) : '',
-                            ) : '',
-                        )
-                    }
-                    return ''
-                },
             ),
         )
     }
@@ -969,11 +720,8 @@ export class ParseModalComp implements VanComponent {
                     return `已选择 ${selected.val} / ${this.allPlayInfo.val.length} 项${est > 0 ? ` · 预计共 ${formatBytes(est)}` : ''}`
                 }),
                 () => DestinationLine(
-                    this.lanRunning.val ? this.deliveryMode.val : 'local',
-                    destinationText(this.lanRunning.val ? this.deliveryMode.val : 'local', {
-                        isLAN: isLANMode(),
-                        folder: isLANMode() ? '' : this.hostFolder.val,
-                    }),
+                    'local',
+                    destinationText('local', { folder: this.hostFolder.val }),
                     'modal-destination-line',
                 ),
             ),
@@ -989,7 +737,7 @@ export class ParseModalComp implements VanComponent {
                 button({ class: 'btn btn-secondary', 'data-bs-dismiss': 'modal', hidden: allFinish }, '取消解析'),
                 button({
                     class: 'btn btn-primary', hidden: () => !allFinish.val,
-                    disabled: () => !selected.val || this.downloadBtnDisabled.val || (this.deliveryMode.val === 'direct' && !this.directEligibility.val.ok) || (this.deliveryMode.val === 'staged' && Boolean(this.stagingSpace.val && this.stagingSpace.val.status === 'insufficient' && !this.stagingSpace.val.canSubmit)),
+                    disabled: () => !selected.val || this.downloadBtnDisabled.val,
                     onclick: () => this.download(),
                 }, Icon('download'), () => this.downloadBtnDisabled.val ? '正在添加…' : '开始下载'),
             ),

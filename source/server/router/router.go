@@ -3,22 +3,37 @@
 package router
 
 import (
-	"kamiyadown/danmaku"
-	"kamiyadown/lan"
-	"kamiyadown/service"
-	"kamiyadown/task"
 	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
+	"kamiyadown/common"
+	"kamiyadown/danmaku"
+	"kamiyadown/service"
+	"kamiyadown/task"
 	"kamiyadown/util"
 	"kamiyadown/util/res_error"
-	"strconv"
 )
+
+var (
+	mainHTTPServer *http.Server
+	managedMode    bool
+	exitProcess    = os.Exit
+)
+
+func SetMainServer(srv *http.Server) {
+	mainHTTPServer = srv
+}
+
+func SetManagedMode(m bool) {
+	managedMode = m
+}
 
 func API() *http.ServeMux {
 	router := http.NewServeMux()
@@ -49,24 +64,29 @@ func API() *http.ServeMux {
 	router.HandleFunc("/downloadDanmaku", downloadDanmaku)
 	router.HandleFunc("/getSeasonsArchivesListFirstBvid", getSeasonsArchivesListFirstBvid)
 	router.HandleFunc("/getFavList", getFavList)
-	router.HandleFunc("/lan/status", lanStatus)
-	router.HandleFunc("/lan/config", lanSaveConfig)
-	router.HandleFunc("/lan/claims/create", lanCreateClaim)
-	router.HandleFunc("/lan/claims", lanListClaims)
-	router.HandleFunc("/lan/claims/revoke", lanRevokeClaim)
-	router.HandleFunc("/lan/stage/clean", lanCleanStage)
-	router.HandleFunc("/lan/devices", lanDevices)
-	router.HandleFunc("/lan/handoff", lanHandoff)
-	router.HandleFunc("/lan/qrcode", lanQRCode)
-	router.HandleFunc("/lan/sessions/revoke", lanRevokeAllSessions)
-	router.HandleFunc("/lan/recovery/revoke", lanRevokeTaskRecovery)
-	router.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		apiHealth(w, r, "local")
-	})
-	router.HandleFunc("/workbench/context", localWorkbenchContext)
-	router.HandleFunc("/workbench/staging/check", localStagingSpaceCheck)
-	router.HandleFunc("/saveStaged", saveStaged)
+	router.HandleFunc("/health", apiHealth)
 	return router
+}
+
+func apiHealth(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	util.Res{
+		Success: true,
+		Data: map[string]any{
+			"ok":              true,
+			"app":             service.AppName,
+			"protocolVersion": service.ProtocolVersion,
+			"dataDirId":       service.GetDataDirID(),
+			"version":         common.VersionTag,
+			"author":          common.Author,
+			"mode":            service.LocalMode,
+			"hostOs":          runtime.GOOS,
+			"uptimeSeconds":   int64(time.Since(service.BootTime()).Seconds()),
+			"managed":         managedMode,
+			"ffmpeg":          util.FFmpegStatus(),
+			"recovery":        service.GetRecoveryReport(),
+		},
+	}.Write(w)
 }
 
 func getRedirectedLocation(w http.ResponseWriter, r *http.Request) {
@@ -74,12 +94,12 @@ func getRedirectedLocation(w http.ResponseWriter, r *http.Request) {
 		res_error.Send(w, res_error.ParamError)
 		return
 	}
-	url := r.FormValue("url")
-	if !util.IsValidURL(url) {
+	u := r.FormValue("url")
+	if !util.IsValidURL(u) {
 		res_error.Send(w, res_error.URLFormatError)
 		return
 	}
-	if location, err := util.GetRedirectedLocation(url); err != nil {
+	if location, err := util.GetRedirectedLocation(u); err != nil {
 		res_error.Send(w, res_error.NoLocationError)
 		return
 	} else {
@@ -88,19 +108,17 @@ func getRedirectedLocation(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-var exitProcess = os.Exit
-
 func StopApplication() {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	if mainHTTPServer != nil {
 		_ = mainHTTPServer.Shutdown(ctx)
 	}
-	lan.GlobalManager.Shutdown(ctx)
 	task.Shutdown(ctx)
 	util.CloseDatabase()
 	service.CloseRollingLogger()
 }
+
 func quit(w http.ResponseWriter, r *http.Request) {
 	util.Res{Success: true, Message: "退出成功"}.Write(w)
 	if flusher, ok := w.(http.Flusher); ok {
@@ -111,7 +129,6 @@ func quit(w http.ResponseWriter, r *http.Request) {
 
 func getFields(w http.ResponseWriter, r *http.Request) {
 	db := util.MustGetDB()
-
 	fields, err := util.GetFields(db, util.FieldUtil{}.AllowSelect()...)
 	if err != nil {
 		util.Res{Success: false, Message: err.Error()}.Write(w)
@@ -127,7 +144,6 @@ func saveFields(w http.ResponseWriter, r *http.Request) {
 	}
 	defer r.Body.Close()
 	var body [][2]string
-
 	err := json.NewDecoder(r.Body).Decode(&body)
 	if err != nil {
 		util.Res{Success: false, Message: "参数错误"}.Write(w)
@@ -135,7 +151,6 @@ func saveFields(w http.ResponseWriter, r *http.Request) {
 	}
 
 	db := util.MustGetDB()
-
 	fu := util.FieldUtil{}
 
 	for _, d := range body {
@@ -143,7 +158,6 @@ func saveFields(w http.ResponseWriter, r *http.Request) {
 			util.Res{Success: false, Message: fmt.Sprintf("字段 %s 不允许修改", d[0])}.Write(w)
 			return
 		}
-
 		if d[0] == "download_folder" {
 			if strings.TrimSpace(d[1]) == "" {
 				util.Res{Message: "请输入下载目录"}.Write(w)
@@ -162,7 +176,16 @@ func saveFields(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-
+		if d[0] == "ffmpeg_path" {
+			val := strings.TrimSpace(d[1])
+			if val != "" {
+				info, serr := os.Stat(val)
+				if serr != nil || info.IsDir() {
+					util.Res{Success: false, Message: fmt.Sprintf("指定的 FFmpeg 可执行文件无效：%s", val)}.Write(w)
+					return
+				}
+			}
+		}
 		if d[0] == "max_concurrent_downloads" {
 			val, convErr := strconv.Atoi(d[1])
 			if convErr != nil || val < 1 || val > 8 {
@@ -221,6 +244,8 @@ func saveFields(w http.ResponseWriter, r *http.Request) {
 			if val, convErr := strconv.Atoi(d[1]); convErr == nil {
 				task.SetDownloadThreads(val)
 			}
+		} else if d[0] == "ffmpeg_path" {
+			util.SetConfiguredFFmpegPath(strings.TrimSpace(d[1]))
 		} else if strings.HasPrefix(d[0], "danmaku_") {
 			danmakuUpdated = true
 		}

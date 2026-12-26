@@ -15,9 +15,10 @@ body { max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6
 <h1>源码与许可</h1>
 <p>kamiyadown 的本项目修改部分采用 GNU AGPL v3。对应源码可免费取得，并附带原上游 Apache License 2.0 以及第三方许可、依赖来源和构建材料。</p>
 <a id="download" class="download" href="/corresponding-source.zip" download>下载本发行构建的对应源码 ZIP</a>
-<p><a href="/SOURCE-OFFER.txt" id="checksum" hidden>查看源码 ZIP 的校验信息</a></p>\n<p id="state" role="status">正在确认源码文件…</p>
+<p><a href="/SOURCE-OFFER.txt" id="checksum" hidden>查看源码 ZIP 的校验信息</a></p>
+<p id="state" role="status">正在确认源码文件…</p>
 <p><a href="/">返回 kamiyadown 工作台</a></p>
-<noscript><p>正式发行包中的源码下载地址为上方链接；如果是开发构建，请向部署者取得对应源码。</p></noscript>
+<noscript><p>正式发行包中的对应源码文件（kamiyadown-v2.4.0-corresponding-source.zip）与安装程序一并发布，校验信息见 SOURCE-OFFER.txt。</p></noscript>
 </main>
 <script>
 (async () => {
@@ -26,10 +27,11 @@ body { max-width: 42rem; margin: 3rem auto; padding: 0 1.25rem; line-height: 1.6
   try {
     const r = await fetch('/corresponding-source.zip', { method: 'HEAD', cache: 'no-store', credentials: 'omit' });
     if (!r.ok || !r.headers.get('Content-Length') || Number(r.headers.get('Content-Length')) <= 0) throw Error('missing');
-    document.getElementById('checksum').hidden = false;\n    state.textContent = '与此发行构建配套的源码可直接从本机服务下载，不需要登录或领取码。';
+    document.getElementById('checksum').hidden = false;
+    state.textContent = '与此发行构建配套的对应源码（kamiyadown-v2.4.0-corresponding-source.zip）可直接从本机下载，不需要登录。';
   } catch (_) {
     link.hidden = true;
-    state.textContent = '此开发构建未附源码 ZIP；请从部署者取得与当前构建相符的对应源码。正式发行必须附带该存档。';
+    state.textContent = '对应源码 ZIP（kamiyadown-v2.4.0-corresponding-source.zip）与正式发行安装包一并独立发布，校验值见 SOURCE-OFFER.txt。';
   }
 })();
 </script>

@@ -13,6 +13,7 @@ func (f FieldUtil) AllowSelect() []string {
 		"danmaku_area",
 		"danmaku_font_scale",
 		"danmaku_overlap",
+		"ffmpeg_path",
 	}
 }
 
@@ -25,6 +26,7 @@ func (f FieldUtil) AllowUpdate() []string {
 		"danmaku_area",
 		"danmaku_font_scale",
 		"danmaku_overlap",
+		"ffmpeg_path",
 	}
 }
 

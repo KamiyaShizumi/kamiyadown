@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"time"
@@ -15,6 +16,7 @@ import (
 
 type BiliClient struct {
 	SESSDATA   string
+	PublicOnly bool         // Explicit unlogged-in public metadata/stream mode (no Cookie header).
 	HTTPClient *http.Client // Optional injected transport for deterministic tests.
 	Context    context.Context
 }
@@ -92,6 +94,7 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 		contentRange := response.Header.Get("Content-Range")
 		retryAfterRaw := response.Header.Get("Retry-After")
 		retryAfter, retryAfterValid := parseRetryAfter(retryAfterRaw, time.Now())
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		response.Body.Close()
 		return nil, &HTTPStatusError{
 			Code:            response.StatusCode,
@@ -107,7 +110,9 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 // MakeHeader 生成请求头
 func (client *BiliClient) MakeHeader() http.Header {
 	header := http.Header{}
-	header.Set("Cookie", "SESSDATA="+client.SESSDATA)
+	if client.SESSDATA != "" && !client.PublicOnly {
+		header.Set("Cookie", "SESSDATA="+client.SESSDATA)
+	}
 	header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
 	header.Set("Referer", "https://www.bilibili.com")
 	return header
@@ -155,7 +160,7 @@ func (client *BiliClient) NewQRInfo() (*QRInfo, error) {
 }
 
 func (client *BiliClient) getWbiKeyRemote() (wbiKey string, err error) {
-	if client.SESSDATA == "" {
+	if client.SESSDATA == "" && !client.PublicOnly {
 		return "", errors.New("SESSDATA 不能为空")
 	}
 	response, err := client.SimpleGET("https://api.bilibili.com/x/web-interface/nav", nil)

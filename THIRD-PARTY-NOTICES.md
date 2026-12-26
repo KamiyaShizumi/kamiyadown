@@ -11,5 +11,6 @@
 - **当前已核实的依赖原始文本**：请查阅 [third_party/manifest.json](third_party/manifest.json) 与相邻 licenses 目录。清单按实际 Go 二进制模块版本、npm 锁文件和前端生产模块图记录来源、哈希、原始许可、NOTICE 与 PATENTS。构建辅助工具和运行时依赖分别标明；没有许可的源码不应自行补造。
 - **Go / SQLite**：Go 标准库与现代 Go 封装的 SQLite 依赖使用随模块保存的 BSD 类许可或各自其他许可；不以 SQLite C 核心的 public domain 声明替代 Go 包和其他库的原始版权材料。
 - **Plyr 图标资源**：现用的 source/client/src/assets/plyr.svg 与锁定 Plyr npm 包发行的 dist/plyr.svg 字节一致，保留其 MIT 原始文本。
-- **FFmpeg**：公开候选不再打包未经完整对应源码/许可核验的 FFmpeg 二进制，而由使用者独立提供可用版本。本机已有程序与本地验证方式不受影响。
+- **FFmpeg**：v2.4.0 统一发行包绝不捆绑未经完整对应源码/许可核验的 FFmpeg 二进制，而由使用者独立安装（Windows/macOS/Linux 均可在「设置 → 外部 FFmpeg」或 `kdown config set --ffmpeg` 指定路径）。本机已有程序与本地验证方式不受影响。
+- **Go 工具链（v2.4.0 构建）**：已收录 `go1.27.3` 的原始 `LICENSE` 与 `PATENTS` 至 `third_party/licenses/go-toolchain/go1.27.3/` 并登记于 `third_party/manifest.json`。
 - **修改声明**：精确上游 commit 的改动文件列表及对应声明见 [source/UPSTREAM-MODIFICATIONS.md](source/UPSTREAM-MODIFICATIONS.md)。Setup/归档公开之前仍须检查附带材料与实际构建相符。

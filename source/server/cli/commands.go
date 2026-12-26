@@ -11,6 +11,7 @@ import (
 	"io"
 	"kamiyadown/bilibili"
 	"kamiyadown/common"
+	"kamiyadown/service"
 	"kamiyadown/task"
 	"net/url"
 	"os"
@@ -51,15 +52,16 @@ func DefaultEnv() Env {
 
 type GlobalFlags struct {
 	Server         string
-	ServerExplicit bool
-	LANServer      string
 	DataDir        string
 	Timeout        time.Duration
 	NonInteractive bool
+	NoAutostart    bool
+	Public         bool
 	Yes            bool
 	NoColor        bool
 	InvertQR       bool
 	Pretty         bool
+	RemovedLANFlag bool
 }
 
 type Runner struct {
@@ -73,18 +75,10 @@ func (r *Runner) isInteractive() bool {
 	return !r.global.NonInteractive && r.env.IsTTYIn && r.env.IsTTYErr
 }
 
-func (r *Runner) useLANWorkbench() bool {
-	return r.client != nil && r.client.LANBaseURL != ""
-}
+const removedLANMsg = "局域网托管、认领与跨设备传输功能已在 v2.4.0 完整移除，kamiyadown 现为纯本机 GUI+CLI 下载工具"
 
-func (r *Runner) requireHostAdmin(cmd string) *Envelope {
-	if r.useLANWorkbench() && r.client.BaseURL == "" {
-		e := NewErrorEnvelope(cmd, ExitAuthOrConfirm, "HOST_ADMIN_REQUIRED",
-			"当前仅指定了 --lan-server，该命令需要本机管理员后端，不能在受限局域网工作台模式下执行",
-			"如需本机管理请使用 --server 指定本机管理地址", nil)
-		return &e
-	}
-	return nil
+func featureRemovedEnvelope(cmd string) Envelope {
+	return NewErrorEnvelope(cmd, ExitUsage, "FEATURE_REMOVED", removedLANMsg, "请直接使用本机模式（默认 local）", nil)
 }
 
 func Run(args []string, env Env) int {
@@ -96,12 +90,17 @@ func Run(args []string, env Env) int {
 		_ = WriteEnvelope(env.Stdout, NewErrorEnvelope("kdown", ExitUsage, "INVALID_ARGS", err.Error(), "运行 kdown --help 查看用法", nil), gf.Pretty)
 		return ExitUsage
 	}
+	if gf.RemovedLANFlag {
+		e := featureRemovedEnvelope("kdown")
+		_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
+		return e.ExitCode
+	}
 	if showVersion {
 		_ = WriteEnvelope(env.Stdout, NewOKEnvelope("version", map[string]any{
 			"name":           "kdown",
 			"version":        CLIVersion,
 			"schema_version": SchemaVersion,
-			"author":         "KamiyaShizumi",
+			"author":         common.Author,
 		}), gf.Pretty)
 		return ExitOK
 	}
@@ -118,18 +117,23 @@ func Run(args []string, env Env) int {
 			return ExitUsage
 		}
 	}
+	if rest[0] == "lan" {
+		e := featureRemovedEnvelope("lan")
+		_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
+		return e.ExitCode
+	}
+	if hasRemovedDeliveryFlag(rest) {
+		e := featureRemovedEnvelope(rest[0])
+		_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
+		return e.ExitCode
+	}
 
+	explicitServer := gf.Server != "" || strings.TrimSpace(os.Getenv("KAMIYADOWN_SERVER")) != ""
 	serverURL := gf.Server
 	if serverURL == "" {
-		if envSrv := strings.TrimSpace(os.Getenv("KAMIYADOWN_SERVER")); envSrv != "" {
-			serverURL = envSrv
-			gf.ServerExplicit = true
-		} else if gf.LANServer == "" {
-			// Only default to local host admin when --lan-server is not specified.
-			serverURL = ResolveDefaultServerURL(gf.DataDir)
-		}
+		serverURL = ResolveDefaultServerURL(gf.DataDir)
 	}
-	client, err := NewClient(serverURL, gf.LANServer, gf.Timeout)
+	client, err := NewClient(serverURL, gf.Timeout)
 	if err != nil {
 		_ = WriteEnvelope(env.Stdout, NewErrorEnvelope(rest[0], ExitUsage, "INVALID_SERVER", err.Error(), "", nil), gf.Pretty)
 		return ExitUsage
@@ -145,6 +149,36 @@ func Run(args []string, env Env) int {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, gf.Timeout)
 		defer cancel()
+	}
+
+	// Auto-start a managed loopback backend only in default local mode (no explicit --server).
+	skipBootstrap := explicitServer || rest[0] == "version" || rest[0] == "help" ||
+		(rest[0] == "server" && len(rest) > 1 && (rest[1] == "status" || rest[1] == "stop" || rest[1] == "quit"))
+	if !skipBootstrap && !gf.NoAutostart {
+		if _, berr := EnsureBackend(ctx, serverURL, gf.DataDir, gf.NoAutostart); berr != nil {
+			var incompatErr *IncompatibleBackendError
+			if errors.As(berr, &incompatErr) {
+				e := mapErr(rest[0], berr)
+				_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
+				return e.ExitCode
+			}
+			// Do not fail pure session/interactive startup if backend is explicitly down; individual calls report accurately.
+			if rest[0] != "session" {
+				e := mapErr(rest[0], &BackendUnreachableError{Err: berr})
+				_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
+				return e.ExitCode
+			}
+		}
+	} else if explicitServer && rest[0] != "version" && rest[0] != "help" && rest[0] != "session" && rest[0] != "interactive" {
+		expectedID := ""
+		if strings.TrimSpace(gf.DataDir) != "" {
+			expectedID = service.ComputeDataDirID(gf.DataDir)
+		}
+		if _, perr := ProbeBackendHealth(ctx, serverURL, expectedID, 800*time.Millisecond); perr != nil {
+			e := mapErr(rest[0], perr)
+			_ = WriteEnvelope(env.Stdout, e, gf.Pretty)
+			return e.ExitCode
+		}
 	}
 
 	envOut := r.dispatch(ctx, rest)
@@ -172,6 +206,10 @@ func parseGlobalFlags(args []string) (GlobalFlags, []string, bool, bool, error) 
 			showVersion = true
 		case a == "--non-interactive":
 			gf.NonInteractive = true
+		case a == "--no-autostart":
+			gf.NoAutostart = true
+		case a == "--public":
+			gf.Public = true
 		case a == "--yes" || a == "-y":
 			gf.Yes = true
 		case a == "--no-color":
@@ -180,18 +218,16 @@ func parseGlobalFlags(args []string) (GlobalFlags, []string, bool, bool, error) 
 			gf.InvertQR = true
 		case a == "--pretty":
 			gf.Pretty = true
+		case a == "--lan-server" && i+1 < len(args):
+			i++
+			gf.RemovedLANFlag = true
+		case a == "--lan-server" || strings.HasPrefix(a, "--lan-server="):
+			gf.RemovedLANFlag = true
 		case a == "--server" && i+1 < len(args):
 			i++
 			gf.Server = args[i]
-			gf.ServerExplicit = true
 		case strings.HasPrefix(a, "--server="):
 			gf.Server = strings.TrimPrefix(a, "--server=")
-			gf.ServerExplicit = true
-		case a == "--lan-server" && i+1 < len(args):
-			i++
-			gf.LANServer = args[i]
-		case strings.HasPrefix(a, "--lan-server="):
-			gf.LANServer = strings.TrimPrefix(a, "--lan-server=")
 		case a == "--data-dir" && i+1 < len(args):
 			i++
 			gf.DataDir = args[i]
@@ -221,6 +257,30 @@ func parseGlobalFlags(args []string) (GlobalFlags, []string, bool, bool, error) 
 	return gf, rest, showHelp, showVersion, nil
 }
 
+func hasRemovedDeliveryFlag(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--delivery" && i+1 < len(args) {
+			v := strings.ToLower(strings.TrimSpace(args[i+1]))
+			if v == "staged" || v == "direct" || v == "lan" {
+				return true
+			}
+			i++
+			continue
+		}
+		if strings.HasPrefix(a, "--delivery=") {
+			v := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(a, "--delivery=")))
+			if v == "staged" || v == "direct" || v == "lan" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func mapErr(command string, err error) Envelope {
 	if err == nil {
 		return NewOKEnvelope(command, nil)
@@ -229,17 +289,17 @@ func mapErr(command string, err error) Envelope {
 	if errors.As(err, &authErr) {
 		return NewErrorEnvelope(command, ExitAuthOrConfirm, "AUTH_REQUIRED", authErr.Error(), "运行 kdown auth login 或在 GUI 中登录", nil)
 	}
-	var hostErr *HostAdminRequiredError
-	if errors.As(err, &hostErr) {
-		return NewErrorEnvelope(command, ExitAuthOrConfirm, "HOST_ADMIN_REQUIRED", hostErr.Error(), "如需本机管理请使用 --server 指定本机管理地址", nil)
-	}
 	var existsErr *FileExistsError
 	if errors.As(err, &existsErr) {
 		return NewErrorEnvelope(command, ExitError, "FILE_EXISTS", existsErr.Error(), "目标文件已存在并已保留；如需覆盖请显式传入 --overwrite", nil)
 	}
+	var incompatErr *IncompatibleBackendError
+	if errors.As(err, &incompatErr) {
+		return NewErrorEnvelope(command, ExitBackendOrEnv, "INCOMPATIBLE_BACKEND", incompatErr.Error(), "确认端口上运行的是相同版本且匹配数据目录的 kamiyadown 本机服务", nil)
+	}
 	var unreachErr *BackendUnreachableError
 	if errors.As(err, &unreachErr) {
-		return NewErrorEnvelope(command, ExitBackendOrEnv, "BACKEND_UNREACHABLE", unreachErr.Error(), "确认 kamiyadown 后端正在运行，或使用 --server 指定地址", nil)
+		return NewErrorEnvelope(command, ExitBackendOrEnv, "BACKEND_UNREACHABLE", unreachErr.Error(), "确认 kamiyadown 主程序已安装并与 kdown 位于同一产品目录，或使用 --server 指定地址", nil)
 	}
 	if errors.Is(err, context.Canceled) {
 		return NewErrorEnvelope(command, ExitCanceledOrTimeout, "CANCELED", "操作已取消", "", nil)
@@ -248,6 +308,24 @@ func mapErr(command string, err error) Envelope {
 		return NewErrorEnvelope(command, ExitCanceledOrTimeout, "TIMEOUT", "操作超时", "可增大 --timeout 后重试", nil)
 	}
 	return NewErrorEnvelope(command, ExitError, "OPERATION_FAILED", err.Error(), "", nil)
+}
+
+func newErrorWithData(command string, exitCode int, code, message, hint string, data any) Envelope {
+	if exitCode == ExitOK {
+		exitCode = ExitError
+	}
+	return Envelope{
+		SchemaVersion: SchemaVersion,
+		Command:       command,
+		ExitCode:      exitCode,
+		OK:            false,
+		Data:          data,
+		Error: &CLIError{
+			Code:    code,
+			Message: RedactSecrets(message),
+			Hint:    RedactSecrets(hint),
+		},
+	}
 }
 
 func (r *Runner) dispatch(ctx context.Context, args []string) Envelope {
@@ -264,7 +342,7 @@ func (r *Runner) dispatch(ctx context.Context, args []string) Envelope {
 		writeHelp(r.env.Stdout)
 		return NewOKEnvelope("help", map[string]any{"shown": true})
 	case "version":
-		return NewOKEnvelope("version", map[string]any{"name": "kdown", "version": CLIVersion, "schema_version": SchemaVersion})
+		return NewOKEnvelope("version", map[string]any{"name": "kdown", "version": CLIVersion, "schema_version": SchemaVersion, "author": common.Author})
 	case "health":
 		return r.cmdHealth(ctx)
 	case "server":
@@ -292,7 +370,7 @@ func (r *Runner) dispatch(ctx context.Context, args []string) Envelope {
 	case "startup":
 		return r.cmdStartup(ctx, rest)
 	case "lan":
-		return r.cmdLAN(ctx, rest)
+		return featureRemovedEnvelope("lan")
 	case "session":
 		if r.inSession {
 			return NewErrorEnvelope("session", ExitUsage, "NESTED_SESSION_FORBIDDEN", "当前已在 JSONL 会话中，禁止嵌套启动 session", "请直接发送具体子命令或 exit", nil)
@@ -314,44 +392,41 @@ func buildStructuredHelp() map[string]any {
 		"version":        CLIVersion,
 		"schema_version": SchemaVersion,
 		"commands": []string{
-			"help", "version", "health", "auth status", "auth login", "auth logout",
+			"help", "version", "health", "server status", "server start", "server stop", "server quit",
+			"auth status", "auth login", "auth logout",
 			"parse", "popular", "inspect", "plan", "download",
 			"queue list", "queue active", "queue show", "queue watch",
 			"queue prioritize", "queue hold", "queue resume", "queue cancel",
 			"queue retry", "queue delete", "queue save", "queue danmaku", "queue reveal", "queue export-csv",
 			"config get", "config set", "startup status", "startup enable", "startup disable",
-			"lan status", "lan config", "lan space-check", "lan devices", "lan handoff",
-			"lan claim create", "lan claim list", "lan claim revoke", "lan claim info", "lan claim download",
-			"lan stage clean", "lan sessions revoke-all",
-			"lan workbench consent", "lan workbench logout",
-			"lan recovery create", "lan recovery status", "lan recovery revoke", "lan recovery recover",
-			"server quit", "exit", "quit",
+			"exit", "quit",
 		},
 		"exit_codes": map[string]string{
 			"0": "成功",
 			"1": "操作失败、部分失败、目标文件已存在或请求的媒体轨不可用",
-			"2": "参数或 JSON 输入错误（含嵌套 session/interactive）",
-			"3": "未登录/未授权、需要 --yes 确认或当前仅限 LAN 模式",
-			"4": "后端不可达或环境错误",
+			"2": "参数错误、已移除功能（FEATURE_REMOVED）或 JSON 输入错误（含嵌套 session/interactive）",
+			"3": "未登录（AUTH_REQUIRED）或需要 --yes 确认（CONFIRMATION_REQUIRED）",
+			"4": "本机后端不可达或环境错误",
 			"5": "用户取消（Ctrl-C）或超时",
 		},
 	}
 }
 
 func writeHelp(w io.Writer) {
-	fmt.Fprint(w, `kdown — kamiyadown 命令行工具（与桌面/局域网工作台共享同一后端与登录态）
+	fmt.Fprint(w, `kdown — kamiyadown 统一命令行工具（纯本机模式，与 GUI 共享同一后端、配置与登录态）
 
 用法:
   kdown [全局选项] <命令> [子命令] [选项] [参数]
   kdown                       # 交互终端下进入引导菜单
 
 全局选项:
-  --server URL         后端管理地址（默认 KAMIYADOWN_SERVER 或 data-dir 配置或 http://127.0.0.1:8098）
-  --lan-server URL     局域网工作台/领取地址（用于 lan claim info/download 与 workbench）
-  --data-dir DIR       数据目录（用于读取 service-config.json 端口）
-  --timeout DUR        请求超时（默认 60s）
+  --server URL         本机回环后端地址（默认 KAMIYADOWN_SERVER 或 data-dir 配置或 http://127.0.0.1:8098）
+  --data-dir DIR       数据目录（用于读取 service-config.json 端口及受管后端锁文件）
+  --timeout DUR        单条请求超时（默认 60s；session 中按单条命令生效）
+  --no-autostart       禁止在后端未运行时自动拉起受管本机回环后端
+  --public             显式以未登录公开模式解析/下载公开免登录样片（不带 Cookie）
   --non-interactive    无人值守模式（绝不阻塞等待输入或输出二维码）
-  --yes, -y            显式确认危险/变更操作（delete / logout / startup / revoke / clean / quit）
+  --yes, -y            显式确认危险/变更操作（delete / logout / startup / quit）
   --no-color           关闭终端 ANSI 颜色（默认自动尊重 NO_COLOR）
   --invert-qr          反转终端二维码极性（适用于不支持背景色的黑白终端）
   --pretty             美化 JSON 输出
@@ -359,7 +434,8 @@ func writeHelp(w io.Writer) {
   --help, -h           显示本帮助
 
 常用命令:
-  health                          检查后端健康状态
+  health                          检查本机后端与外部 FFmpeg 状态
+  server status|start|stop|quit   查看/拉起/优雅停止本机回环后端
   auth status|login|logout        共享登录态检查、终端方块二维码扫码登录、退出登录
   login / logout                  auth login / auth logout 简写
   parse <input>                   解析 BV/EP/SS/收藏夹/合集/b23.tv/分享文本
@@ -368,19 +444,17 @@ func writeHelp(w io.Writer) {
   plan <input...> [选项]          预检下载计划（不创建任务、不静默降档）
   download <input...> [选项]      创建单条或批量下载任务（支持 --batch / --wait / --multitrack）
   queue list|active|show|watch|prioritize|hold|resume|cancel|retry|delete|save|danmaku|reveal|export-csv
-  config get|set                  读写下载目录、并发数、下载档位（normal/fast/ultra/max）与弹幕样式
+  config get|set                  读写下载目录、外部 FFmpeg 路径、并发数、下载档位（normal/fast/ultra/max）与弹幕样式
   startup status|enable|disable   查看或显式开关登录后自启
-  lan status|config|space-check|claim|stage|devices|handoff|sessions|workbench|recovery
   session                         JSONL 长连接会话（stdin 逐行请求，stdout 逐行带 id 的 JSON 响应）
-  server quit --yes               请求后端优雅退出
 
 退出码:
   0 成功（warnings 可在 data 中查看）
-  1 运行/批次部分失败或请求的媒体轨不可用
-  2 参数或 JSON 输入错误
+  1 运行/批次部分失败、目标文件已存在（FILE_EXISTS）或请求的媒体轨不可用
+  2 参数错误、已移除功能（FEATURE_REMOVED）或 JSON 输入错误
   3 需要登录（AUTH_REQUIRED）或需要 --yes 确认（CONFIRMATION_REQUIRED）
-  4 无法连接后端或环境错误
-  5 用户取消（Ctrl-C）或超时
+  4 无法连接本机后端或环境错误
+  5 用户取消（Ctrl-C）、任务已取消（TASK_CANCELED）或请求超时
 `)
 }
 
@@ -390,8 +464,6 @@ func newFS(name string) *flag.FlagSet {
 	return fs
 }
 
-// parseInterspersed allows flags to appear before OR after positional arguments
-// (e.g. `kdown download BV1... --quality 80 --wait`), while honoring `--`.
 func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 	var flags, pos []string
 	for i := 0; i < len(args); i++ {
@@ -429,7 +501,7 @@ func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
 
 func (r *Runner) cmdHealth(ctx context.Context) Envelope {
 	var data map[string]any
-	api, err := r.client.DoJSON(ctx, r.useLANWorkbench(), "GET", "/api/health", nil, nil, &data)
+	api, err := r.client.DoJSON(ctx, "GET", "/api/health", nil, nil, &data)
 	if err != nil {
 		return mapErr("health", err)
 	}
@@ -440,23 +512,45 @@ func (r *Runner) cmdHealth(ctx context.Context) Envelope {
 }
 
 func (r *Runner) cmdServer(ctx context.Context, args []string) Envelope {
-	if e := r.requireHostAdmin("server quit"); e != nil {
-		return *e
+	if len(args) == 0 {
+		args = []string{"status"}
 	}
-	if len(args) == 0 || args[0] != "quit" {
-		return NewErrorEnvelope("server", ExitUsage, "INVALID_ARGS", "用法：kdown server quit --yes", "", nil)
+	switch args[0] {
+	case "status":
+		var data map[string]any
+		api, err := r.client.DoJSON(ctx, "GET", "/api/health", nil, nil, &data)
+		if err != nil {
+			var ue *BackendUnreachableError
+			if errors.As(err, &ue) {
+				return NewOKEnvelope("server status", map[string]any{"running": false, "server": r.client.BaseURL})
+			}
+			return mapErr("server status", err)
+		}
+		return NewOKEnvelope("server status", map[string]any{"running": api.Success, "server": r.client.BaseURL, "health": data})
+	case "start":
+		started, err := EnsureBackend(ctx, r.client.BaseURL, r.global.DataDir, false)
+		if err != nil {
+			return mapErr("server start", err)
+		}
+		var data map[string]any
+		_, _ = r.client.DoJSON(ctx, "GET", "/api/health", nil, nil, &data)
+		return NewOKEnvelope("server start", map[string]any{"started": started, "running": true, "server": r.client.BaseURL, "health": data})
+	case "stop", "quit":
+		cmdName := "server " + args[0]
+		if !r.global.Yes {
+			return NewErrorEnvelope(cmdName, ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "退出本机后端服务需要显式确认", "请附加 --yes 执行", nil)
+		}
+		api, err := r.client.DoJSON(ctx, "POST", "/api/quit", nil, nil, nil)
+		if err != nil {
+			return mapErr(cmdName, err)
+		}
+		if !api.Success {
+			return NewErrorEnvelope(cmdName, ExitError, "QUIT_FAILED", api.Message, "", nil)
+		}
+		return NewOKEnvelope(cmdName, map[string]any{"message": api.Message})
+	default:
+		return NewErrorEnvelope("server", ExitUsage, "INVALID_ARGS", "用法：kdown server status|start|stop --yes|quit --yes", "", nil)
 	}
-	if !r.global.Yes {
-		return NewErrorEnvelope("server quit", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "退出后端服务需要显式确认", "请附加 --yes 执行", nil)
-	}
-	api, err := r.client.DoJSON(ctx, false, "POST", "/api/quit", nil, nil, nil)
-	if err != nil {
-		return mapErr("server quit", err)
-	}
-	if !api.Success {
-		return NewErrorEnvelope("server quit", ExitError, "QUIT_FAILED", api.Message, "", nil)
-	}
-	return NewOKEnvelope("server quit", map[string]any{"message": api.Message})
 }
 
 func (r *Runner) cmdAuth(ctx context.Context, args []string) Envelope {
@@ -473,9 +567,6 @@ func (r *Runner) cmdAuth(ctx context.Context, args []string) Envelope {
 		}
 		return NewOKEnvelope("auth status", map[string]any{"logged_in": ok})
 	case "login":
-		if e := r.requireHostAdmin("auth login"); e != nil {
-			return *e
-		}
 		fs := newFS("auth login")
 		force := fs.Bool("force", false, "即使已登录也重新扫码")
 		forceQRTTY := fs.Bool("force-qr-tty", false, "仅测试用途：强制在当前 stderr 渲染终端二维码")
@@ -498,13 +589,10 @@ func (r *Runner) cmdAuth(ctx context.Context, args []string) Envelope {
 		}
 		return NewOKEnvelope("auth login", res)
 	case "logout":
-		if e := r.requireHostAdmin("auth logout"); e != nil {
-			return *e
-		}
 		if !r.global.Yes {
 			return NewErrorEnvelope("auth logout", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "退出登录会清除与 GUI 共享的登录态，请显式确认", "请附加 --yes 执行", nil)
 		}
-		api, err := r.client.DoJSON(ctx, false, "POST", "/api/logout", nil, nil, nil)
+		api, err := r.client.DoJSON(ctx, "POST", "/api/logout", nil, nil, nil)
 		if err != nil {
 			return mapErr("auth logout", err)
 		}
@@ -542,14 +630,13 @@ type resolvedInputGroup struct {
 }
 
 func (r *Runner) resolveInput(ctx context.Context, raw string, sectionName, episodesSpec string) (*resolvedInputGroup, error) {
-	useLAN := r.useLANWorkbench()
 	working := strings.TrimSpace(raw)
 	if working == "" {
 		return nil, errors.New("输入链接或编号不能为空")
 	}
 	if b23 := ExtractB23URL(working); b23 != "" {
 		var loc string
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getRedirectedLocation", url.Values{"url": {b23}}, nil, &loc)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getRedirectedLocation", url.Values{"url": {b23}}, nil, &loc)
 		if err != nil {
 			return nil, err
 		}
@@ -561,7 +648,7 @@ func (r *Runner) resolveInput(ctx context.Context, raw string, sectionName, epis
 	if mid, sid, ok := ParseCollectionURL(working); ok {
 		var firstBvid string
 		q := url.Values{"mid": {strconv.Itoa(mid)}, "seasonId": {strconv.Itoa(sid)}}
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getSeasonsArchivesListFirstBvid", q, nil, &firstBvid)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getSeasonsArchivesListFirstBvid", q, nil, &firstBvid)
 		if err != nil {
 			return nil, err
 		}
@@ -580,7 +667,11 @@ func (r *Runner) resolveInput(ctx context.Context, raw string, sectionName, epis
 	switch parsed.Type {
 	case "bv":
 		var info bilibili.VideoInfo
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getVideoInfo", url.Values{"bvid": {parsed.Value}}, nil, &info)
+		q := url.Values{"bvid": {parsed.Value}}
+		if r.global.Public {
+			q.Set("public", "1")
+		}
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getVideoInfo", q, nil, &info)
 		if err != nil {
 			return nil, err
 		}
@@ -641,7 +732,7 @@ func (r *Runner) resolveInput(ctx context.Context, raw string, sectionName, epis
 			q.Set("ssid", parsed.Value)
 		}
 		var info bilibili.SeasonInfo
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getSeasonInfo", q, nil, &info)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getSeasonInfo", q, nil, &info)
 		if err != nil {
 			return nil, err
 		}
@@ -696,7 +787,7 @@ func (r *Runner) resolveInput(ctx context.Context, raw string, sectionName, epis
 		}
 	case "fav":
 		var fav bilibili.FavList
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getFavList", url.Values{"mediaId": {parsed.Value}}, nil, &fav)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getFavList", url.Values{"mediaId": {parsed.Value}}, nil, &fav)
 		if err != nil {
 			return nil, err
 		}
@@ -749,15 +840,20 @@ func (r *Runner) cmdParse(ctx context.Context, args []string) Envelope {
 	fs := newFS("parse")
 	section := fs.String("section", "", "合集/剧集分组名称")
 	episodes := fs.String("episodes", "", "分集选择（例如 all、1、1,3-5）")
-	if pos, err := parseInterspersed(fs, args); err != nil || len(pos) != 1 {
+	pub := fs.Bool("public", false, "以未登录公开模式解析")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) != 1 {
 		return NewErrorEnvelope("parse", ExitUsage, "INVALID_ARGS", "用法：kdown parse <input> [--section NAME] [--episodes SPEC]", "", nil)
-	} else {
-		args = pos
 	}
+	prevPub := r.global.Public
+	if *pub {
+		r.global.Public = true
+	}
+	defer func() { r.global.Public = prevPub }()
 	if err := r.ensureLoggedIn(ctx, "parse"); err != nil {
 		return mapErr("parse", err)
 	}
-	grp, err := r.resolveInput(ctx, args[0], *section, *episodes)
+	grp, err := r.resolveInput(ctx, pos[0], *section, *episodes)
 	if err != nil {
 		return mapErr("parse", err)
 	}
@@ -765,14 +861,11 @@ func (r *Runner) cmdParse(ctx context.Context, args []string) Envelope {
 }
 
 func (r *Runner) cmdPopular(ctx context.Context) Envelope {
-	if e := r.requireHostAdmin("popular"); e != nil {
-		return *e
-	}
 	if err := r.ensureLoggedIn(ctx, "popular"); err != nil {
 		return mapErr("popular", err)
 	}
 	var bvids []string
-	api, err := r.client.DoJSON(ctx, false, "GET", "/api/getPopularVideos", nil, nil, &bvids)
+	api, err := r.client.DoJSON(ctx, "GET", "/api/getPopularVideos", nil, nil, &bvids)
 	if err != nil {
 		return mapErr("popular", err)
 	}
@@ -790,8 +883,11 @@ func (r *Runner) fetchPlayInfo(ctx context.Context, e resolvedEntry) (*bilibili.
 	if e.Epid > 0 {
 		q.Set("epid", strconv.Itoa(e.Epid))
 	}
+	if r.global.Public {
+		q.Set("public", "1")
+	}
 	var pi bilibili.PlayInfo
-	api, err := r.client.DoJSON(ctx, r.useLANWorkbench(), "GET", "/api/getPlayInfo", q, nil, &pi)
+	api, err := r.client.DoJSON(ctx, "GET", "/api/getPlayInfo", q, nil, &pi)
 	if err != nil {
 		return nil, err
 	}
@@ -802,37 +898,24 @@ func (r *Runner) fetchPlayInfo(ctx context.Context, e resolvedEntry) (*bilibili.
 	return &pi, nil
 }
 
-func newErrorWithData(command string, exitCode int, code, message, hint string, data any) Envelope {
-	if exitCode == ExitOK {
-		exitCode = ExitError
-	}
-	return Envelope{
-		SchemaVersion: SchemaVersion,
-		Command:       command,
-		ExitCode:      exitCode,
-		OK:            false,
-		Data:          data,
-		Error: &CLIError{
-			Code:    code,
-			Message: RedactSecrets(message),
-			Hint:    RedactSecrets(hint),
-		},
-	}
-}
-
 func (r *Runner) cmdInspect(ctx context.Context, args []string) Envelope {
 	fs := newFS("inspect")
 	section := fs.String("section", "", "分组名称")
 	episodes := fs.String("episodes", "1", "分集选择（默认第 1 集）")
-	if pos, err := parseInterspersed(fs, args); err != nil || len(pos) != 1 {
+	pub := fs.Bool("public", false, "以未登录公开模式探测")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil || len(pos) != 1 {
 		return NewErrorEnvelope("inspect", ExitUsage, "INVALID_ARGS", "用法：kdown inspect <input> [--section NAME] [--episodes SPEC]", "", nil)
-	} else {
-		args = pos
 	}
+	prevPub := r.global.Public
+	if *pub {
+		r.global.Public = true
+	}
+	defer func() { r.global.Public = prevPub }()
 	if err := r.ensureLoggedIn(ctx, "inspect"); err != nil {
 		return mapErr("inspect", err)
 	}
-	grp, err := r.resolveInput(ctx, args[0], *section, *episodes)
+	grp, err := r.resolveInput(ctx, pos[0], *section, *episodes)
 	if err != nil {
 		return mapErr("inspect", err)
 	}
@@ -879,7 +962,7 @@ func (r *Runner) cmdInspect(ctx context.Context, args []string) Envelope {
 	return NewOKEnvelope("inspect", data)
 }
 
-func (r *Runner) fetchAllTasks(ctx context.Context, useLAN bool) ([]task.TaskInDB, error) {
+func (r *Runner) fetchAllTasks(ctx context.Context) ([]task.TaskInDB, error) {
 	const pageSize = 200
 	const maxPages = 500
 	seen := make(map[int64]bool)
@@ -887,7 +970,7 @@ func (r *Runner) fetchAllTasks(ctx context.Context, useLAN bool) ([]task.TaskInD
 	for page := 0; page < maxPages; page++ {
 		var rows []task.TaskInDB
 		q := url.Values{"page": {strconv.Itoa(page)}, "pageSize": {strconv.Itoa(pageSize)}}
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getTaskList", q, nil, &rows)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getTaskList", q, nil, &rows)
 		if err != nil {
 			return nil, err
 		}
@@ -910,7 +993,7 @@ func (r *Runner) fetchAllTasks(ctx context.Context, useLAN bool) ([]task.TaskInD
 	return all, nil
 }
 
-func (r *Runner) findTasksByIDs(ctx context.Context, useLAN bool, wanted map[int64]bool) (map[int64]task.TaskInDB, error) {
+func (r *Runner) findTasksByIDs(ctx context.Context, wanted map[int64]bool) (map[int64]task.TaskInDB, error) {
 	const pageSize = 200
 	const maxPages = 500
 	found := make(map[int64]task.TaskInDB, len(wanted))
@@ -920,7 +1003,7 @@ func (r *Runner) findTasksByIDs(ctx context.Context, useLAN bool, wanted map[int
 	for page := 0; page < maxPages; page++ {
 		var rows []task.TaskInDB
 		q := url.Values{"page": {strconv.Itoa(page)}, "pageSize": {strconv.Itoa(pageSize)}}
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getTaskList", q, nil, &rows)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getTaskList", q, nil, &rows)
 		if err != nil {
 			return found, err
 		}
@@ -966,7 +1049,7 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 	dlType := fs.String("type", "merge", "下载方式：merge|video|audio")
 	quality := fs.Int("quality", 0, "清晰度代码（如 120/116/80/64；0 表示最高可用）")
 	codec := fs.String("codec", "", "视频编码：hev1|avc1|av01")
-	audioPref := fs.String("audio", "", "音轨偏好：hires|dolby|aac")
+	audioPref := fs.String("audio", "", "音轨偏好：hires|dolby|aac 或精确 ID/key")
 	container := fs.String("container", "auto", "容器：auto|mp4|mkv")
 	includeDanmaku := fs.Bool("danmaku", false, "包含弹幕（MKV 内嵌 danmaku / MP4 外挂 .ass）")
 	multiTrack := fs.Bool("multitrack", false, "开启多轨 MKV 封装")
@@ -976,12 +1059,12 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 	mtDefVideo := fs.String("mt-default-video", "", "多轨默认视频 key")
 	mtDefAudio := fs.String("mt-default-audio", "", "多轨默认音频 key")
 	mtDefSub := fs.String("mt-default-subtitle", "", "多轨默认字幕 key 或语言代码")
-	delivery := fs.String("delivery", "local", "文件去向：local|staged|direct")
-	bufferTier := fs.String("buffer-tier", "medium", "直传缓冲档位：small|medium|large")
+	delivery := fs.String("delivery", "local", "文件去向：仅支持 local")
 	allowFallback := fs.Bool("allow-fallback", false, "显式允许所选规格不可用时回退（默认拒绝静默降档）")
 	waitDone := fs.Bool("wait", false, "等待所有新建任务完成")
 	flagDryRun := fs.Bool("dry-run", false, "仅预检计划，不创建任务")
 	maxParallel := fs.Int("max-parallel", 2, "批量预检并发度")
+	pub := fs.Bool("public", false, "以未登录公开模式解析/下载公开样片")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return NewErrorEnvelope(cmdName, ExitUsage, "INVALID_ARGS", err.Error(), "", nil)
@@ -989,6 +1072,19 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 	if *flagDryRun {
 		dryRun = true
 	}
+	dmLow := strings.ToLower(strings.TrimSpace(*delivery))
+	if dmLow == "staged" || dmLow == "direct" || dmLow == "lan" {
+		return featureRemovedEnvelope(cmdName)
+	}
+	if dmLow != "" && dmLow != "local" {
+		return NewErrorEnvelope(cmdName, ExitUsage, "INVALID_ARGS", "无效的 --delivery（当前版本仅支持 local）", "", nil)
+	}
+
+	prevPub := r.global.Public
+	if *pub {
+		r.global.Public = true
+	}
+	defer func() { r.global.Public = prevPub }()
 
 	inputs := append([]string(nil), pos...)
 	if *batchFile != "" {
@@ -1021,34 +1117,17 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 	if *container != "auto" && *container != "mp4" && *container != "mkv" {
 		return NewErrorEnvelope(cmdName, ExitUsage, "INVALID_ARGS", "无效的 --container（可选 auto|mp4|mkv）", "", nil)
 	}
-	if *delivery != "local" && *delivery != "staged" && *delivery != "direct" {
-		return NewErrorEnvelope(cmdName, ExitUsage, "INVALID_ARGS", "无效的 --delivery（可选 local|staged|direct）", "", nil)
-	}
-	if *multiTrack && *delivery == "direct" {
-		return NewErrorEnvelope(cmdName, ExitUsage, "INCOMPATIBLE_OPTIONS", "直传模式暂不支持多轨 MKV 封装，请改选 staged 或 local", "", nil)
-	}
 
 	if err := r.ensureLoggedIn(ctx, cmdName); err != nil {
 		return mapErr(cmdName, err)
 	}
-	useLAN := r.useLANWorkbench()
-	deliveryExplicit := false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "delivery" {
-			deliveryExplicit = true
-		}
-	})
-	if !deliveryExplicit && useLAN {
-		*delivery = "staged"
-	}
 
 	folder := ""
-	if *delivery == "local" && !useLAN {
-		var fields map[string]string
-		if api, err := r.client.DoJSON(ctx, false, "GET", "/api/getFields", nil, nil, &fields); err == nil && api.Success {
-			folder = fields["download_folder"]
-		}
+	var fields map[string]string
+	if api, err := r.client.DoJSON(ctx, "GET", "/api/getFields", nil, nil, &fields); err == nil && api.Success {
+		folder = fields["download_folder"]
 	}
+	destTxt := DestinationText(folder)
 
 	selOpt := SelectionOptions{
 		DownloadType:   *dlType,
@@ -1060,7 +1139,6 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 		AllowFallback:  *allowFallback,
 	}
 
-	// Parallel resolve + plan across inputs (bounded)
 	if *maxParallel < 1 {
 		*maxParallel = 1
 	} else if *maxParallel > 8 {
@@ -1100,7 +1178,6 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 					mu.Unlock()
 					continue
 				}
-				destTxt := DestinationText(*delivery, useLAN, folder)
 				if *multiTrack {
 					vKeys := splitCSV(*mtVideos)
 					aKeys := splitCSV(*mtAudios)
@@ -1117,7 +1194,7 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 							Bvid: e.Bvid, Cid: e.Cid, Epid: e.Epid, Format: common.MediaFormat(80),
 							Title: e.Title + " [多轨MKV]", Owner: e.Owner, Cover: e.Cover,
 							OutputExt: ".mkv", StreamInfo: "多轨 MKV", IncludeDanmaku: *includeDanmaku,
-							DeliveryMode: *delivery, Duration: pi.Dash.Duration, DownloadType: "merge",
+							DeliveryMode: "local", Duration: pi.Dash.Duration, DownloadType: "merge",
 							MultiTrack: mtSpec,
 						},
 					}
@@ -1156,12 +1233,9 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 						Video: vURL, VideoBackupURLs: vBack, VideoCodec: vCodec, VideoLabel: vLabel, VideoBitrate: vBW, VideoWidth: vW, VideoHeight: vH,
 						Audio: aURL, AudioBackupURLs: aBack, AudioID: aID, AudioCodec: aCodec, AudioLabel: aLabel, AudioBitrate: aBW,
 						OutputExt: sel.OutputExt, StreamInfo: sel.StreamInfo, IncludeDanmaku: *dlType != "audio" && *includeDanmaku,
-						DeliveryMode: *delivery, DirectBufferTier: *bufferTier,
+						DeliveryMode:   "local",
 						EstimatedBytes: sel.EstimatedSize, Duration: pi.Dash.Duration, DownloadType: *dlType,
 					},
-				}
-				if *delivery != "direct" {
-					item.DirectBufferTier = ""
 				}
 				mu.Lock()
 				toCreate = append(toCreate, item)
@@ -1188,16 +1262,16 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 			"items":   results,
 		}
 		if failed > 0 && len(toCreate) == 0 {
-			return NewErrorEnvelope(cmdName, ExitError, "STREAM_UNAVAILABLE", "没有可创建的有效下载项", "检查 items 中的错误原因；如需自动回退可传 --allow-fallback", data)
+			return newErrorWithData(cmdName, ExitError, "STREAM_UNAVAILABLE", "没有可创建的有效下载项", "检查 items 中的错误原因；如需自动回退可传 --allow-fallback", data)
 		}
 		if failed > 0 {
-			return Envelope{SchemaVersion: SchemaVersion, Command: cmdName, ExitCode: ExitError, OK: false, Data: data, Error: &CLIError{Code: "PARTIAL_FAILURE", Message: fmt.Sprintf("预检完成，但有 %d 项失败", failed)}}
+			return newErrorWithData(cmdName, ExitError, "PARTIAL_FAILURE", fmt.Sprintf("预检完成，但有 %d 项失败", failed), "", data)
 		}
 		return NewOKEnvelope(cmdName, data)
 	}
 
 	var createData map[string]any
-	api, err := r.client.DoJSON(ctx, useLAN, "POST", "/api/createTask", nil, toCreate, &createData)
+	api, err := r.client.DoJSON(ctx, "POST", "/api/createTask", nil, toCreate, &createData)
 	if err != nil {
 		return mapErr(cmdName, err)
 	}
@@ -1207,7 +1281,6 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 	var createReceipt struct {
 		TaskIDs []int64          `json:"taskIds"`
 		Tasks   []map[string]any `json:"tasks"`
-		Claims  []map[string]any `json:"claims"`
 	}
 	if len(api.Data) > 0 && string(api.Data) != "null" {
 		_ = json.Unmarshal(api.Data, &createReceipt)
@@ -1219,12 +1292,12 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 	doneCount, errCount, cancelCount := 0, 0, 0
 	if *waitDone {
 		if len(createReceipt.TaskIDs) == 0 {
-			return NewErrorEnvelope(cmdName, ExitError, "CREATE_RECEIPT_MISSING",
+			return newErrorWithData(cmdName, ExitError, "CREATE_RECEIPT_MISSING",
 				"后端未返回精确任务编号（taskIds），无法安全等待并核对任务结果",
 				"请确认后端版本支持 taskIds 回执",
 				map[string]any{"created": len(toCreate), "create_result": createData})
 		}
-		waited, doneCount, errCount, cancelCount, err = r.waitForExactTaskIDs(ctx, useLAN, createReceipt.TaskIDs)
+		waited, doneCount, errCount, cancelCount, err = r.waitForExactTaskIDs(ctx, createReceipt.TaskIDs)
 		if err != nil {
 			return mapErr(cmdName, err)
 		}
@@ -1234,8 +1307,6 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 				"bvid":          t.Bvid,
 				"cid":           t.Cid,
 				"status":        t.Status,
-				"stage_status":  t.StageStatus,
-				"delivery_mode": t.DeliveryMode,
 				"error_message": RedactSecrets(t.ErrorMessage),
 			})
 		}
@@ -1281,7 +1352,7 @@ func (r *Runner) cmdDownload(ctx context.Context, args []string, dryRun bool) En
 	return newErrorWithData(cmdName, ExitError, code, msg, "", data)
 }
 
-func (r *Runner) waitForExactTaskIDs(ctx context.Context, useLAN bool, taskIDs []int64) (waited []task.TaskInDB, doneCount, errCount, cancelCount int, err error) {
+func (r *Runner) waitForExactTaskIDs(ctx context.Context, taskIDs []int64) (waited []task.TaskInDB, doneCount, errCount, cancelCount int, err error) {
 	wanted := make(map[int64]bool, len(taskIDs))
 	for _, id := range taskIDs {
 		if id > 0 {
@@ -1289,7 +1360,7 @@ func (r *Runner) waitForExactTaskIDs(ctx context.Context, useLAN bool, taskIDs [
 		}
 	}
 	for {
-		found, ferr := r.findTasksByIDs(ctx, useLAN, wanted)
+		found, ferr := r.findTasksByIDs(ctx, wanted)
 		if ferr != nil {
 			if errors.Is(ferr, context.Canceled) || errors.Is(ferr, context.DeadlineExceeded) {
 				return nil, 0, 0, 0, ferr
@@ -1356,7 +1427,6 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 	}
 	sub := args[0]
 	rest := args[1:]
-	useLAN := r.useLANWorkbench()
 	switch sub {
 	case "list":
 		fs := newFS("queue list")
@@ -1371,13 +1441,13 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		var rows []task.TaskInDB
 		if *all {
 			var err error
-			rows, err = r.fetchAllTasks(ctx, useLAN)
+			rows, err = r.fetchAllTasks(ctx)
 			if err != nil {
 				return mapErr("queue list", err)
 			}
 		} else {
 			q := url.Values{"page": {strconv.Itoa(*page)}, "pageSize": {strconv.Itoa(*pageSize)}}
-			api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getTaskList", q, nil, &rows)
+			api, err := r.client.DoJSON(ctx, "GET", "/api/getTaskList", q, nil, &rows)
 			if err != nil {
 				return mapErr("queue list", err)
 			}
@@ -1397,7 +1467,7 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		return NewOKEnvelope("queue list", map[string]any{"count": len(filtered), "tasks": filtered})
 	case "active":
 		var snaps []task.Snapshot
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getActiveTask", nil, nil, &snaps)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getActiveTask", nil, nil, &snaps)
 		if err != nil {
 			return mapErr("queue active", err)
 		}
@@ -1413,7 +1483,7 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		if err != nil || id <= 0 {
 			return NewErrorEnvelope("queue show", ExitUsage, "INVALID_ID", "无效的任务编号", "", nil)
 		}
-		found, err := r.findTasksByIDs(ctx, useLAN, map[int64]bool{id: true})
+		found, err := r.findTasksByIDs(ctx, map[int64]bool{id: true})
 		if err != nil {
 			return mapErr("queue show", err)
 		}
@@ -1424,7 +1494,7 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		row = sanitizeTaskRows([]task.TaskInDB{row})[0]
 		return NewOKEnvelope("queue show", map[string]any{
 			"task":        row,
-			"destination": DestinationText(row.DeliveryMode, useLAN, row.Folder),
+			"destination": DestinationText(row.Folder),
 		})
 	case "watch":
 		fs := newFS("queue watch")
@@ -1435,7 +1505,7 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		}
 		for {
 			var snaps []task.Snapshot
-			api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/getActiveTask", nil, nil, &snaps)
+			api, err := r.client.DoJSON(ctx, "GET", "/api/getActiveTask", nil, nil, &snaps)
 			if err != nil {
 				return mapErr("queue watch", err)
 			}
@@ -1472,7 +1542,7 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 			"cancel":     "/api/cancelTask",
 		}[sub]
 		var out any
-		api, err := r.client.DoJSON(ctx, useLAN, "POST", endpoint, url.Values{"id": {rest[0]}}, nil, &out)
+		api, err := r.client.DoJSON(ctx, "POST", endpoint, url.Values{"id": {rest[0]}}, nil, &out)
 		if err != nil {
 			return mapErr("queue "+sub, err)
 		}
@@ -1487,7 +1557,7 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		if !r.global.Yes {
 			return NewErrorEnvelope("queue delete", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "删除任务记录与本地文件需要显式确认", "请附加 --yes 执行", nil)
 		}
-		api, err := r.client.DoJSON(ctx, useLAN, "POST", "/api/deleteTask", url.Values{"id": {rest[0]}}, nil, nil)
+		api, err := r.client.DoJSON(ctx, "POST", "/api/deleteTask", url.Values{"id": {rest[0]}}, nil, nil)
 		if err != nil {
 			return mapErr("queue delete", err)
 		}
@@ -1505,23 +1575,14 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		if err != nil || len(pos) != 1 || *outPath == "" {
 			return NewErrorEnvelope("queue save", ExitUsage, "INVALID_ARGS", "用法：kdown queue save <id> --out <path> [--overwrite]", "", nil)
 		}
-		idStr := pos[0]
-		path := "/api/downloadVideo"
-		if tid, perr := strconv.ParseInt(idStr, 10, 64); perr == nil && tid > 0 {
-			if found, ferr := r.findTasksByIDs(ctx, useLAN, map[int64]bool{tid: true}); ferr == nil {
-				if row, ok := found[tid]; ok && row.DeliveryMode == "staged" {
-					path = "/api/saveStaged"
-				}
-			}
-		}
-		n, err := r.client.DownloadToFile(ctx, useLAN, path, url.Values{"id": {idStr}}, *outPath, DownloadFileOptions{
+		n, err := r.client.DownloadToFile(ctx, "/api/downloadVideo", url.Values{"id": {pos[0]}}, *outPath, DownloadFileOptions{
 			Overwrite:    *overwrite,
 			ExpectedKind: ContentMedia,
 		})
 		if err != nil {
 			return mapErr("queue save", err)
 		}
-		return NewOKEnvelope("queue save", map[string]any{"id": idStr, "out": *outPath, "bytes": n})
+		return NewOKEnvelope("queue save", map[string]any{"id": pos[0], "out": *outPath, "bytes": n})
 	case "danmaku":
 		fs := newFS("queue danmaku")
 		outPath := fs.String("out", "", "输出 ASS 文件路径（必填）")
@@ -1530,7 +1591,7 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		if err != nil || len(pos) != 1 || *outPath == "" {
 			return NewErrorEnvelope("queue danmaku", ExitUsage, "INVALID_ARGS", "用法：kdown queue danmaku <id> --out <path> [--overwrite]", "", nil)
 		}
-		n, err := r.client.DownloadToFile(ctx, useLAN, "/api/downloadDanmaku", url.Values{"id": {pos[0]}}, *outPath, DownloadFileOptions{
+		n, err := r.client.DownloadToFile(ctx, "/api/downloadDanmaku", url.Values{"id": {pos[0]}}, *outPath, DownloadFileOptions{
 			Overwrite:    *overwrite,
 			ExpectedKind: ContentDanmakuASS,
 		})
@@ -1539,13 +1600,10 @@ func (r *Runner) cmdQueue(ctx context.Context, args []string) Envelope {
 		}
 		return NewOKEnvelope("queue danmaku", map[string]any{"id": pos[0], "out": *outPath, "bytes": n})
 	case "reveal":
-		if e := r.requireHostAdmin("queue reveal"); e != nil {
-			return *e
-		}
 		if len(rest) != 1 {
 			return NewErrorEnvelope("queue reveal", ExitUsage, "INVALID_ARGS", "用法：kdown queue reveal <id>", "", nil)
 		}
-		api, err := r.client.DoJSON(ctx, false, "GET", "/api/showFile", url.Values{"id": {rest[0]}}, nil, nil)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/showFile", url.Values{"id": {rest[0]}}, nil, nil)
 		if err != nil {
 			return mapErr("queue reveal", err)
 		}
@@ -1603,14 +1661,18 @@ func inferContainerForRetry(t task.TaskInDB) string {
 func (r *Runner) cmdQueueRetry(ctx context.Context, args []string) Envelope {
 	fs := newFS("queue retry")
 	failedOnly := fs.Bool("failed", false, "重试所有失败项")
-	delivery := fs.String("delivery", "", "可选覆盖交付模式：local|staged|direct")
+	delivery := fs.String("delivery", "", "可选覆盖交付模式：仅支持 local")
 	allowFallback := fs.Bool("allow-fallback", false, "显式允许原规格不可用时回退（默认严格拒绝静默降档）")
 	pos, err := parseInterspersed(fs, args)
 	if err != nil {
 		return NewErrorEnvelope("queue retry", ExitUsage, "INVALID_ARGS", err.Error(), "", nil)
 	}
-	if *delivery != "" && *delivery != "local" && *delivery != "staged" && *delivery != "direct" {
-		return NewErrorEnvelope("queue retry", ExitUsage, "INVALID_ARGS", "无效的 --delivery（可选 local|staged|direct）", "", nil)
+	dmLow := strings.ToLower(strings.TrimSpace(*delivery))
+	if dmLow == "staged" || dmLow == "direct" || dmLow == "lan" {
+		return featureRemovedEnvelope("queue retry")
+	}
+	if dmLow != "" && dmLow != "local" {
+		return NewErrorEnvelope("queue retry", ExitUsage, "INVALID_ARGS", "无效的 --delivery（当前版本仅支持 local）", "", nil)
 	}
 	var targetID int64
 	if !*failedOnly {
@@ -1623,8 +1685,7 @@ func (r *Runner) cmdQueueRetry(ctx context.Context, args []string) Envelope {
 		}
 		targetID = id
 	}
-	useLAN := r.useLANWorkbench()
-	rows, err := r.fetchAllTasks(ctx, useLAN)
+	rows, err := r.fetchAllTasks(ctx)
 	if err != nil {
 		return mapErr("queue retry", err)
 	}
@@ -1672,24 +1733,7 @@ func (r *Runner) cmdQueueRetry(ctx context.Context, args []string) Envelope {
 			unretryable = append(unretryable, map[string]any{"id": t.ID, "title": t.Title, "reason": RedactSecrets(err.Error())})
 			continue
 		}
-		dm := t.DeliveryMode
-		if *delivery != "" {
-			dm = *delivery
-		}
-		bufTier := ""
-		if dm == "direct" {
-			bufTier = t.DirectBufferTier
-			if bufTier == "" {
-				bufTier = "medium"
-			}
-		}
-
-		// Multi-track MKV retry: strictly re-resolve every track by stable key/attributes.
 		if t.MultiTrack != nil && len(t.MultiTrack.Tracks) > 0 {
-			if dm == "direct" {
-				unretryable = append(unretryable, map[string]any{"id": t.ID, "title": t.Title, "reason": "直传模式暂不支持多轨 MKV 封装"})
-				continue
-			}
 			freshMT, merr := ReResolveMultiTrackSpec(pi, t.MultiTrack)
 			if merr != nil {
 				unretryable = append(unretryable, map[string]any{"id": t.ID, "title": t.Title, "reason": merr.Error()})
@@ -1701,7 +1745,7 @@ func (r *Runner) cmdQueueRetry(ctx context.Context, args []string) Envelope {
 					Title: t.Title, Owner: t.Owner, Cover: t.Cover,
 					OutputExt: ".mkv", StreamInfo: firstNonEmpty(t.StreamInfo, "多轨 MKV"),
 					IncludeDanmaku: t.IncludeDanmaku,
-					RetryOf:        t.ID, DeliveryMode: dm,
+					RetryOf:        t.ID, DeliveryMode: "local",
 					Duration: t.Duration, DownloadType: "merge",
 					MultiTrack: freshMT,
 				},
@@ -1748,7 +1792,7 @@ func (r *Runner) cmdQueueRetry(ctx context.Context, args []string) Envelope {
 				Bvid: t.Bvid, Cid: t.Cid, Epid: t.Epid, Format: t.Format,
 				Title: t.Title, Owner: t.Owner, Cover: t.Cover,
 				OutputExt: sel.OutputExt, StreamInfo: sel.StreamInfo, IncludeDanmaku: dlType != "audio" && t.IncludeDanmaku,
-				RetryOf: t.ID, DeliveryMode: dm, DirectBufferTier: bufTier,
+				RetryOf: t.ID, DeliveryMode: "local",
 				EstimatedBytes: sel.EstimatedSize, Duration: t.Duration, DownloadType: dlType,
 			},
 		}
@@ -1768,7 +1812,7 @@ func (r *Runner) cmdQueueRetry(ctx context.Context, args []string) Envelope {
 		return NewErrorEnvelope("queue retry", ExitError, "UNRETRYABLE", "没有可重试的任务", "查看 unretryable 中的具体原因；如需回退可显式传入 --allow-fallback", map[string]any{"unretryable": unretryable})
 	}
 	var receipt map[string]any
-	cAPI, err := r.client.DoJSON(ctx, useLAN, "POST", "/api/createTask", nil, batch, &receipt)
+	cAPI, err := r.client.DoJSON(ctx, "POST", "/api/createTask", nil, batch, &receipt)
 	if err != nil {
 		return mapErr("queue retry", err)
 	}
@@ -1796,7 +1840,7 @@ func (r *Runner) cmdQueueExportCSV(ctx context.Context, args []string) Envelope 
 	if err := ValidateFileDestination(*outPath, *overwrite); err != nil {
 		return mapErr("queue export-csv", err)
 	}
-	rows, err := r.fetchAllTasks(ctx, r.useLANWorkbench())
+	rows, err := r.fetchAllTasks(ctx)
 	if err != nil {
 		return mapErr("queue export-csv", err)
 	}
@@ -1872,12 +1916,9 @@ func (r *Runner) cmdQueueExportCSV(ctx context.Context, args []string) Envelope 
 }
 
 func (r *Runner) cmdConfig(ctx context.Context, args []string) Envelope {
-	if e := r.requireHostAdmin("config"); e != nil {
-		return *e
-	}
 	if len(args) == 0 || args[0] == "get" {
 		var fields map[string]string
-		api, err := r.client.DoJSON(ctx, false, "GET", "/api/getFields", nil, nil, &fields)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getFields", nil, nil, &fields)
 		if err != nil {
 			return mapErr("config get", err)
 		}
@@ -1889,6 +1930,7 @@ func (r *Runner) cmdConfig(ctx context.Context, args []string) Envelope {
 	if args[0] == "set" {
 		fs := newFS("config set")
 		folder := fs.String("folder", "", "默认下载目录")
+		ffmpegPath := fs.String("ffmpeg", "", "外部 FFmpeg 可执行文件路径（传 empty 或 clear 可清除）")
 		concurrent := fs.Int("concurrent", 0, "同时下载任务数（1..8）")
 		tier := fs.String("tier", "", "下载档位：normal(1)|fast(4)|ultra(8)|max(16)")
 		threads := fs.Int("threads", 0, "单任务并发连接上限（1..16）")
@@ -1902,6 +1944,19 @@ func (r *Runner) cmdConfig(ctx context.Context, args []string) Envelope {
 		var updates [][2]string
 		if *folder != "" {
 			updates = append(updates, [2]string{"download_folder", *folder})
+		}
+		ffmpegSet := false
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "ffmpeg" {
+				ffmpegSet = true
+			}
+		})
+		if ffmpegSet {
+			v := strings.TrimSpace(*ffmpegPath)
+			if strings.EqualFold(v, "clear") || strings.EqualFold(v, "empty") {
+				v = ""
+			}
+			updates = append(updates, [2]string{"ffmpeg_path", v})
 		}
 		if *concurrent > 0 {
 			updates = append(updates, [2]string{"max_concurrent_downloads", strconv.Itoa(*concurrent)})
@@ -1931,7 +1986,7 @@ func (r *Runner) cmdConfig(ctx context.Context, args []string) Envelope {
 		if len(updates) == 0 {
 			return NewErrorEnvelope("config set", ExitUsage, "INVALID_ARGS", "请至少指定一个配置项", "", nil)
 		}
-		api, err := r.client.DoJSON(ctx, false, "POST", "/api/saveFields", nil, updates, nil)
+		api, err := r.client.DoJSON(ctx, "POST", "/api/saveFields", nil, updates, nil)
 		if err != nil {
 			return mapErr("config set", err)
 		}
@@ -1944,9 +1999,6 @@ func (r *Runner) cmdConfig(ctx context.Context, args []string) Envelope {
 }
 
 func (r *Runner) cmdStartup(ctx context.Context, args []string) Envelope {
-	if e := r.requireHostAdmin("startup"); e != nil {
-		return *e
-	}
 	sub := "status"
 	if len(args) > 0 {
 		sub = args[0]
@@ -1954,7 +2006,7 @@ func (r *Runner) cmdStartup(ctx context.Context, args []string) Envelope {
 	switch sub {
 	case "status":
 		var st map[string]any
-		api, err := r.client.DoJSON(ctx, false, "GET", "/api/getStartup", nil, nil, &st)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getStartup", nil, nil, &st)
 		if err != nil {
 			return mapErr("startup status", err)
 		}
@@ -1967,7 +2019,7 @@ func (r *Runner) cmdStartup(ctx context.Context, args []string) Envelope {
 			return NewErrorEnvelope("startup "+sub, ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "修改系统登录后自启需要显式确认", "请附加 --yes 执行", nil)
 		}
 		var st map[string]any
-		api, err := r.client.DoJSON(ctx, false, "POST", "/api/setStartup", nil, map[string]bool{"enabled": sub == "enable"}, &st)
+		api, err := r.client.DoJSON(ctx, "POST", "/api/setStartup", nil, map[string]bool{"enabled": sub == "enable"}, &st)
 		if err != nil {
 			return mapErr("startup "+sub, err)
 		}
@@ -1977,409 +2029,6 @@ func (r *Runner) cmdStartup(ctx context.Context, args []string) Envelope {
 		return NewOKEnvelope("startup "+sub, st)
 	default:
 		return NewErrorEnvelope("startup", ExitUsage, "UNKNOWN_SUBCOMMAND", "用法：kdown startup status|enable|disable", "", nil)
-	}
-}
-
-func (r *Runner) cmdLAN(ctx context.Context, args []string) Envelope {
-	if len(args) == 0 {
-		args = []string{"status"}
-	}
-	sub := args[0]
-	rest := args[1:]
-	switch sub {
-	case "status":
-		if e := r.requireHostAdmin("lan status"); e != nil {
-			return *e
-		}
-		fs := newFS("lan status")
-		refresh := fs.Bool("refresh", false, "强制刷新网卡信息")
-		_ = fs.Parse(rest)
-		q := url.Values{}
-		if *refresh {
-			q.Set("refresh", "1")
-		}
-		var st map[string]any
-		api, err := r.client.DoJSON(ctx, false, "GET", "/api/lan/status", q, nil, &st)
-		if err != nil {
-			return mapErr("lan status", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan status", ExitError, "LAN_STATUS_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan status", st)
-	case "config":
-		if e := r.requireHostAdmin("lan config"); e != nil {
-			return *e
-		}
-		fs := newFS("lan config")
-		enable := fs.Bool("enable", false, "启用局域网托管")
-		disable := fs.Bool("disable", false, "禁用局域网托管")
-		bindIP := fs.String("bind-ip", "", "绑定 IP")
-		port := fs.Int("port", 0, "监听端口")
-		useTLS := fs.Bool("tls", false, "启用本地 HTTPS")
-		noTLS := fs.Bool("no-tls", false, "禁用 HTTPS")
-		stageTTL := fs.Int("stage-ttl-hours", 24, "暂存保留小时数")
-		stageMaxMB := fs.Int("stage-max-mb", 2048, "暂存磁盘上限 MiB")
-		claimTTL := fs.Int("claim-ttl-minutes", 30, "领取码有效分钟数")
-		if err := fs.Parse(rest); err != nil {
-			return NewErrorEnvelope("lan config", ExitUsage, "INVALID_ARGS", err.Error(), "", nil)
-		}
-		enabledVal := *enable
-		if *disable {
-			enabledVal = false
-		}
-		tlsVal := *useTLS && !*noTLS
-		body := map[string]any{
-			"enabled":         enabledVal,
-			"bindIp":          *bindIP,
-			"port":            *port,
-			"useTls":          tlsVal,
-			"stageTtlHours":   *stageTTL,
-			"stageMaxMb":      *stageMaxMB,
-			"claimTtlMinutes": *claimTTL,
-		}
-		var st map[string]any
-		api, err := r.client.DoJSON(ctx, false, "POST", "/api/lan/config", nil, body, &st)
-		if err != nil {
-			return mapErr("lan config", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan config", ExitError, "LAN_CONFIG_FAILED", api.Message, "", st)
-		}
-		return NewOKEnvelope("lan config", st)
-	case "devices":
-		if e := r.requireHostAdmin("lan devices"); e != nil {
-			return *e
-		}
-		var out map[string]any
-		api, err := r.client.DoJSON(ctx, false, "GET", "/api/lan/devices", nil, nil, &out)
-		if err != nil {
-			return mapErr("lan devices", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan devices", ExitError, "LAN_DEVICES_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan devices", out)
-	case "handoff":
-		if e := r.requireHostAdmin("lan handoff"); e != nil {
-			return *e
-		}
-		fs := newFS("lan handoff")
-		sessID := fs.String("session", "", "目标在线接收页 sessionId")
-		pos, err := parseInterspersed(fs, rest)
-		if err != nil || len(pos) != 1 || *sessID == "" {
-			return NewErrorEnvelope("lan handoff", ExitUsage, "INVALID_ARGS", "用法：kdown lan handoff <code> --session <id>", "", nil)
-		}
-		var out any
-		api, err := r.client.DoJSON(ctx, false, "POST", "/api/lan/handoff", nil, map[string]string{"code": pos[0], "sessionId": *sessID}, &out)
-		if err != nil {
-			return mapErr("lan handoff", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan handoff", ExitError, "HANDOFF_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan handoff", map[string]any{"message": api.Message, "device": out})
-	case "claim":
-		return r.cmdLANClaim(ctx, rest)
-	case "stage":
-		if e := r.requireHostAdmin("lan stage"); e != nil {
-			return *e
-		}
-		if len(rest) == 0 || rest[0] != "clean" {
-			return NewErrorEnvelope("lan stage", ExitUsage, "INVALID_ARGS", "用法：kdown lan stage clean [--task-id N | --expired] --yes", "", nil)
-		}
-		if !r.global.Yes {
-			return NewErrorEnvelope("lan stage clean", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "清理暂存文件需要显式确认", "请附加 --yes 执行", nil)
-		}
-		fs := newFS("lan stage clean")
-		taskID := fs.Int64("task-id", 0, "指定任务编号")
-		expired := fs.Bool("expired", false, "清理过期暂存")
-		_ = fs.Parse(rest[1:])
-		var st map[string]any
-		api, err := r.client.DoJSON(ctx, false, "POST", "/api/lan/stage/clean", nil, map[string]any{"taskId": *taskID, "expired": *expired}, &st)
-		if err != nil {
-			return mapErr("lan stage clean", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan stage clean", ExitError, "CLEAN_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan stage clean", map[string]any{"message": api.Message, "status": st})
-	case "sessions":
-		if e := r.requireHostAdmin("lan sessions"); e != nil {
-			return *e
-		}
-		if len(rest) == 0 || rest[0] != "revoke-all" {
-			return NewErrorEnvelope("lan sessions", ExitUsage, "INVALID_ARGS", "用法：kdown lan sessions revoke-all --yes", "", nil)
-		}
-		if !r.global.Yes {
-			return NewErrorEnvelope("lan sessions revoke-all", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "撤销所有局域网会话需要显式确认", "请附加 --yes 执行", nil)
-		}
-		var st map[string]any
-		api, err := r.client.DoJSON(ctx, false, "POST", "/api/lan/sessions/revoke", nil, nil, &st)
-		if err != nil {
-			return mapErr("lan sessions revoke-all", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan sessions revoke-all", ExitError, "REVOKE_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan sessions revoke-all", map[string]any{"message": api.Message})
-	case "workbench":
-		return r.cmdLANWorkbench(ctx, rest)
-	case "recovery":
-		return r.cmdLANRecovery(ctx, rest)
-	case "space-check":
-		fs := newFS("lan space-check")
-		estBytes := fs.Int64("estimated-bytes", 0, "预估字节数")
-		dlType := fs.String("type", "merge", "下载方式")
-		ext := fs.String("ext", ".mp4", "容器后缀")
-		dm := fs.Bool("danmaku", false, "包含弹幕")
-		_ = fs.Parse(rest)
-		body := map[string]any{
-			"items": []map[string]any{{
-				"estimatedBytes": *estBytes,
-				"downloadType":   *dlType,
-				"outputExt":      *ext,
-				"includeDanmaku": *dm,
-			}},
-		}
-		var out map[string]any
-		api, err := r.client.DoJSON(ctx, r.useLANWorkbench(), "POST", "/api/workbench/staging/check", nil, body, &out)
-		if err != nil {
-			return mapErr("lan space-check", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan space-check", ExitError, "SPACE_CHECK_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan space-check", out)
-	default:
-		return NewErrorEnvelope("lan", ExitUsage, "UNKNOWN_SUBCOMMAND", fmt.Sprintf("未知 lan 子命令：%s", sub), "", nil)
-	}
-}
-
-func (r *Runner) cmdLANClaim(ctx context.Context, args []string) Envelope {
-	if len(args) == 0 {
-		args = []string{"list"}
-	}
-	sub := args[0]
-	rest := args[1:]
-	useLAN := r.useLANWorkbench()
-	switch sub {
-	case "create":
-		if len(rest) != 1 {
-			return NewErrorEnvelope("lan claim create", ExitUsage, "INVALID_ARGS", "用法：kdown lan claim create <task-id>", "", nil)
-		}
-		id, err := strconv.ParseInt(rest[0], 10, 64)
-		if err != nil || id <= 0 {
-			return NewErrorEnvelope("lan claim create", ExitUsage, "INVALID_ID", "无效的任务编号", "", nil)
-		}
-		var claim map[string]any
-		api, err := r.client.DoJSON(ctx, useLAN, "POST", "/api/lan/claims/create", nil, map[string]int64{"taskId": id}, &claim)
-		if err != nil {
-			return mapErr("lan claim create", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan claim create", ExitError, "CLAIM_CREATE_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan claim create", claim)
-	case "list":
-		fs := newFS("lan claim list")
-		taskID := fs.Int64("task-id", 0, "按任务编号筛选")
-		_ = fs.Parse(rest)
-		q := url.Values{}
-		if *taskID > 0 {
-			q.Set("taskId", strconv.FormatInt(*taskID, 10))
-		}
-		var claims []map[string]any
-		api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/lan/claims", q, nil, &claims)
-		if err != nil {
-			return mapErr("lan claim list", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan claim list", ExitError, "CLAIM_LIST_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan claim list", map[string]any{"count": len(claims), "claims": claims})
-	case "revoke":
-		if len(rest) != 1 {
-			return NewErrorEnvelope("lan claim revoke", ExitUsage, "INVALID_ARGS", "用法：kdown lan claim revoke <code> --yes", "", nil)
-		}
-		if !r.global.Yes {
-			return NewErrorEnvelope("lan claim revoke", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "撤销领取码需要显式确认", "请附加 --yes 执行", nil)
-		}
-		api, err := r.client.DoJSON(ctx, useLAN, "POST", "/api/lan/claims/revoke", nil, map[string]string{"code": rest[0]}, nil)
-		if err != nil {
-			return mapErr("lan claim revoke", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan claim revoke", ExitError, "CLAIM_REVOKE_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan claim revoke", map[string]any{"message": api.Message})
-	case "info":
-		if len(rest) != 1 {
-			return NewErrorEnvelope("lan claim info", ExitUsage, "INVALID_ARGS", "用法：kdown lan claim info <code>", "", nil)
-		}
-		var info map[string]any
-		api, err := r.client.DoJSON(ctx, true, "GET", "/claim/api/info", url.Values{"code": {rest[0]}}, nil, &info)
-		if err != nil {
-			return mapErr("lan claim info", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan claim info", ExitError, "CLAIM_INFO_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan claim info", info)
-	case "download":
-		fs := newFS("lan claim download")
-		outPath := fs.String("out", "", "输出文件路径（必填）")
-		overwrite := fs.Bool("overwrite", false, "显式允许覆盖已存在的目标文件")
-		pos, err := parseInterspersed(fs, rest)
-		if err != nil || len(pos) != 1 || *outPath == "" {
-			return NewErrorEnvelope("lan claim download", ExitUsage, "INVALID_ARGS", "用法：kdown lan claim download <code> --out <path> [--overwrite]", "", nil)
-		}
-		if err := ValidateFileDestination(*outPath, *overwrite); err != nil {
-			return mapErr("lan claim download", err)
-		}
-		code := pos[0]
-		var conf struct {
-			DownloadURL string `json:"downloadUrl"`
-		}
-		api, err := r.client.DoJSON(ctx, true, "POST", "/claim/api/confirm", nil, map[string]string{"code": code}, &conf)
-		if err != nil {
-			return mapErr("lan claim download", err)
-		}
-		if !api.Success || conf.DownloadURL == "" {
-			return NewErrorEnvelope("lan claim download", ExitError, "CLAIM_CONFIRM_FAILED", api.Message, "", nil)
-		}
-		u, err := url.Parse(conf.DownloadURL)
-		if err != nil {
-			return mapErr("lan claim download", err)
-		}
-		n, err := r.client.DownloadToFile(ctx, true, u.Path, u.Query(), *outPath, DownloadFileOptions{
-			Overwrite:    *overwrite,
-			ExpectedKind: ContentMedia,
-		})
-		if err != nil {
-			return mapErr("lan claim download", err)
-		}
-		return NewOKEnvelope("lan claim download", map[string]any{"code": code, "out": *outPath, "bytes": n})
-	default:
-		return NewErrorEnvelope("lan claim", ExitUsage, "UNKNOWN_SUBCOMMAND", "用法：kdown lan claim create|list|revoke|info|download", "", nil)
-	}
-}
-
-func (r *Runner) cmdLANWorkbench(ctx context.Context, args []string) Envelope {
-	if len(args) == 0 {
-		return NewErrorEnvelope("lan workbench", ExitUsage, "INVALID_ARGS", "用法：kdown lan workbench consent|logout", "", nil)
-	}
-	switch args[0] {
-	case "consent":
-		fs := newFS("lan workbench consent")
-		lbl := fs.String("label", "kdown-cli", "设备备注名")
-		willing := fs.Bool("willing", true, "向主机显示在线")
-		_ = fs.Parse(args[1:])
-		var out struct {
-			CSRFToken string `json:"csrfToken"`
-		}
-		api, err := r.client.DoJSON(ctx, true, "POST", "/api/workbench/session/consent", nil, map[string]any{
-			"consent": true, "label": *lbl, "deviceType": "cli", "willingReceive": *willing,
-		}, &out)
-		if err != nil {
-			return mapErr("lan workbench consent", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan workbench consent", ExitError, "CONSENT_FAILED", api.Message, "", nil)
-		}
-		if out.CSRFToken != "" {
-			r.client.CSRFToken = out.CSRFToken
-		}
-		return NewOKEnvelope("lan workbench consent", map[string]any{"authorized": true, "label": *lbl})
-	case "logout":
-		api, err := r.client.DoJSON(ctx, true, "POST", "/api/workbench/session/logout", nil, nil, nil)
-		if err != nil {
-			return mapErr("lan workbench logout", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan workbench logout", ExitError, "LOGOUT_FAILED", api.Message, "", nil)
-		}
-		r.client.CSRFToken = ""
-		return NewOKEnvelope("lan workbench logout", map[string]any{"authorized": false})
-	default:
-		return NewErrorEnvelope("lan workbench", ExitUsage, "UNKNOWN_SUBCOMMAND", "用法：kdown lan workbench consent|logout", "", nil)
-	}
-}
-
-func (r *Runner) cmdLANRecovery(ctx context.Context, args []string) Envelope {
-	if len(args) == 0 {
-		return NewErrorEnvelope("lan recovery", ExitUsage, "INVALID_ARGS", "用法：kdown lan recovery create|status|revoke|recover", "", nil)
-	}
-	sub := args[0]
-	rest := args[1:]
-	switch sub {
-	case "create":
-		if len(rest) != 1 {
-			return NewErrorEnvelope("lan recovery create", ExitUsage, "INVALID_ARGS", "用法：kdown lan recovery create <task-id>", "", nil)
-		}
-		id, err := strconv.ParseInt(rest[0], 10, 64)
-		if err != nil || id <= 0 {
-			return NewErrorEnvelope("lan recovery create", ExitUsage, "INVALID_ID", "无效的任务编号", "", nil)
-		}
-		var out map[string]any
-		api, err := r.client.DoJSON(ctx, true, "POST", "/api/workbench/task/recovery/create", nil, map[string]int64{"taskId": id}, &out)
-		if err != nil {
-			return mapErr("lan recovery create", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan recovery create", ExitError, "RECOVERY_CREATE_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan recovery create", out)
-	case "status":
-		var out any
-		api, err := r.client.DoJSON(ctx, true, "GET", "/api/workbench/task/recovery/status", nil, nil, &out)
-		if err != nil {
-			return mapErr("lan recovery status", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan recovery status", ExitError, "RECOVERY_STATUS_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan recovery status", out)
-	case "revoke":
-		if len(rest) != 1 {
-			return NewErrorEnvelope("lan recovery revoke", ExitUsage, "INVALID_ARGS", "用法：kdown lan recovery revoke <task-id> --yes", "", nil)
-		}
-		if !r.global.Yes {
-			return NewErrorEnvelope("lan recovery revoke", ExitAuthOrConfirm, "CONFIRMATION_REQUIRED", "撤销恢复凭证需要显式确认", "请附加 --yes 执行", nil)
-		}
-		id, err := strconv.ParseInt(rest[0], 10, 64)
-		if err != nil || id <= 0 {
-			return NewErrorEnvelope("lan recovery revoke", ExitUsage, "INVALID_ID", "无效的任务编号", "", nil)
-		}
-		// Host loopback uses /api/lan/recovery/revoke; LAN workbench uses /api/workbench/task/recovery/revoke
-		useLAN := r.client.LANBaseURL != ""
-		endpoint := "/api/lan/recovery/revoke"
-		if useLAN {
-			endpoint = "/api/workbench/task/recovery/revoke"
-		}
-		api, err := r.client.DoJSON(ctx, useLAN, "POST", endpoint, nil, map[string]int64{"taskId": id}, nil)
-		if err != nil {
-			return mapErr("lan recovery revoke", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan recovery revoke", ExitError, "RECOVERY_REVOKE_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan recovery revoke", map[string]any{"message": api.Message})
-	case "recover":
-		if len(rest) != 1 {
-			return NewErrorEnvelope("lan recovery recover", ExitUsage, "INVALID_ARGS", "用法：kdown lan recovery recover <code>", "", nil)
-		}
-		var out map[string]any
-		api, err := r.client.DoJSON(ctx, true, "POST", "/api/workbench/task/recover", nil, map[string]string{"recoveryCode": rest[0]}, &out)
-		if err != nil {
-			return mapErr("lan recovery recover", err)
-		}
-		if !api.Success {
-			return NewErrorEnvelope("lan recovery recover", ExitError, "RECOVERY_FAILED", api.Message, "", nil)
-		}
-		return NewOKEnvelope("lan recovery recover", out)
-	default:
-		return NewErrorEnvelope("lan recovery", ExitUsage, "UNKNOWN_SUBCOMMAND", "用法：kdown lan recovery create|status|revoke|recover", "", nil)
 	}
 }
 
@@ -2443,7 +2092,6 @@ func (r *Runner) cmdSession(ctx context.Context) Envelope {
 				return NewOKEnvelope("session", map[string]any{"closed": true, "handled": handled})
 			}
 			rawArgs := append(strings.Fields(cmdTrim), req.Args...)
-			// Allow per-request --yes/-y without leaking into subsequent session requests.
 			prevYes := r.global.Yes
 			filteredArgs := make([]string, 0, len(rawArgs))
 			for _, a := range rawArgs {
@@ -2647,29 +2295,10 @@ func (r *Runner) runInteractiveDownloadWizard(ctx context.Context, lineCh <-chan
 		incDanmaku = strings.EqualFold(dmAns, "y") || strings.EqualFold(dmAns, "yes")
 	}
 
-	useLAN := r.useLANWorkbench()
-	defDelivery := "local"
-	if useLAN {
-		defDelivery = "staged"
-	}
-	delivery, err := prompt(fmt.Sprintf("文件去向 [local/staged/direct，默认 %s] > ", defDelivery))
-	if err != nil && !errors.Is(err, io.EOF) {
-		return mapErr("interactive download", err)
-	}
-	delivery = strings.ToLower(delivery)
-	if delivery == "" {
-		delivery = defDelivery
-	}
-	if delivery != "local" && delivery != "staged" && delivery != "direct" {
-		return NewErrorEnvelope("interactive download", ExitUsage, "INVALID_ARGS", "无效的文件去向", "", nil)
-	}
-
 	folder := ""
-	if delivery == "local" && !useLAN {
-		var fields map[string]string
-		if api, ferr := r.client.DoJSON(ctx, false, "GET", "/api/getFields", nil, nil, &fields); ferr == nil && api.Success {
-			folder = fields["download_folder"]
-		}
+	var fields map[string]string
+	if api, ferr := r.client.DoJSON(ctx, "GET", "/api/getFields", nil, nil, &fields); ferr == nil && api.Success {
+		folder = fields["download_folder"]
 	}
 
 	selOpt := SelectionOptions{
@@ -2683,7 +2312,7 @@ func (r *Runner) runInteractiveDownloadWizard(ctx context.Context, lineCh <-chan
 	}
 	var toCreate []task.TaskInDB
 	fmt.Fprintln(r.env.Stderr, "\n=== 下载预览 ===")
-	fmt.Fprintf(r.env.Stderr, "去向：%s\n", DestinationText(delivery, useLAN, folder))
+	fmt.Fprintf(r.env.Stderr, "去向：%s\n", DestinationText(folder))
 	for i, e := range selectedEntries {
 		epi := pi
 		if i > 0 {
@@ -2710,10 +2339,6 @@ func (r *Runner) runInteractiveDownloadWizard(ctx context.Context, lineCh <-chan
 		if grp.Title != "" && grp.Title != e.Title && len(selectedEntries) > 1 {
 			title = fmt.Sprintf("[%s] %s", grp.Title, e.Title)
 		}
-		bufTier := ""
-		if delivery == "direct" {
-			bufTier = "medium"
-		}
 		item := task.TaskInDB{
 			TaskInitOption: task.TaskInitOption{
 				Bvid: e.Bvid, Cid: e.Cid, Epid: e.Epid, Format: fmtID,
@@ -2721,7 +2346,7 @@ func (r *Runner) runInteractiveDownloadWizard(ctx context.Context, lineCh <-chan
 				Video: vURL, VideoBackupURLs: vBack, VideoCodec: vCodec, VideoLabel: vLabel, VideoBitrate: vBW, VideoWidth: vW, VideoHeight: vH,
 				Audio: aURL, AudioBackupURLs: aBack, AudioID: aID, AudioCodec: aCodec, AudioLabel: aLabel, AudioBitrate: aBW,
 				OutputExt: sel.OutputExt, StreamInfo: sel.StreamInfo, IncludeDanmaku: dlType != "audio" && incDanmaku,
-				DeliveryMode: delivery, DirectBufferTier: bufTier,
+				DeliveryMode:   "local",
 				EstimatedBytes: sel.EstimatedSize, Duration: epi.Dash.Duration, DownloadType: dlType,
 			},
 		}
@@ -2743,7 +2368,7 @@ func (r *Runner) runInteractiveDownloadWizard(ctx context.Context, lineCh <-chan
 	}
 
 	var createData map[string]any
-	api, err := r.client.DoJSON(ctx, useLAN, "POST", "/api/createTask", nil, toCreate, &createData)
+	api, err := r.client.DoJSON(ctx, "POST", "/api/createTask", nil, toCreate, &createData)
 	if err != nil {
 		return mapErr("interactive download", err)
 	}
@@ -2760,7 +2385,7 @@ func (r *Runner) runInteractiveDownloadWizard(ctx context.Context, lineCh <-chan
 	if len(createReceipt.TaskIDs) == 0 {
 		return NewOKEnvelope("interactive download", map[string]any{"created": len(toCreate), "create_result": createData})
 	}
-	waited, doneCount, errCount, cancelCount, err := r.waitForExactTaskIDs(ctx, useLAN, createReceipt.TaskIDs)
+	waited, doneCount, errCount, cancelCount, err := r.waitForExactTaskIDs(ctx, createReceipt.TaskIDs)
 	if err != nil {
 		return mapErr("interactive download", err)
 	}
@@ -2794,7 +2419,7 @@ func (r *Runner) cmdInteractive(ctx context.Context) Envelope {
 	}
 	lineCh := startLineReader(r.env.Stdin)
 	for {
-		fmt.Fprintln(r.env.Stderr, "\n[1] 下载视频（引导选集/规格/确认）  [2] 预览视频规格  [3] 查看任务队列  [4] 查看设置  [5] 检查 LAN 状态  [6] 进入 JSONL 会话  [0] 退出")
+		fmt.Fprintln(r.env.Stderr, "\n[1] 下载视频（引导选集/规格/确认）  [2] 预览视频规格  [3] 查看任务队列  [4] 查看设置  [5] 进入 JSONL 会话  [0] 退出")
 		fmt.Fprint(r.env.Stderr, "请选择操作 > ")
 		line, err := readPromptLine(ctx, lineCh)
 		if err != nil {
@@ -2827,12 +2452,9 @@ func (r *Runner) cmdInteractive(ctx context.Context) Envelope {
 			env := r.cmdConfig(ctx, []string{"get"})
 			_ = WriteEnvelope(r.env.Stderr, env, true)
 		case "5":
-			env := r.cmdLAN(ctx, []string{"status"})
-			_ = WriteEnvelope(r.env.Stderr, env, true)
-		case "6":
 			return r.cmdSession(ctx)
 		default:
-			fmt.Fprintln(r.env.Stderr, "无效选项，请输入 0-6。")
+			fmt.Fprintln(r.env.Stderr, "无效选项，请输入 0-5。")
 		}
 	}
 }

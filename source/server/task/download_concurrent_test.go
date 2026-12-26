@@ -662,3 +662,63 @@ func TestNormalTierDualTrackPeakConcurrencyOne(t *testing.T) {
 		t.Fatalf("normal tier dual-track MUST have peak concurrency 1, got %d", peak.Load())
 	}
 }
+
+func TestConcurrentRangePinsToProbedMirrorAvoidingCrossMirrorETagMismatch(t *testing.T) {
+	payload := deterministicPayload(4 * 1024 * 1024)
+	wantHash := sha256Hex(payload)
+	var m0Hits, m1Hits atomic.Int64
+
+	serveMirror := func(etag string, counter *atomic.Int64) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			counter.Add(1)
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("ETag", etag)
+			ifRange := r.Header.Get("If-Range")
+			if ifRange != "" && ifRange != etag {
+				// RFC 9110: mismatched If-Range returns full 200 OK.
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+				return
+			}
+			rng := r.Header.Get("Range")
+			if rng == "" {
+				w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+				return
+			}
+			s, e, ok := parseRangeHeader(rng, len(payload))
+			if !ok {
+				http.Error(w, "bad range", http.StatusRequestedRangeNotSatisfiable)
+				return
+			}
+			slice := payload[s : e+1]
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", s, e, len(payload)))
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+		}))
+	}
+
+	m0 := serveMirror(`"mirror-0-etag"`, &m0Hits)
+	defer m0.Close()
+	m1 := serveMirror(`"mirror-1-etag"`, &m1Hits)
+	defer m1.Close()
+
+	tk := newTestTask(t)
+	err := DownloadMediaWithMirrors(&bilibili.BiliClient{}, []string{m0.URL, m1.URL}, tk, "video", 4)
+	if err != nil {
+		t.Fatalf("expected pinned concurrent Range download to succeed across distinct mirror ETags: %v (m0=%d m1=%d)", err, m0Hits.Load(), m1Hits.Load())
+	}
+	if m1Hits.Load() != 0 {
+		t.Fatalf("expected zero requests to mirror 1 after mirror 0 probe succeeded, got %d", m1Hits.Load())
+	}
+	got, err := os.ReadFile(filepath.Join(tk.Folder, "1.video"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(payload) || sha256Hex(got) != wantHash {
+		t.Fatalf("payload integrity mismatch: len=%d want=%d", len(got), len(payload))
+	}
+}

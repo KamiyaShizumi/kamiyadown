@@ -78,7 +78,7 @@ test('外观跟随系统，手动选择持久保存，恢复自动切换', async
 test('未登录也能设置自启，开关依据保存结果更新', async ({ page }) => {
     const state = await mockApp(page, { login: false })
     await page.goto('/#/setting')
-    const toggle = page.getByRole('switch', { name: '开机自启', exact: true })
+    const toggle = page.locator('#startup-switch')
     await expect(toggle).toBeEnabled()
     await toggle.check()
     await expect(toggle).toBeChecked()
@@ -103,14 +103,14 @@ test('下载目录显示保存反馈，失败后可修正并重试', async ({ pa
     const folder = page.getByLabel('保存位置', { exact: true })
     await expect(folder).toHaveValue('D:/Downloads/kamiyadown')
     await folder.fill('')
-    await page.getByRole('button', { name: '保存', exact: true }).click()
+    await page.locator('#setting-download').getByRole('button', { name: '保存', exact: true }).click()
     await expect(page.getByText('请输入下载目录', { exact: true })).toBeVisible()
     state.folderFailure = true
     await folder.fill('D:/New Downloads')
-    await page.getByRole('button', { name: '保存', exact: true }).click()
+    await page.locator('#setting-download').getByRole('button', { name: '保存', exact: true }).click()
     await expect(page.getByText('目录不可写，请选择其他位置。')).toBeVisible()
     state.folderFailure = false
-    await page.getByRole('button', { name: '保存', exact: true }).click()
+    await page.locator('#setting-download').getByRole('button', { name: '保存', exact: true }).click()
     await expect(page.getByText('下载目录已保存，新任务将使用此目录。')).toBeVisible()
     expect(state.folder).toBe('D:/New Downloads')
 })
@@ -206,7 +206,7 @@ test('窄屏和放大文本下控件可用且页面没有横向溢出', async ({
     await page.setViewportSize({ width: 390, height: 844 })
     await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' })
     await page.goto('/#/setting')
-    await expect(page.getByRole('switch', { name: '开机自启', exact: true })).toBeEnabled()
+    await expect(page.locator('#startup-switch')).toBeEnabled()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await screenshot(page, 'settings-mobile-dark')
     await page.getByRole('link', { name: '新建下载', exact: true }).click()
@@ -240,10 +240,10 @@ test('实时速度按任务显示，总速度包含所有下载任务', async ({
     const row = page.locator('.task-item').filter({ hasText: '下载任务一' })
     await expect(row.getByLabel('下载速度', { exact: true })).toHaveText('4.0 MB/s')
     await expect(row.getByText('40.0 MB / 100 MB', { exact: true })).toBeVisible()
-    await expect(page.getByLabel('所有任务的总下载速度')).toContainText('4.5 MB/s')
+    await expect(page.locator('.transfer-overview')).toContainText('4.5 MB/s')
     await page.getByRole('searchbox').fill('下载任务一')
     await expect(page.locator('.task-item:visible')).toHaveCount(1)
-    await expect(page.getByLabel('所有任务的总下载速度')).toContainText('4.5 MB/s')
+    await expect(page.locator('.transfer-overview')).toContainText('4.5 MB/s')
     await page.getByRole('searchbox').clear()
     await expect(page.locator('.task-item').filter({ hasText: '正在合并的任务' }).getByLabel('下载速度', { exact: true })).not.toBeVisible()
     await page.emulateMedia({ colorScheme: 'dark' })
@@ -274,7 +274,7 @@ test('未知文件大小不显示百分比，完成后清除速度', async ({ pa
     state.active[0].status = 'done'
     state.active[0].phase = 'done'
     state.active[0].downloadSpeed = 999999
-    await expect(page.getByLabel('所有任务的总下载速度')).toContainText('0 B/s')
+    await expect(page.locator('.transfer-overview')).toContainText('0 B/s')
     await expect(page.getByLabel('下载速度', { exact: true })).not.toBeVisible()
     await expect(page.getByRole('progressbar')).not.toBeVisible()
 })
@@ -403,9 +403,10 @@ test('进度连接失败清除旧速度，恢复后继续显示', async ({ page 
     await page.goto('/#/task')
     await expect(page.getByLabel('下载速度', { exact: true })).toHaveText('2.0 KB/s')
     state.progressFailure = true
-    await expect(page.getByText('进度暂时无法更新，请检查应用是否仍在运行。')).toBeVisible()
-    await expect(page.getByLabel('所有任务的总下载速度')).toContainText('0 B/s')
+    await expect(page.locator('.sync-status-bar')).toBeVisible()
+    await expect(page.locator('.transfer-overview')).toContainText('旧快照')
     state.progressFailure = false
+    await page.locator('.sync-reconnect-btn').click()
     await expect(page.getByLabel('下载速度', { exact: true })).toHaveText('2.0 KB/s')
     await expect(page.getByText('进度暂时无法更新，请检查应用是否仍在运行。')).not.toBeVisible()
 })
@@ -417,7 +418,7 @@ test('320 像素与放大文字下保持完整导航和长标题布局', async (
     await page.addStyleTag({ content: 'html { font-size: 200% }' })
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await page.getByRole('navigation').getByRole('link', { name: '设置', exact: true }).click()
-    await expect(page.getByRole('switch', { name: '开机自启', exact: true })).toBeEnabled()
+    await expect(page.locator('#startup-switch')).toBeEnabled()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
 })
 
@@ -653,6 +654,7 @@ test('选择画质界面选项文本不截断，且预估大小随视频、音�
 
     // 切换视频编码 -> 预估更新
     const beforeCodec = await spec.innerText()
+    await modal.locator('.advanced-options summary').click()
     await modal.getByLabel('视频编码').selectOption('7')
     await expect(spec).not.toHaveText(beforeCodec)
 
@@ -712,14 +714,16 @@ test('包含弹幕可选项联动容器与创建参数，支持设置页弹幕�
     // 3. ParseModal 包含弹幕开关联动 MKV / MP4 / 仅音频
     await page.goto('/#/work')
     await page.getByLabel('视频链接', { exact: true }).fill('BV1KX4y1V7sA')
-    await page.getByLabel('视频链接', { exact: true }).press('Enter')
+    await page.getByRole('button', { name: '解析视频', exact: true }).click()
+    await expect(page.getByRole('heading', { name: '山间的一天', exact: true })).toBeVisible()
     await page.getByRole('button', { name: '下一步：下载设置' }).click()
     const modal = page.getByRole('dialog', { name: '选择画质与下载方式' })
     const spec = modal.locator('.download-item-spec').first()
     const dmCheck = modal.getByLabel('包含弹幕')
     await expect(dmCheck).not.toBeChecked()
     await dmCheck.check()
-    await expect(spec).toContainText('MKV · 含弹幕')
+    await expect(modal.locator('.download-item-spec').first()).toContainText('MKV · 含弹幕')
+    await modal.locator('.advanced-options summary').click()
     await modal.getByLabel('封装容器').selectOption('mp4')
     await expect(spec).toContainText('MP4 · 外挂 ASS 弹幕')
     await modal.getByLabel('下载方式').selectOption('audio')

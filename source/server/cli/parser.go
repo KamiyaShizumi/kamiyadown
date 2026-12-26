@@ -470,21 +470,11 @@ func EstimateSizeBytes(durationSec, videoBW, audioBW int, ext string) int64 {
 	return int64(math.Round(float64(durationSec) * (float64(videoBW+audioBW) / 8.0) * factor))
 }
 
-func DestinationText(mode string, isLAN bool, folder string) string {
-	switch mode {
-	case "staged", "lan":
-		return "先下载到主机暂存区 → 就绪后在任务队列点「保存到当前设备」（可续传，多设备可领取）"
-	case "direct":
-		return "确认后由主机直接传到当前设备，主机不保留副本（不支持断点续传）"
-	default:
-		if isLAN {
-			return "仅保留在主机预设目录（当前设备不会收到文件）"
-		}
-		if strings.TrimSpace(folder) != "" {
-			return "保存到本机下载目录：" + folder
-		}
-		return "保存到本机下载目录"
+func DestinationText(folder string) string {
+	if strings.TrimSpace(folder) != "" {
+		return "保存到本机下载目录：" + folder
 	}
+	return "保存到本机下载目录"
 }
 
 // ResolveSelection enforces strict explicit choices (no silent downgrade unless AllowFallback=true).

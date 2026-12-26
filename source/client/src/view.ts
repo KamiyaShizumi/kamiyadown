@@ -35,7 +35,7 @@ export const Callout = (
 )
 export const DestinationLine = (mode: string, text: string | (() => string), extraClass = '') =>
     div({ class: `task-destination${extraClass ? ` ${extraClass}` : ''}`, 'data-destination': mode },
-        Icon(mode === 'direct' ? 'download' : mode === 'staged' ? 'monitor' : 'folder'),
+        Icon(mode === 'legacy' ? 'alert' : 'folder'),
         span({ class: 'destination-text' }, text),
     )
 export const ErrorState = (message: string | (() => string), actions: HTMLElement | HTMLElement[]) =>

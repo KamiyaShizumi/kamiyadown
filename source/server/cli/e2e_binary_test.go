@@ -169,13 +169,12 @@ func TestRoundB_RealBinaryE2E(t *testing.T) {
 
 	// Start isolated QA backend server on ephemeral port
 	srvPort := pickFreePort(t)
-	lanPort := pickFreePort(t)
 	dataDir := filepath.Join(tmpDir, "data")
 	dlDir := filepath.Join(tmpDir, "下载 目录 中文")
 	_ = os.MkdirAll(dataDir, 0755)
 	_ = os.MkdirAll(dlDir, 0755)
 	serverWorkDir := filepath.Dir(serverExe)
-	srvCmd := exec.Command(serverExe, "--headless", "--port="+strconv.Itoa(srvPort), "--data-dir="+dataDir, "--allow-loopback-media")
+	srvCmd := exec.Command(serverExe, "--headless", "--port="+strconv.Itoa(srvPort), "--data-dir="+dataDir)
 	srvCmd.Dir = serverWorkDir
 	srvCmd.Env = append(os.Environ(), "KAMIYADOWN_QA_BILI_UPSTREAM="+mockSrv.URL)
 	var srvLog bytes.Buffer
@@ -190,7 +189,6 @@ func TestRoundB_RealBinaryE2E(t *testing.T) {
 	}()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", srvPort)
-	lanURL := fmt.Sprintf("http://127.0.0.1:%d", lanPort)
 	ready := false
 	for i := 0; i < 40; i++ {
 		if resp, err := http.Get(baseURL + "/api/health"); err == nil {
@@ -311,73 +309,28 @@ func TestRoundB_RealBinaryE2E(t *testing.T) {
 		t.Fatalf("startup status failed: %s %s", out, errS)
 	}
 
-	// 11. Loopback LAN: config -> staged task -> claim create -> info -> download -> SHA verify -> revoke
-	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "lan", "config", "--enable", "--bind-ip", "127.0.0.1", "--port", strconv.Itoa(lanPort), "--stage-ttl-hours", "24", "--stage-max-mb", "1024", "--claim-ttl-minutes", "30")
+	// 11. Removed LAN commands & flags explicitly return FEATURE_REMOVED exit 2
+	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "lan", "config")
 	record(out, errS)
-	if code != 0 || !env.OK {
-		t.Fatalf("lan config failed: %s %s", out, errS)
+	if code != ExitUsage || env.Error == nil || env.Error.Code != "FEATURE_REMOVED" {
+		t.Fatalf("expected FEATURE_REMOVED for lan config, got code=%d out=%s", code, out)
 	}
-	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "download", "BV1xx411c7mD", "--quality", "80", "--delivery", "staged", "--wait")
+	env, out, errS, code = runCLIExe(t, cliExe, "", "--lan-server", baseURL, "health")
 	record(out, errS)
-	if code != 0 || !env.OK {
-		t.Fatalf("staged download failed: %s %s", out, errS)
+	if code != ExitUsage || env.Error == nil || env.Error.Code != "FEATURE_REMOVED" {
+		t.Fatalf("expected FEATURE_REMOVED for --lan-server, got code=%d out=%s", code, out)
 	}
-	var listResp struct {
-		Tasks []struct {
-			ID           int64  `json:"id"`
-			DeliveryMode string `json:"deliveryMode"`
-			Status       string `json:"status"`
-		} `json:"tasks"`
-	}
-	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "queue", "list")
+	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "download", "BV1xx411c7mD", "--quality", "80", "--delivery", "staged")
 	record(out, errS)
-	_ = json.Unmarshal([]byte(mustJSONData(t, env.Data)), &listResp)
-	var stagedID int64
-	for _, row := range listResp.Tasks {
-		if row.DeliveryMode == "staged" && row.Status == "done" {
-			stagedID = row.ID
-			break
-		}
-	}
-	if stagedID == 0 {
-		t.Fatalf("no completed staged task found: %s", out)
-	}
-	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "lan", "claim", "create", strconv.FormatInt(stagedID, 10))
-	record(out, errS)
-	if code != 0 {
-		t.Fatalf("lan claim create failed: %s %s", out, errS)
-	}
-	var claimData struct {
-		Code string `json:"code"`
-	}
-	_ = json.Unmarshal([]byte(mustJSONData(t, env.Data)), &claimData)
-	claimOut := filepath.Join(tmpDir, "claim_saved.mp4")
-	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "--lan-server", lanURL, "lan", "claim", "download", claimData.Code, "--out", claimOut)
-	record(out, errS)
-	if code != 0 {
-		t.Fatalf("lan claim download failed: %s %s", out, errS)
-	}
-	savedBytes, err := os.ReadFile(claimOut)
-	if err != nil || len(savedBytes) < 1000 {
-		t.Fatalf("claim saved file invalid: err=%v len=%d", err, len(savedBytes))
-	}
-	// Verify saved file via queue save produces identical SHA-256
-	qSaveOut := filepath.Join(tmpDir, "queue_saved.mp4")
-	env, out, errS, code = runCLIExe(t, cliExe, "", "--server", baseURL, "queue", "save", strconv.FormatInt(stagedID, 10), "--out", qSaveOut)
-	record(out, errS)
-	if code != 0 {
-		t.Fatalf("queue save failed: %s %s", out, errS)
-	}
-	qBytes, _ := os.ReadFile(qSaveOut)
-	if sha256Hex(savedBytes) != sha256Hex(qBytes) {
-		t.Fatalf("SHA-256 mismatch between lan claim download and queue save")
+	if code != ExitUsage || env.Error == nil || env.Error.Code != "FEATURE_REMOVED" {
+		t.Fatalf("expected FEATURE_REMOVED for --delivery staged, got code=%d out=%s", code, out)
 	}
 
 	// 12. JSONL session with correlated IDs + malformed JSON recovery
-	sessIn := "{\"id\":\"s1\",\"command\":\"health\",\"args\":[]}\n{bad\n{\"id\":\"s2\",\"command\":\"lan workbench consent\",\"args\":[\"--label\",\"audit-cli\"]}\n{\"id\":\"s3\",\"command\":\"exit\",\"args\":[]}\n"
-	_, out, errS, code = runCLIExe(t, cliExe, sessIn, "--server", baseURL, "--lan-server", lanURL, "session")
+	sessIn := "{\"id\":\"s1\",\"command\":\"health\",\"args\":[]}\n{bad\n{\"id\":\"s2\",\"command\":\"version\",\"args\":[]}\n{\"id\":\"s3\",\"command\":\"exit\",\"args\":[]}\n"
+	_, out, errS, code = runCLIExe(t, cliExe, sessIn, "--server", baseURL, "session")
 	record(out, errS)
-	if code != 0 || !strings.Contains(out, `"id":"s1"`) || !strings.Contains(out, `"exit_code":2`) || !strings.Contains(out, `"id":"s2"`) || !strings.Contains(out, `"authorized":true`) {
+	if code != 0 || !strings.Contains(out, `"id":"s1"`) || !strings.Contains(out, `"exit_code":2`) || !strings.Contains(out, `"id":"s2"`) {
 		t.Fatalf("session failed: code=%d out=%s err=%s", code, out, errS)
 	}
 
@@ -388,7 +341,7 @@ func TestRoundB_RealBinaryE2E(t *testing.T) {
 			t.Fatalf("SECRET LEAK DETECTED (%s) in CLI or server output!", secret)
 		}
 	}
-	t.Logf("PASS Round B real binary E2E: mkv=%d B claim=%d B sha=%s qrGen=%d", len(videoBytes), len(savedBytes), sha256Hex(savedBytes)[:12], qrGenCount.Load())
+	t.Logf("PASS Round B real binary E2E: mkv=%d B qrGen=%d", len(videoBytes), qrGenCount.Load())
 }
 
 func mustJSONData(t *testing.T, v any) string {
@@ -516,13 +469,12 @@ func TestAstraAuditRegressions_RealBinary(t *testing.T) {
 	defer mockSrv.Close()
 
 	srvPort := pickFreePort(t)
-	lanPort := pickFreePort(t)
 	dataDir := filepath.Join(tmpDir, "data")
 	dlDir := filepath.Join(tmpDir, "dl")
 	_ = os.MkdirAll(dataDir, 0755)
 	_ = os.MkdirAll(dlDir, 0755)
 
-	srvCmd := exec.Command(serverExe, "--headless", "--port="+strconv.Itoa(srvPort), "--data-dir="+dataDir, "--allow-loopback-media")
+	srvCmd := exec.Command(serverExe, "--headless", "--port="+strconv.Itoa(srvPort), "--data-dir="+dataDir)
 	srvCmd.Dir = filepath.Dir(serverExe)
 	srvCmd.Env = append(os.Environ(), "KAMIYADOWN_QA_BILI_UPSTREAM="+mockSrv.URL)
 	var srvLog bytes.Buffer
@@ -537,7 +489,6 @@ func TestAstraAuditRegressions_RealBinary(t *testing.T) {
 	}()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", srvPort)
-	lanURL := fmt.Sprintf("http://127.0.0.1:%d", lanPort)
 	for i := 0; i < 40; i++ {
 		if resp, err := http.Get(baseURL + "/api/health"); err == nil {
 			_ = resp.Body.Close()
@@ -548,15 +499,12 @@ func TestAstraAuditRegressions_RealBinary(t *testing.T) {
 		time.Sleep(150 * time.Millisecond)
 	}
 
-	// Login & configure folder + loopback LAN
+	// Login & configure folder
 	if env, out, errS, code := runCLIExe(t, cliExe, "", "--server", baseURL, "--no-color", "auth", "login", "--force-qr-tty", "--poll-ms", "15"); code != 0 || !env.OK {
 		t.Fatalf("login failed: code=%d out=%s err=%s", code, out, errS)
 	}
 	if _, out, errS, code := runCLIExe(t, cliExe, "", "--server", baseURL, "config", "set", "--folder", dlDir, "--tier", "fast"); code != 0 {
 		t.Fatalf("config set failed: code=%d out=%s err=%s", code, out, errS)
-	}
-	if _, out, errS, code := runCLIExe(t, cliExe, "", "--server", baseURL, "lan", "config", "--enable", "--bind-ip", "127.0.0.1", "--port", strconv.Itoa(lanPort), "--stage-ttl-hours", "24", "--stage-max-mb", "1024", "--claim-ttl-minutes", "30"); code != 0 {
-		t.Fatalf("lan config failed: code=%d out=%s err=%s", code, out, errS)
 	}
 
 	// --- Item 3: inspect all-fail / partial-fail & exact AAC track selection (30216 / 30232 / 30280 / key / absent) ---
@@ -654,36 +602,14 @@ func TestAstraAuditRegressions_RealBinary(t *testing.T) {
 		t.Fatalf("Item1 export-csv pagination expected >=207 rows, got code=%d rows=%d out=%s", code, expData.Rows, out)
 	}
 
-	// --- Item 2: Real isolated LAN server single JSONL session (NO --server!) ---
-	lanSessIn := strings.Join([]string{
-		`{"id":"pre","command":"download","args":["BV1ASTRA0001","--episodes","1","--quality","80","--delivery","staged"]}`,
-		`{"id":"c1","command":"lan workbench consent","args":["--label","astra-cli"]}`,
-		`{"id":"dl","command":"download","args":["BV1ASTRA0001","--episodes","1","--quality","80","--audio","30216","--container","mkv","--delivery","staged","--wait"]}`,
-		`{"id":"cfg","command":"config get","args":[]}`,
-		`{"id":"out","command":"lan workbench logout","args":[]}`,
-		`{"id":"post","command":"queue list","args":[]}`,
-		`{"id":"end","command":"exit","args":[]}`,
-	}, "\n") + "\n"
-	_, out, errS, code := runCLIExe(t, cliExe, lanSessIn, "--lan-server", lanURL, "--timeout", "15s", "session")
-	if code != 0 {
-		t.Fatalf("Item2 LAN session failed: code=%d out=%s err=%s", code, out, errS)
+	// --- Item 2: Removed LAN features return FEATURE_REMOVED exit 2 ---
+	env, out, _, code = runCLIExe(t, cliExe, "", "--lan-server", baseURL, "health")
+	if code != ExitUsage || env.Error == nil || env.Error.Code != "FEATURE_REMOVED" {
+		t.Fatalf("Item2 --lan-server must return FEATURE_REMOVED exit 2: code=%d out=%s", code, out)
 	}
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	if len(lines) != 7 {
-		t.Fatalf("Item2 expected exact 7 pure JSON lines, got %d:\n%s", len(lines), out)
-	}
-	byID := map[string]Envelope{}
-	for _, l := range lines {
-		var e Envelope
-		if err := json.Unmarshal([]byte(l), &e); err != nil {
-			t.Fatalf("Item2 non-JSON line in session: %q", l)
-		}
-		if id, ok := e.ID.(string); ok {
-			byID[id] = e
-		}
-	}
-	if byID["pre"].ExitCode != ExitAuthOrConfirm || !byID["c1"].OK || !byID["dl"].OK || byID["cfg"].Error == nil || byID["cfg"].Error.Code != "HOST_ADMIN_REQUIRED" || !byID["out"].OK || byID["post"].ExitCode != ExitAuthOrConfirm {
-		t.Fatalf("Item2 LAN consent/write/isolation/logout contract failed: %+v", byID)
+	env, out, _, code = runCLIExe(t, cliExe, "", "--server", baseURL, "lan", "workbench", "consent")
+	if code != ExitUsage || env.Error == nil || env.Error.Code != "FEATURE_REMOVED" {
+		t.Fatalf("Item2 lan workbench must return FEATURE_REMOVED exit 2: code=%d out=%s", code, out)
 	}
 
 	// --- Item 4: JSONL exact 3-line cloud repro (auth status, help, exit) + nested guard ---
@@ -693,7 +619,7 @@ func TestAstraAuditRegressions_RealBinary(t *testing.T) {
 		`{"id":"3","command":"exit","args":[]}`,
 	}, "\n") + "\n"
 	_, out, _, code = runCLIExe(t, cliExe, in3, "--server", baseURL, "session")
-	lines = strings.Split(strings.TrimSpace(out), "\n")
+	lines := strings.Split(strings.TrimSpace(out), "\n")
 	if code != 0 || len(lines) != 3 {
 		t.Fatalf("Item4 3-line repro expected 3 pure JSON lines, got code=%d count=%d:\n%s", code, len(lines), out)
 	}
@@ -715,5 +641,104 @@ func TestAstraAuditRegressions_RealBinary(t *testing.T) {
 		t.Fatalf("Item4 nested guard failed: code=%d lines=%v", code, lines)
 	}
 
-	t.Logf("PASS TestAstraAuditRegressions_RealBinary (failedID=%d, csvRows=%d, lanLines=7, jsonl3=3)", failedID, expData.Rows)
+	t.Logf("PASS TestAstraAuditRegressions_RealBinary (failedID=%d, csvRows=%d, jsonl3=3)", failedID, expData.Rows)
+}
+
+func TestManagedLoopbackAutoStartAndStop_RealBinary(t *testing.T) {
+	if os.Getenv("KAMIYADOWN_R72_E2E") != "1" {
+		t.Skip("set KAMIYADOWN_R72_E2E=1 to run real binary managed loopback E2E")
+	}
+	serverExe := os.Getenv("KAMIYADOWN_QA_EXE")
+	cliExe := os.Getenv("KAMIYADOWN_CLI_EXE")
+	if serverExe == "" || cliExe == "" {
+		t.Fatal("missing KAMIYADOWN_QA_EXE / KAMIYADOWN_CLI_EXE")
+	}
+
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "managed data 中文")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	port := pickFreePort(t)
+	cfgBytes, _ := json.Marshal(map[string]int{"port": port})
+	if err := os.WriteFile(filepath.Join(dataDir, "service-config.json"), cfgBytes, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	runWithEnv := func(args ...string) (Envelope, string, string, int) {
+		cmd := exec.Command(cliExe, args...)
+		cmd.Env = append(os.Environ(), "KAMIYADOWN_BIN="+serverExe, "KAMIYADOWN_SERVER=")
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else {
+				t.Fatalf("exec %v: %v", args, err)
+			}
+		}
+		var env Envelope
+		if outBuf.Len() > 0 {
+			if jerr := json.Unmarshal(bytes.TrimSpace(outBuf.Bytes()), &env); jerr != nil {
+				t.Fatalf("invalid JSON for %v: %v\nout=%s\nerr=%s", args, jerr, outBuf.String(), errBuf.String())
+			}
+		}
+		return env, outBuf.String(), errBuf.String(), code
+	}
+
+	// Ensure cleanup even if assertions fail.
+	defer func() {
+		_, _, _, _ = runWithEnv("--data-dir", dataDir, "--yes", "server", "stop")
+	}()
+
+	// 1. Fresh terminal with NO running backend: `kdown --data-dir ... health` must auto-start managed loopback backend.
+	env, out, errS, code := runWithEnv("--data-dir", dataDir, "health")
+	if code != 0 || !env.OK || !strings.Contains(out, `"managed":true`) {
+		t.Fatalf("managed auto-start health failed: code=%d out=%s err=%s", code, out, errS)
+	}
+
+	// 2. Concurrent CLI invocations share the same managed backend cleanly.
+	errCh := make(chan error, 3)
+	for i := 0; i < 3; i++ {
+		go func() {
+			e, o, es, c := runWithEnv("--data-dir", dataDir, "server", "status")
+			if c != 0 || !e.OK || !strings.Contains(o, `"running":true`) {
+				errCh <- fmt.Errorf("status failed: code=%d out=%s err=%s", c, o, es)
+				return
+			}
+			errCh <- nil
+		}()
+	}
+	for i := 0; i < 3; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 3. Explicit stop shuts down the managed backend cleanly.
+	env, out, errS, code = runWithEnv("--data-dir", dataDir, "--yes", "server", "stop")
+	if code != 0 || !env.OK {
+		t.Fatalf("server stop failed: code=%d out=%s err=%s", code, out, errS)
+	}
+
+	// 4. Verify backend is no longer listening.
+	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
+	stopped := false
+	for i := 0; i < 20; i++ {
+		c := &http.Client{Timeout: 250 * time.Millisecond}
+		if resp, err := c.Get(baseURL + "/api/health"); err != nil {
+			stopped = true
+			break
+		} else {
+			_ = resp.Body.Close()
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+	if !stopped {
+		t.Fatalf("managed backend still listening on %s after server stop", baseURL)
+	}
+	t.Logf("PASS TestManagedLoopbackAutoStartAndStop_RealBinary (port=%d)", port)
 }

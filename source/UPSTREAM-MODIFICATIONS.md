@@ -67,3 +67,12 @@ Files below were modified or replaced by kamiyadown contributors relative to the
 | source/server/util/util_test.go | modified/replaced; in-file or adjacent notice |
 
 Actual project history records contributions by KamiyaShizumi / original maintainers, Gemini Code Assist and Codex. This file preserves the established attribution without adding invented authors or republishing email addresses. The original local Git history remains intact.
+
+## v2.4.0 (R73) Summary
+
+- Unified GUI + `kdown` CLI product; standalone CLI ZIPs removed.
+- Complete removal of LAN hosting, claim codes, staging, direct transfer, and LAN session UI/API/CLI code (historical DB rows preserved read-only as `legacy_removed`).
+- Strict loopback-only server & managed on-demand CLI auto-start (`--managed-local --idle-timeout 120s`).
+- External FFmpeg discovery & custom path configuration (`ffmpeg_path` / `kdown config set --ffmpeg`).
+- Cross-mirror `If-Range` pinning for concurrent HTTP Range downloads on multi-CDN origins.
+- Unified cross-platform packaging (Windows x64 Setup + Portable ZIP, Linux `amd64` `.deb`, macOS `arm64` `.pkg` stage `PENDING_NATIVE_MACOS`) built with `go1.27.3`.

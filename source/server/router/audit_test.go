@@ -161,6 +161,80 @@ func TestEmptyProgressResponseIsValidJSON(t *testing.T) {
 	}
 }
 
+func TestRemovedLANRoutesAndDeliveryModesRejected(t *testing.T) {
+	routerFixture(t)
+	removedPaths := []string{
+		"/lan/status",
+		"/lan/config",
+		"/lan/claims/create",
+		"/lan/claims",
+		"/lan/claims/revoke",
+		"/lan/stage/clean",
+		"/lan/devices",
+		"/lan/handoff",
+		"/lan/qrcode",
+		"/lan/sessions/revoke",
+		"/lan/recovery/revoke",
+		"/workbench/context",
+		"/workbench/staging/check",
+		"/saveStaged",
+	}
+	for _, p := range removedPaths {
+		resp := requestJSON(t, p, nil)
+		if resp.Code != http.StatusNotFound {
+			t.Errorf("removed route %s returned %d, want 404", p, resp.Code)
+		}
+	}
+
+	// Non-loopback private LAN Host header MUST be rejected with 403.
+	req := httptest.NewRequest(http.MethodGet, "http://192.168.1.10:8098/health", nil)
+	req.Host = "192.168.1.10:8098"
+	rr := httptest.NewRecorder()
+	ProtectAPI(API()).ServeHTTP(rr, req)
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("non-loopback LAN Host header returned %d, want 403", rr.Code)
+	}
+
+	// Delivery modes staged/direct/lan MUST be rejected explicitly.
+	for _, dm := range []string{"staged", "direct", "lan"} {
+		resp := requestJSON(t, "/createTask", []task.TaskInDB{{
+			TaskInitOption: task.TaskInitOption{
+				Bvid: "BV1KX4y1V7sA", Cid: 123, Format: 80, Title: "lan-removed", Owner: "up",
+				Cover: "https://example.com/c.jpg", Duration: 1, DownloadType: "merge",
+				Audio: "http://example.com/a", Video: "http://example.com/v",
+				DeliveryMode: dm,
+			},
+		}})
+		res := decoded(t, resp)
+		if res.Success || !strings.Contains(res.Message, "移除局域网") {
+			t.Fatalf("deliveryMode=%s should be rejected explicitly, got %+v", dm, res)
+		}
+	}
+}
+
+func TestHealthReportsUnifiedVersionAndFFmpegStatus(t *testing.T) {
+	resp := requestJSON(t, "/health", nil)
+	if resp.Code != 200 {
+		t.Fatalf("health returned %d", resp.Code)
+	}
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Version string `json:"version"`
+			Mode    string `json:"mode"`
+			FFmpeg  struct {
+				Guidance string `json:"guidance"`
+			} `json:"ffmpeg"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.Success || payload.Data.Mode != "local" || payload.Data.Version != "v2.4.0" || payload.Data.FFmpeg.Guidance == "" {
+		t.Fatalf("unexpected health payload: %s", resp.Body.String())
+	}
+}
+
 func TestDanmakuDownloadAndSidecarDelete(t *testing.T) {
 	routerFixture(t)
 	item := fixtureTask(t, "done")

@@ -1496,6 +1496,23 @@
       "upstream_subdirectory": "packages/vite",
       "verified_release_tag": "v8.3.5",
       "upstream_source_tree": "https://github.com/vitejs/vite/tree/981f07fa4580fb88b333c4450431e4715d2a0b82"
+    },
+    {
+      "kind": "go-toolchain",
+      "name": "Go standard library/runtime and toolchain",
+      "version": "go1.27.3",
+      "scope": "runtime/build",
+      "source_url": "https://go.dev/dl/go1.27.3.src.tar.gz",
+      "notices": [
+        {
+          "path": "third_party/licenses/go-toolchain/go1.27.3/LICENSE",
+          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+        },
+        {
+          "path": "third_party/licenses/go-toolchain/go1.27.3/PATENTS",
+          "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
+        }
+      ]
     }
   ],
   "npm_locked_components": [

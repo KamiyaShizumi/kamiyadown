@@ -37,18 +37,10 @@ type QRLoginResult struct {
 }
 
 func (r *Runner) checkLogin(ctx context.Context) (bool, error) {
-	useLAN := r.useLANWorkbench()
-	api, err := r.client.DoJSON(ctx, useLAN, "GET", "/api/checkLogin", nil, nil, nil)
+	api, err := r.client.DoJSON(ctx, "GET", "/api/checkLogin", nil, nil, nil)
 	if err != nil {
 		var authErr *AuthRequiredError
 		if errors.As(err, &authErr) {
-			if useLAN {
-				msg := authErr.Message
-				if msg == "" {
-					msg = "局域网会话未授权；请先在当前会话执行 lan workbench consent"
-				}
-				return false, &AuthRequiredError{Message: msg}
-			}
 			return false, nil
 		}
 		return false, err
@@ -57,7 +49,9 @@ func (r *Runner) checkLogin(ctx context.Context) (bool, error) {
 }
 
 func (r *Runner) ensureLoggedIn(ctx context.Context, cmd string) error {
-	useLAN := r.useLANWorkbench()
+	if r.global.Public {
+		return nil
+	}
 	ok, err := r.checkLogin(ctx)
 	if err != nil {
 		return err
@@ -65,11 +59,8 @@ func (r *Runner) ensureLoggedIn(ctx context.Context, cmd string) error {
 	if ok {
 		return nil
 	}
-	if useLAN {
-		return &AuthRequiredError{Message: "主机尚未登录哔哩哔哩账号，请先在主机端登录"}
-	}
 	if !r.isInteractive() {
-		return &AuthRequiredError{Message: "需要登录哔哩哔哩账号；请在交互终端运行 kdown auth login 扫码登录，或通过 GUI 登录后重试"}
+		return &AuthRequiredError{Message: "需要登录哔哩哔哩账号；请在交互终端运行 kdown auth login 扫码登录，或通过 GUI 登录后重试（公开免登录样片可显式传 --public）"}
 	}
 	fmt.Fprintln(r.env.Stderr, "检测到尚未登录哔哩哔哩，正在启动终端扫码登录…")
 	res, err := r.runQRLogin(ctx, QRLoginOptions{
@@ -126,7 +117,7 @@ func (r *Runner) runQRLogin(ctx context.Context, opt QRLoginOptions) (*QRLoginRe
 			Matrix []string `json:"matrix"`
 		}
 		q := url.Values{"matrix": {"1"}}
-		api, err := r.client.DoJSON(ctx, false, "GET", "/api/getQRInfo", q, nil, &qrData)
+		api, err := r.client.DoJSON(ctx, "GET", "/api/getQRInfo", q, nil, &qrData)
 		if err != nil {
 			return nil, err
 		}
@@ -166,7 +157,7 @@ func (r *Runner) runQRLogin(ctx context.Context, opt QRLoginOptions) (*QRLoginRe
 				Status string `json:"status"`
 			}
 			pq := url.Values{"key": {qrData.Key}}
-			stAPI, err := r.client.DoJSON(ctx, false, "GET", "/api/getQRStatus", pq, nil, &stData)
+			stAPI, err := r.client.DoJSON(ctx, "GET", "/api/getQRStatus", pq, nil, &stData)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 					return nil, err

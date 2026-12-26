@@ -153,6 +153,23 @@ func GetDownloadThreads() int {
 	return int(downloadThreads.Load())
 }
 
+// ActiveCount returns the number of tasks currently waiting or running in memory.
+func ActiveCount() int {
+	GlobalTaskMux.Lock()
+	defer GlobalTaskMux.Unlock()
+	n := 0
+	for _, t := range GlobalTaskList {
+		t.mu.RLock()
+		st := t.Status
+		ph := t.phase
+		t.mu.RUnlock()
+		if st == "waiting" || st == "running" || ph == "waiting" || ph == "audio" || ph == "video" || ph == "merge" {
+			n++
+		}
+	}
+	return n
+}
+
 // UpdateOwnerSession updates the in-memory owner session for a single recovered task.
 func UpdateOwnerSession(taskID int64, ownerSession string) {
 	GlobalTaskMux.Lock()

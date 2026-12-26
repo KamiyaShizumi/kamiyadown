@@ -4,7 +4,6 @@ import van from 'vanjs-core'
 import { now, nowHash } from './router'
 import { GLOBAL_HAS_LOGIN } from './mixin'
 import { BrandMark, Icon, IconName } from './icons'
-import { WORKBENCH_CTX } from './lan/workbench'
 
 const { a, div, header, nav, span } = van.tags
 
@@ -22,7 +21,7 @@ export default () => {
         ...(nowHash().split('/')[0] === route ? { 'aria-current': 'page' } : {}),
     },
         Icon(icon),
-        span({ class: 'nav-label' }, () => route === 'setting' && WORKBENCH_CTX.val.mode === 'lan' ? '会话' : title),
+        span({ class: 'nav-label' }, title),
         route === 'task'
             ? span({
                 class: 'nav-count-badge',
@@ -48,30 +47,18 @@ export default () => {
         header({ class: 'app-header' },
             div({ class: 'header-inner' },
                 a({ class: 'brand', href: '#/work', 'aria-label': 'kamiyadown 首页' }, BrandMark(), span({ class: 'brand-name' }, 'kamiyadown')),
-                nav({ class: 'primary-nav', 'aria-label': '主导航' },
-                    topItems,
-                    a({ class: 'nav-link nav-claim-link', href: '/claim', hidden: () => WORKBENCH_CTX.val.mode !== 'lan' }, Icon('download'), span({ class: 'nav-label' }, '领取码')),
+                nav({ class: 'primary-nav', 'aria-label': '主导航' }, topItems),
+                a({
+                    class: 'account-link',
+                    'aria-label': () => GLOBAL_HAS_LOGIN.val ? '账号设置' : '登录哔哩哔哩',
+                    href: () => GLOBAL_HAS_LOGIN.val ? '#/setting' : '#/login',
+                },
+                    Icon('account'),
+                    span(() => GLOBAL_HAS_LOGIN.val ? '已登录' : '登录哔哩哔哩'),
+                    span({ class: 'account-indicator', hidden: () => !GLOBAL_HAS_LOGIN.val, 'aria-hidden': 'true' }),
                 ),
-                () => WORKBENCH_CTX.val.mode === 'lan'
-                    ? span({ class: 'account-link lan-host-pill' },
-                        Icon('account'),
-                        span(() => WORKBENCH_CTX.val.hostLoggedIn ? '主机已就绪' : '主机未登录'),
-                        span({ class: 'account-indicator', hidden: () => !WORKBENCH_CTX.val.hostLoggedIn, 'aria-hidden': 'true' }),
-                    )
-                    : a({
-                        class: 'account-link',
-                        'aria-label': () => GLOBAL_HAS_LOGIN.val ? '账号设置' : '登录哔哩哔哩',
-                        href: () => GLOBAL_HAS_LOGIN.val ? '#/setting' : '#/login',
-                    },
-                        Icon('account'),
-                        span(() => GLOBAL_HAS_LOGIN.val ? '已登录' : '登录哔哩哔哩'),
-                        span({ class: 'account-indicator', hidden: () => !GLOBAL_HAS_LOGIN.val, 'aria-hidden': 'true' }),
-                    ),
             ),
         ),
-        nav({ class: 'bottom-nav', 'aria-label': '移动端主导航' },
-            bottomItems,
-            a({ class: 'nav-link bottom-nav-link nav-claim-link', href: '/claim', hidden: () => WORKBENCH_CTX.val.mode !== 'lan' }, Icon('download'), span({ class: 'nav-label' }, '领取码')),
-        ),
+        nav({ class: 'bottom-nav', 'aria-label': '移动端主导航' }, bottomItems),
     )
 }

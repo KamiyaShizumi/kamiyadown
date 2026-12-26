@@ -39,6 +39,10 @@ func (t *Task) Start() {
 	defer notifyTerminalHooks(t.ID)
 	db := util.MustGetDB()
 	sessdata, err := bilibili.GetSessdata(db)
+	if errors.Is(err, sql.ErrNoRows) {
+		sessdata = ""
+		err = nil
+	}
 	if err == nil {
 		err = t.execute(db, &bilibili.BiliClient{SESSDATA: sessdata})
 	}

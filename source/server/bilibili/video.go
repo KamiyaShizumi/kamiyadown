@@ -14,11 +14,15 @@ import (
 
 // GetBVInfo 根据 BVID 获取视频信息
 func (client *BiliClient) GetVideoInfo(bvid string) (*VideoInfo, error) {
-	if client.SESSDATA == "" {
+	if client.SESSDATA == "" && !client.PublicOnly {
 		return nil, errors.New("SESSDATA 不能为空")
 	}
 	params := map[string]string{"bvid": bvid}
-	response, err := client.SimpleGET("https://api.bilibili.com/x/web-interface/wbi/view", params)
+	endpoint := "https://api.bilibili.com/x/web-interface/wbi/view"
+	if client.PublicOnly {
+		endpoint = "https://api.bilibili.com/x/web-interface/view"
+	}
+	response, err := client.SimpleGET(endpoint, params)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +80,7 @@ func (client *BiliClient) GetPlayInfo(bvid string, cid int) (*PlayInfo, error) {
 
 // GetPlayInfoWithOptions 获取视频/番剧全规格播放信息（优先 WBI / PGC v2，优雅回退）
 func (client *BiliClient) GetPlayInfoWithOptions(db *sql.DB, bvid string, cid int, epid int) (*PlayInfo, error) {
-	if client.SESSDATA == "" {
+	if client.SESSDATA == "" && !client.PublicOnly {
 		return nil, errors.New("SESSDATA 不能为空")
 	}
 	if epid > 0 {
@@ -85,17 +89,21 @@ func (client *BiliClient) GetPlayInfoWithOptions(db *sql.DB, bvid string, cid in
 			return info, nil
 		}
 	}
+	qn := "127"
+	if client.PublicOnly {
+		qn = "64"
+	}
 	params := map[string]string{
 		"bvid":     bvid,
 		"cid":      strconv.Itoa(cid),
-		"qn":       "127",
+		"qn":       qn,
 		"fnval":    "4048",
 		"fnver":    "0",
 		"fourk":    "1",
 		"try_look": "1",
 	}
 	endpoint := "https://api.bilibili.com/x/player/playurl"
-	if db != nil && client.HTTPClient == nil {
+	if !client.PublicOnly && db != nil && client.HTTPClient == nil {
 		if mixinKey, err := client.GetMixinKey(db); err == nil && mixinKey != "" {
 			signed := WbiSign(params, mixinKey)
 			signedMap := make(map[string]string, len(signed))
@@ -127,7 +135,7 @@ func (client *BiliClient) GetPlayInfoWithOptions(db *sql.DB, bvid string, cid in
 		return nil, err
 	}
 	playInfo.Normalize()
-	if db != nil && client.HTTPClient == nil {
+	if !client.PublicOnly && db != nil && client.HTTPClient == nil {
 		subs, status := client.fetchSubtitlesBestEffort(db, bvid, cid)
 		playInfo.Subtitles = subs
 		playInfo.SubtitleStatus = status

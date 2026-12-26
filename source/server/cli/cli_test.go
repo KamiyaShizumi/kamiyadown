@@ -195,6 +195,8 @@ func TestAuthQRFlowsAndUnattendedNoHang(t *testing.T) {
 				"success": true,
 				"data":    map[string]any{"key": "secret-qr-key-abc", "matrix": mat},
 			})
+		case "/api/health":
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
 		case "/api/getQRStatus":
 			p := pollCount.Add(1)
 			switch p {
@@ -270,7 +272,7 @@ func TestSessionJSONLCorrelatedAndErrorRecovery(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/health" {
-			_, _ = w.Write([]byte(`{"success":true,"data":{"status":"ok"}}`))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
 			return
 		}
 		_, _ = w.Write([]byte(`{"success":false,"message":"not mocked"}`))
@@ -369,6 +371,8 @@ func TestInspectHonestErrorCodes(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
 		case "/api/checkLogin":
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case "/api/getVideoInfo":
@@ -422,6 +426,8 @@ func TestDownloadWaitTracksExactIDAgainstNewerConcurrentDone(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
 		case "/api/checkLogin":
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case "/api/getFields":
@@ -480,7 +486,7 @@ func TestQueueRetryStrictPreservationAndPagination(t *testing.T) {
 				Bvid: "BV1PAGE00001", Cid: 101, Format: common.MediaFormat(80),
 				Title: fmt.Sprintf("task-%d", i), Status: st,
 				DownloadType: "merge", VideoCodec: "avc1.640028", AudioID: 30232, AudioCodec: "mp4a.40.2",
-				OutputExt: ".mkv", IncludeDanmaku: true, DeliveryMode: "direct", DirectBufferTier: "large",
+				OutputExt: ".mkv", IncludeDanmaku: true,
 			},
 		})
 	}
@@ -491,6 +497,8 @@ func TestQueueRetryStrictPreservationAndPagination(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
 		case "/api/getTaskList":
 			page, _ := strconv.Atoi(r.URL.Query().Get("page"))
 			ps, _ := strconv.Atoi(r.URL.Query().Get("pageSize"))
@@ -546,7 +554,7 @@ func TestQueueRetryStrictPreservationAndPagination(t *testing.T) {
 		t.Fatalf("retry --failed failed: code=%d calls=%d out=%s", code, createCalls.Load(), out.String())
 	}
 	rt := lastRetry[0]
-	if rt.RetryOf != 205 || rt.AudioID != 30232 || rt.VideoCodec != "avc1.640028" || rt.OutputExt != ".mkv" || !rt.IncludeDanmaku || rt.DeliveryMode != "direct" || rt.DirectBufferTier != "large" {
+	if rt.RetryOf != 205 || rt.AudioID != 30232 || rt.VideoCodec != "avc1.640028" || rt.OutputExt != ".mkv" || !rt.IncludeDanmaku {
 		t.Fatalf("retry lost options: %+v", rt)
 	}
 
@@ -567,55 +575,21 @@ func TestQueueRetryStrictPreservationAndPagination(t *testing.T) {
 	}
 }
 
-func TestLANCSRFAndZeroHostAdminFallback(t *testing.T) {
-	var hostCalls atomic.Int32
-	hostSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hostCalls.Add(1)
-		w.WriteHeader(500)
-	}))
-	defer hostSrv.Close()
-
-	const wantCSRF = "kamiya-csrf-token-xyz"
-	var sawLogoutCSRF atomic.Bool
-	lanSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/api/workbench/session/consent":
-			_, _ = w.Write([]byte(`{"success":true,"data":{"authorized":true,"csrfToken":"` + wantCSRF + `"}}`))
-		case "/api/workbench/session/logout":
-			if r.Header.Get("X-Kamiya-CSRF") != wantCSRF {
-				w.WriteHeader(http.StatusForbidden)
-				_, _ = w.Write([]byte(`{"success":false,"message":"CSRF mismatch"}`))
-				return
-			}
-			sawLogoutCSRF.Store(true)
-			_, _ = w.Write([]byte(`{"success":true,"message":"已退出"}`))
-		case "/api/health":
-			_, _ = w.Write([]byte(`{"success":true,"data":{"mode":"lan"}}`))
-		default:
-			w.WriteHeader(404)
-		}
-	}))
-	defer lanSrv.Close()
-
-	// Host-admin-only command MUST be rejected when only --lan-server is set.
-	var out, errB bytes.Buffer
-	code := Run([]string{"--lan-server", lanSrv.URL, "config", "get"}, Env{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errB})
-	if code != ExitAuthOrConfirm || !strings.Contains(out.String(), `"HOST_ADMIN_REQUIRED"`) || hostCalls.Load() != 0 {
-		t.Fatalf("expected HOST_ADMIN_REQUIRED with 0 host calls: code=%d hostCalls=%d out=%s", code, hostCalls.Load(), out.String())
+func TestRemovedLANCommandsAndFlagsReturnFeatureRemoved(t *testing.T) {
+	cases := [][]string{
+		{"lan", "status"},
+		{"lan", "config"},
+		{"--lan-server", "http://127.0.0.1:18621", "health"},
+		{"download", "BV1xx411c7mD", "--delivery", "staged"},
+		{"download", "BV1xx411c7mD", "--delivery", "direct"},
+		{"interactive", "--delivery", "staged"},
 	}
-
-	// Single JSONL session: consent -> health -> logout (verifies X-Kamiya-CSRF).
-	sessIn := strings.Join([]string{
-		`{"id":"c1","command":"lan workbench consent","args":["--label","unit"]}`,
-		`{"id":"c2","command":"health","args":[]}`,
-		`{"id":"c3","command":"lan workbench logout","args":[]}`,
-		`{"id":"c4","command":"exit","args":[]}`,
-	}, "\n") + "\n"
-	out.Reset()
-	code = Run([]string{"--lan-server", lanSrv.URL, "session"}, Env{Stdin: strings.NewReader(sessIn), Stdout: &out, Stderr: &errB})
-	if code != ExitOK || !sawLogoutCSRF.Load() || hostCalls.Load() != 0 {
-		t.Fatalf("LAN session failed: code=%d csrf=%v hostCalls=%d out=%s", code, sawLogoutCSRF.Load(), hostCalls.Load(), out.String())
+	for _, args := range cases {
+		var out, errB bytes.Buffer
+		code := Run(args, Env{Stdin: strings.NewReader(""), Stdout: &out, Stderr: &errB})
+		if code != ExitUsage || !strings.Contains(out.String(), `"FEATURE_REMOVED"`) {
+			t.Fatalf("args=%v expected exit %d FEATURE_REMOVED, got code=%d out=%s err=%s", args, ExitUsage, code, out.String(), errB.String())
+		}
 	}
 }
 
@@ -661,7 +635,7 @@ func TestSessionJSONLPurityNestedGuardIdleAndCancel(t *testing.T) {
 
 	// 3. Idle past --timeout survives AND context cancel exits promptly with ExitCanceledOrTimeout (5).
 	pr, pw := io.Pipe()
-	client, _ := NewClient(srv.URL, "", 80*time.Millisecond)
+	client, _ := NewClient(srv.URL, 80*time.Millisecond)
 	r := &Runner{env: Env{Stdin: pr, Stdout: &out, Stderr: &errB, Now: time.Now}, global: GlobalFlags{Timeout: 80 * time.Millisecond}, client: client}
 	out.Reset()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -684,6 +658,11 @@ func TestSafeAtomicFileWritesPreserveExisting(t *testing.T) {
 	var bodyMode atomic.Value
 	bodyMode.Store("media")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/health" {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
+			return
+		}
 		switch bodyMode.Load().(string) {
 		case "media":
 			w.Header().Set("Content-Type", "video/mp4")
@@ -728,10 +707,10 @@ func TestSafeAtomicFileWritesPreserveExisting(t *testing.T) {
 	// 3. DownloadToFile preserves existing file on HTML/JSON/empty responses and leaves no .tmp files.
 	mediaFile := filepath.Join(dir, "video.mp4")
 	_ = os.WriteFile(mediaFile, []byte(orig), 0644)
-	client, _ := NewClient(srv.URL, "", 5*time.Second)
+	client, _ := NewClient(srv.URL, 5*time.Second)
 	for _, bad := range []string{"html", "json_err", "empty"} {
 		bodyMode.Store(bad)
-		if _, err := client.DownloadToFile(context.Background(), false, "/dl", nil, mediaFile, DownloadFileOptions{Overwrite: true, ExpectedKind: ContentMedia}); err == nil {
+		if _, err := client.DownloadToFile(context.Background(), "/dl", nil, mediaFile, DownloadFileOptions{Overwrite: true, ExpectedKind: ContentMedia}); err == nil {
 			t.Fatalf("expected error for bad payload %s", bad)
 		}
 		got, _ = os.ReadFile(mediaFile)
@@ -748,7 +727,7 @@ func TestSafeAtomicFileWritesPreserveExisting(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			p := filepath.Join(dir, fmt.Sprintf("c%d.mp4", idx))
-			if _, err := client.DownloadToFile(context.Background(), false, "/dl", nil, p, DownloadFileOptions{ExpectedKind: ContentMedia}); err != nil {
+			if _, err := client.DownloadToFile(context.Background(), "/dl", nil, p, DownloadFileOptions{ExpectedKind: ContentMedia}); err != nil {
 				t.Errorf("concurrent write %d failed: %v", idx, err)
 			}
 		}(i)
@@ -767,6 +746,8 @@ func TestInteractiveDownloadWizardCancelAndConfirm(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
+		case "/api/health":
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"success":true,"data":{"ok":true,"app":"kamiyadown","mode":"local","version":"%s","protocolVersion":2}}`, common.VersionTag)))
 		case "/api/checkLogin":
 			_, _ = w.Write([]byte(`{"success":true}`))
 		case "/api/getFields":
@@ -786,7 +767,7 @@ func TestInteractiveDownloadWizardCancelAndConfirm(t *testing.T) {
 
 	// 1. Cancel at preview confirmation -> ZERO tasks created.
 	cancelIn := strings.Join([]string{
-		"1", "BV1WIZ000001", "merge", "1", "2", "mkv", "y", "local", "n", "0",
+		"1", "BV1WIZ000001", "merge", "1", "2", "mkv", "y", "n", "0",
 	}, "\n") + "\n"
 	var out, errB bytes.Buffer
 	code := Run([]string{"--server", srv.URL, "interactive"}, Env{Stdin: strings.NewReader(cancelIn), Stdout: &out, Stderr: &errB, IsTTYIn: true, IsTTYErr: true})
@@ -796,7 +777,7 @@ func TestInteractiveDownloadWizardCancelAndConfirm(t *testing.T) {
 
 	// 2. Confirm with y -> creates task #777 and tracks exact ID to done.
 	confirmIn := strings.Join([]string{
-		"1", "BV1WIZ000001", "merge", "1", "2", "mkv", "n", "local", "y", "0",
+		"1", "BV1WIZ000001", "merge", "1", "2", "mkv", "n", "y", "0",
 	}, "\n") + "\n"
 	out.Reset(); errB.Reset()
 	code = Run([]string{"--server", srv.URL, "interactive"}, Env{Stdin: strings.NewReader(confirmIn), Stdout: &out, Stderr: &errB, IsTTYIn: true, IsTTYErr: true})

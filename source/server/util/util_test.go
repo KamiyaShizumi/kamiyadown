@@ -13,6 +13,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -137,4 +139,28 @@ func TestSemaphoreCancellationReleasesCapacity(t *testing.T) {
 	}
 	semaphore.Release()
 	semaphore.Wait()
+}
+
+func TestGetFFmpegPathHandlesUnmatchedQuoteInPATH(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("windows PATH quote handling test")
+	}
+	dir := t.TempDir()
+	fakeFFmpeg := filepath.Join(dir, "ffmpeg.exe")
+	if err := os.WriteFile(fakeFFmpeg, []byte("MZ"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	origCfg := util.GetConfiguredFFmpegPath()
+	util.SetConfiguredFFmpegPath("")
+	defer util.SetConfiguredFFmpegPath(origCfg)
+	t.Setenv("KAMIYADOWN_FFMPEG", "")
+	t.Setenv("BILIDOWN_FFMPEG", "")
+	t.Setenv("PATH", `C:\Bad"Entry;`+dir)
+	got, err := util.GetFFmpegPath()
+	if err != nil {
+		t.Fatalf("expected GetFFmpegPath to find %s despite unmatched quote in PATH, got err: %v", fakeFFmpeg, err)
+	}
+	if !strings.EqualFold(filepath.Clean(got), filepath.Clean(fakeFFmpeg)) {
+		t.Fatalf("got %q, want %q", got, fakeFFmpeg)
+	}
 }

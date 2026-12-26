@@ -32,12 +32,13 @@ def main():
     out = args.out.resolve()
     if out.exists() or not out.parent.is_dir():
         ap.error("Source asset output must be a new file in an existing directory.")
+    safe_dir = f"safe.directory={root.as_posix()}"
     def git(*args):
-        return subprocess.check_output(["git", "-C", str(root), *args])
+        return subprocess.check_output(["git", "-c", safe_dir, "-C", str(root), *args])
     if not re.fullmatch(r"HEAD|[0-9a-fA-F]{40}",args.tree):
         ap.error("Use HEAD or an exact, approved 40-digit commit/tree SHA.")
     tree = git("rev-parse", args.tree + "^{tree}").decode().strip()
-    subprocess.run(["git","-C",str(root),"diff","--quiet",tree,"--"],check=True)
+    subprocess.run(["git","-c",safe_dir,"-C",str(root),"diff","--quiet",tree,"--"],check=True)
     if git("ls-files","--others","--exclude-standard").strip():
         ap.error("Untracked source files present; review/commit before preparing release source.")
     dep = json.loads((root / "third_party/manifest.json").read_text(encoding="utf8"))

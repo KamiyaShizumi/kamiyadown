@@ -24,8 +24,32 @@ test('download tier config defines exact four tiers with conservative default 4 
 })
 
 test('settings UI preserves legacy 6 until user switches, persists 普通 (1), and rolls back on save failure', async ({ page }) => {
-    const mgmtBase = process.env.KAMIYADOWN_MGMT_URL || 'http://127.0.0.1:18652'
-    await page.goto(`${mgmtBase}/#/setting`)
+    let savedThreads = '6'
+    await page.route('**/api/getFields', route => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+            success: true,
+            data: { download_folder: 'C:\\Temp', max_concurrent_downloads: '3', download_threads: savedThreads },
+        }),
+    }))
+    await page.route('**/api/getStartup', route => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, data: { supported: true, enabled: false, otherCopy: false } }),
+    }))
+    await page.route('**/api/health', route => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true, data: { version: 'v2.4.0', ffmpeg: { available: true, path: 'ffmpeg.exe' } } }),
+    }))
+    await page.route('**/api/checkLogin', route => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ success: true }),
+    }))
+
+    await page.goto('/#/setting')
     const group = page.getByRole('radiogroup', { name: '下载速度档位' })
     await expect(group).toBeVisible({ timeout: 8000 })
     const radios = group.getByRole('radio')
@@ -54,8 +78,19 @@ test('settings UI preserves legacy 6 until user switches, persists 普通 (1), a
     await expect(radios.nth(3)).toHaveAttribute('aria-checked', 'false')
     await expect(page.locator('.download-tier-legacy-note')).toContainText('6')
 
-    // Unroute and switch to 普通 (1) -> persists across reload.
+    // Switch to succeeding save handler -> persists 普通 (1) across reload.
     await page.unroute('**/api/saveFields')
+    await page.route('**/api/saveFields', async route => {
+        const body = route.request().postDataJSON() as [string, string][]
+        for (const [k, v] of body) {
+            if (k === 'download_threads') savedThreads = v
+        }
+        await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({ success: true, message: 'ok' }),
+        })
+    })
     await radios.nth(3).click()
     await expect(radios.nth(3)).toHaveAttribute('aria-checked', 'true', { timeout: 5000 })
     await expect(page.locator('.download-tier-legacy-note')).toHaveCount(0)

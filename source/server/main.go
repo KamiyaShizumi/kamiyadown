@@ -4,6 +4,7 @@ package main
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,11 +18,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
+	"kamiyadown/common"
 	"kamiyadown/danmaku"
-	"kamiyadown/lan"
 	"kamiyadown/router"
 	"kamiyadown/service"
 	"kamiyadown/startup"
@@ -32,17 +34,18 @@ import (
 )
 
 const (
-	HTTP_PORT = 8098           // 限定 HTTP 服务器端口
-	HTTP_HOST = ""             // 限定 HTTP 服务器主机
-	VERSION   = "v2.3.0"       // 软件版本号，将影响托盘标题显示
-	AUTHOR    = "KamiyaShizumi" // 软件署名
+	HTTP_PORT = 8098
+	HTTP_HOST = "127.0.0.1"
+	VERSION   = common.VersionTag
+	AUTHOR    = common.Author
 )
 
-var host = flag.String("host", "127.0.0.1", "本机管理接口监听地址，默认仅回环 127.0.0.1（跨设备访问请在设置中开启受限局域网托管）")
+var host = flag.String("host", HTTP_HOST, "本机服务监听地址，仅允许回环地址（127.0.0.1 / ::1 / localhost）")
 var background = flag.Bool("background", false, "在后台启动，不打开浏览器")
 var headless = flag.Bool("headless", false, "不显示托盘，用于后台托管或本地验证")
-var dataDir = flag.String("data-dir", "", "数据与日志目录（优先覆盖平台默认路径；macOS 默认位于 Application Support/Logs）")
-var allowLoopbackMedia = flag.Bool("allow-loopback-media", false, "仅用于隔离合成测试：允许 LAN 工作台拉取本机回环测试媒体")
+var managedLocal = flag.Bool("managed-local", false, "由 CLI 按需拉起的受管本机回环后端")
+var idleTimeout = flag.Duration("idle-timeout", 0, "受管本机后端空闲自动退出时间（0 表示不自动退出）")
+var dataDir = flag.String("data-dir", "", "数据与日志目录（优先覆盖平台默认路径）")
 var port = flag.Int("port", HTTP_PORT, "HTTP 服务端口")
 var activePort = HTTP_PORT
 var urlLocal string
@@ -50,17 +53,145 @@ var urlLocalUnix string
 var listener net.Listener
 var staticDir string
 var exeDir string
+var instanceLock *service.FileLock
+var lockMetaPath string
+
+func isLoopbackHost(h string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(h), "[]")
+	if strings.EqualFold(trimmed, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && ip.IsLoopback()
+}
+
+func normalizeListenHost(h string) string {
+	trimmed := strings.Trim(strings.TrimSpace(h), "[]")
+	if strings.EqualFold(trimmed, "localhost") {
+		return "127.0.0.1"
+	}
+	return trimmed
+}
+
+func formatBrowserURL(addr net.Addr, fallbackHost string, fallbackPort int) string {
+	if tcp, ok := addr.(*net.TCPAddr); ok && tcp != nil {
+		return "http://" + net.JoinHostPort(tcp.IP.String(), strconv.Itoa(tcp.Port))
+	}
+	return "http://" + net.JoinHostPort(fallbackHost, strconv.Itoa(fallbackPort))
+}
+
+func probeMatchingLocal(addr, expectedDataDirID string) bool {
+	client := &http.Client{
+		Timeout: 500 * time.Millisecond,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	resp, err := client.Get("http://" + addr + "/api/health")
+	if err != nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return false
+	}
+	var payload struct {
+		Success bool `json:"success"`
+		Data    struct {
+			OK        bool   `json:"ok"`
+			App       string `json:"app"`
+			Mode      string `json:"mode"`
+			Version   string `json:"version"`
+			DataDirID string `json:"dataDirId"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
+		return false
+	}
+	if !payload.Success || !payload.Data.OK {
+		return false
+	}
+	if payload.Data.App != service.AppName || payload.Data.Mode != service.LocalMode || payload.Data.Version != common.VersionTag {
+		return false
+	}
+	if expectedDataDirID != "" && payload.Data.DataDirID != expectedDataDirID {
+		return false
+	}
+	return true
+}
+
+func writeLockMeta(path, host string, port int, managed bool, dataDirID string) {
+	if path == "" {
+		return
+	}
+	payload := map[string]any{
+		"pid":       os.Getpid(),
+		"app":       service.AppName,
+		"mode":      service.LocalMode,
+		"host":      host,
+		"port":      port,
+		"version":   common.VersionTag,
+		"dataDirId": dataDirID,
+		"managed":   managed,
+		"startedAt": time.Now().UTC().Format(time.RFC3339),
+	}
+	if b, err := json.MarshalIndent(payload, "", "  "); err == nil {
+		_ = os.WriteFile(path, append(b, '\n'), 0600)
+	}
+}
+
+func readLockMetaAddr(dataDir string) (addr, browserURL string, ok bool) {
+	if strings.TrimSpace(dataDir) == "" {
+		return "", "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(dataDir, "backend.lock.json"))
+	if err != nil {
+		return "", "", false
+	}
+	var meta struct {
+		Host string `json:"host"`
+		Port int    `json:"port"`
+	}
+	if err := json.Unmarshal(raw, &meta); err != nil || meta.Port <= 0 || meta.Port > 65535 {
+		return "", "", false
+	}
+	h := normalizeListenHost(meta.Host)
+	if h == "" {
+		h = "127.0.0.1"
+	}
+	addr = net.JoinHostPort(h, strconv.Itoa(meta.Port))
+	return addr, "http://" + addr, true
+}
+
+func idleCheckInterval(timeout time.Duration) time.Duration {
+	if timeout <= 0 {
+		return 5 * time.Second
+	}
+	interval := timeout / 4
+	if interval < 100*time.Millisecond {
+		interval = 100 * time.Millisecond
+	}
+	if interval > 5*time.Second {
+		interval = 5 * time.Second
+	}
+	return interval
+}
 
 func main() {
+	os.Exit(run())
+}
+
+func run() int {
 	flag.Parse()
+	if !isLoopbackHost(*host) {
+		log.Fatalf("拒绝监听非回环地址 %q：kamiyadown %s 仅支持本机回环（127.0.0.1 / ::1 / localhost）", *host, VERSION)
+	}
 	portExplicit := false
 	flag.Visit(func(f *flag.Flag) {
 		if f.Name == "port" {
 			portExplicit = true
 		}
 	})
-	// Windows logon starts apps from a different directory. Resolve all assets
-	// and writable paths consistently before doing any work.
 	executable, err := os.Executable()
 	if err != nil {
 		log.Fatal(err)
@@ -78,7 +209,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	if runtime.GOOS == "windows" || !resolved.InMacAppBundle {
+	if runtime.GOOS == "windows" || (!resolved.InMacAppBundle && runtime.GOOS != "linux") {
 		if err := os.Chdir(exeDir); err != nil {
 			log.Fatal(err)
 		}
@@ -100,7 +231,7 @@ func main() {
 	activePort = effPort
 
 	inheritedDataDir := ""
-	if resolved.ExplicitDataDir || runtime.GOOS == "darwin" {
+	if resolved.ExplicitDataDir || runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
 		inheritedDataDir = resolved.DataDir
 	}
 	startup.SetLaunchOptions(startup.LaunchOptions{
@@ -113,20 +244,74 @@ func main() {
 		service.SetRollingLogger(rl)
 		log.SetOutput(io.MultiWriter(os.Stderr, rl))
 	}
-	lan.SetAllowLoopbackMedia(*allowLoopbackMedia)
-	applyTestFreeSpaceOverride()
-	urlLocal = fmt.Sprintf("http://127.0.0.1:%d", activePort)
+	router.SetManagedMode(*managedLocal)
+	activeDataDirID := service.SetDataDirID(resolved.DataDir)
+	listenHost := normalizeListenHost(*host)
+	urlLocal = "http://" + net.JoinHostPort(listenHost, strconv.Itoa(activePort))
 	urlLocalUnix = fmt.Sprintf("%s?___%d", urlLocal, time.Now().UnixMilli())
-	// Reserve the port before touching SQLite. A second launch must never
-	// reset the first instance's active tasks.
-	listener, err = net.Listen("tcp", net.JoinHostPort(*host, strconv.Itoa(activePort)))
-	if err != nil {
-		log.Printf("无法监听端口 %d：%v", activePort, err)
+	bindAddr := net.JoinHostPort(listenHost, strconv.Itoa(activePort))
+
+	// Acquire per-DataDir mutex before binding or touching SQLite. Fail closed on error.
+	lockPath := filepath.Join(resolved.DataDir, "service.mutex")
+	fl, acquired, lerr := service.TryAcquireFileLock(lockPath)
+	if lerr != nil {
+		log.Printf("致命错误：无法创建实例锁 %s：%v", lockPath, lerr)
 		if !*background && !*headless {
-			util.ShowStartupError(fmt.Sprintf("无法使用端口 %d。请先从托盘退出已运行的 kamiyadown，再打开当前版本。\n\n也可以使用 --port 参数指定其他端口。", activePort))
+			util.ShowStartupError(fmt.Sprintf("无法创建实例锁（%s）：%v", lockPath, lerr))
 		}
-		return
+		return 1
+	} else if !acquired {
+		probeAddr := bindAddr
+		openURL := urlLocalUnix
+		if metaAddr, metaURL, ok := readLockMetaAddr(resolved.DataDir); ok {
+			probeAddr = metaAddr
+			openURL = fmt.Sprintf("%s?___%d", metaURL, time.Now().UnixMilli())
+		}
+		if probeMatchingLocal(probeAddr, activeDataDirID) {
+			if !*background && !*headless {
+				openBrowser(openURL)
+			}
+			return 0
+		}
+		log.Printf("已有另一个 kamiyadown 实例占用数据目录 %s", resolved.DataDir)
+		if !*background && !*headless {
+			util.ShowStartupError(fmt.Sprintf("已有另一个 kamiyadown 实例正在运行（数据目录：%s）。", resolved.DataDir))
+		}
+		return 1
+	} else {
+		instanceLock = fl
+		defer func() {
+			if lockMetaPath != "" {
+				_ = os.Remove(lockMetaPath)
+			}
+			_ = instanceLock.Release()
+		}()
 	}
+
+	// Reserve the loopback port before touching SQLite.
+	listener, err = net.Listen("tcp", bindAddr)
+	if err != nil {
+		log.Printf("无法监听 %s：%v", bindAddr, err)
+		if probeMatchingLocal(bindAddr, activeDataDirID) {
+			if !*background && !*headless {
+				openBrowser(urlLocalUnix)
+			}
+			return 0
+		}
+		if !*background && !*headless {
+			util.ShowStartupError(fmt.Sprintf("无法使用端口 %d。请先退出占用该端口的程序，或使用 --port 指定其他端口。", activePort))
+		}
+		return 1
+	}
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok && tcpAddr != nil {
+		activePort = tcpAddr.Port
+		listenHost = tcpAddr.IP.String()
+	}
+	urlLocal = formatBrowserURL(listener.Addr(), listenHost, activePort)
+	urlLocalUnix = fmt.Sprintf("%s?___%d", urlLocal, time.Now().UnixMilli())
+	lockMetaPath = filepath.Join(resolved.DataDir, "backend.lock.json")
+	writeLockMeta(lockMetaPath, listenHost, activePort, *managedLocal, activeDataDirID)
+
 	if shouldPersistPort {
 		if serr := service.SaveServiceConfig(resolved.ConfigPath, service.ServiceConfig{Port: activePort}); serr != nil {
 			log.Printf("保存服务端口配置失败：%v", serr)
@@ -140,39 +325,52 @@ func main() {
 			log.Printf("旧数据迁移检查（action=%s）：%s", mres.Action, mres.Reason)
 		}
 	}
-	checkFFmpeg()
+
+	mustInitTables()
+	if _, ferr := util.GetFFmpegPath(); ferr != nil {
+		log.Printf("FFmpeg 提示：%v", ferr)
+	}
 	if *headless {
-		mustInitTables()
 		mustRunServer()
+		done := make(chan struct{})
+		if *managedLocal && *idleTimeout > 0 {
+			go func() {
+				ticker := time.NewTicker(idleCheckInterval(*idleTimeout))
+				defer ticker.Stop()
+				for {
+					select {
+					case <-done:
+						return
+					case <-ticker.C:
+						if task.ActiveCount() == 0 && time.Since(service.LastActivity()) >= *idleTimeout {
+							log.Printf("受管本机后端空闲已达 %s，正在优雅退出", *idleTimeout)
+							router.StopApplication()
+							if lockMetaPath != "" {
+								_ = os.Remove(lockMetaPath)
+							}
+							if instanceLock != nil {
+								_ = instanceLock.Release()
+							}
+							os.Exit(0)
+						}
+					}
+				}
+			}()
+		}
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig
+		close(done)
 		router.StopApplication()
-		return
+		return 0
 	}
-	// 启动托盘或无 CGO 后台守护
 	runTray()
+	return 0
 }
 
-// checkFFmpeg 检测 ffmpeg 的安装情况，如果未安装则打印提示信息。
-func checkFFmpeg() {
-	if _, err := util.GetFFmpegPath(); err != nil {
-		message := "未找到 FFmpeg。请确认 bin 文件夹内包含 ffmpeg.exe，然后重新打开 kamiyadown。"
-		log.Print(message)
-		if !*background && !*headless {
-			util.ShowStartupError(message)
-		}
-		os.Exit(1)
-	}
-}
-
-// 配置和启动 HTTP 服务器
 func mustRunServer() {
-	// 前端打包文件
 	http.Handle("/", http.FileServer(http.Dir(staticDir)))
-	// 后端接口服务
 	http.Handle("/api/", router.ProtectAPI(http.StripPrefix("/api", router.API())))
-	// 启动 HTTP 服务器
 	server := &http.Server{ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second}
 	router.SetMainServer(server)
 	go func() {
@@ -183,7 +381,6 @@ func mustRunServer() {
 	}()
 }
 
-// openBrowser 调用系统默认浏览器打开指定 URL
 func openBrowser(url string) {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
@@ -195,6 +392,7 @@ func openBrowser(url string) {
 		cmd = exec.Command("xdg-open", url)
 	default:
 		log.Printf("openBrowser: %v.", errors.New("unsupported operating system"))
+		return
 	}
 	if err := cmd.Start(); err != nil {
 		log.Printf("openBrowser: %v.", err)
@@ -202,7 +400,6 @@ func openBrowser(url string) {
 	fmt.Printf("Opened in default browser: %s.\n", url)
 }
 
-// mustReadFile 返回文件字节内容
 func mustReadFile(path string) []byte {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -211,8 +408,6 @@ func mustReadFile(path string) []byte {
 	return data
 }
 
-
-// mustInitTables 初始化数据表
 func mustInitTables() {
 	db := util.MustGetDB()
 
@@ -272,84 +467,34 @@ func mustInitTables() {
 		log.Fatalln("create table task:", err)
 	}
 
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS "lan_session" (
-		"id" TEXT PRIMARY KEY NOT NULL,
-		"token_hash" TEXT NOT NULL,
-		"csrf_token" TEXT NOT NULL,
-		"remote_ip" TEXT NOT NULL,
-		"label" TEXT NOT NULL DEFAULT '',
-		"expires_at" TEXT NOT NULL,
-		"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		"last_seen" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-	)`); err != nil {
-		log.Fatalln("create table lan_session:", err)
-	}
-
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS "lan_claim" (
-		"code" TEXT PRIMARY KEY NOT NULL,
-		"task_id" INTEGER NOT NULL,
-		"mode" TEXT NOT NULL,
-		"status" TEXT NOT NULL DEFAULT 'active',
-		"expires_at" TEXT NOT NULL,
-		"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		"confirmed_at" TEXT NOT NULL DEFAULT '',
-		"last_error" TEXT NOT NULL DEFAULT '',
-		"transferred_bytes" INTEGER NOT NULL DEFAULT 0,
-		"total_bytes" INTEGER NOT NULL DEFAULT 0,
-		"resumable" INTEGER NOT NULL DEFAULT 0,
-		"download_token" TEXT NOT NULL DEFAULT ''
-	)`); err != nil {
-		log.Fatalln("create table lan_claim:", err)
-	}
-	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS "lan_task_recovery" (
-		"task_id" INTEGER PRIMARY KEY NOT NULL,
-		"token_hash" TEXT NOT NULL DEFAULT '',
-		"hint" TEXT NOT NULL DEFAULT '',
-		"created_at" TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-		"last_used_at" TEXT NOT NULL DEFAULT '',
-		"revoked_at" TEXT NOT NULL DEFAULT ''
-	)`); err != nil {
-		log.Fatalln("create table lan_task_recovery:", err)
-	}
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_task_id ON lan_claim(task_id)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_claim_status_expires ON lan_claim(status, expires_at)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_delivery_stage ON task(delivery_mode, stage_status)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_task_owner_session ON task(owner_session, id DESC)`)
-	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_lan_task_recovery_hash ON lan_task_recovery(token_hash)`)
-
 	if _, err := util.GetCurrentFolder(db); err != nil {
 		log.Fatalln("util.GetCurrentFolder:", err)
 	}
 
-	// 添加可能缺失的列（用于数据库迁移）
 	if err := addMissingColumns(db); err != nil {
 		log.Fatalln("addMissingColumns:", err)
 	}
 
 	if rep, err := service.RecoverPersistedTasks(db, time.Now().UTC()); err != nil {
 		log.Printf("recovery warning: %v", err)
-	} else if rep.ReadyStagedCount+rep.ExpiredStagedCount+rep.InterruptedStagedCount+rep.InterruptedDirectCount+rep.InterruptedLocalCount > 0 {
-		log.Printf("service recovery: readyStaged=%d expiredStaged=%d interruptedStaged=%d interruptedDirect=%d interruptedLocal=%d",
-			rep.ReadyStagedCount, rep.ExpiredStagedCount, rep.InterruptedStagedCount, rep.InterruptedDirectCount, rep.InterruptedLocalCount)
+	} else if rep.LegacyLANCount+rep.InterruptedLocalCount > 0 {
+		log.Printf("service recovery: legacyLan=%d interruptedLocal=%d", rep.LegacyLANCount, rep.InterruptedLocalCount)
 	}
 
-	// 加载并发与弹幕样式设置
-	if fields, err := util.GetFields(db, "max_concurrent_downloads", "download_threads", "danmaku_opacity", "danmaku_area", "danmaku_font_scale", "danmaku_overlap"); err == nil {
+	if fields, err := util.GetFields(db, "max_concurrent_downloads", "download_threads", "danmaku_opacity", "danmaku_area", "danmaku_font_scale", "danmaku_overlap", "ffmpeg_path"); err == nil {
 		if v, convErr := strconv.Atoi(fields["max_concurrent_downloads"]); convErr == nil && v >= 1 {
 			task.SetMaxConcurrentDownloads(v)
 		}
 		if v, convErr := strconv.Atoi(fields["download_threads"]); convErr == nil && v >= 1 {
 			task.SetDownloadThreads(v)
 		}
+		if fp := strings.TrimSpace(fields["ffmpeg_path"]); fp != "" {
+			util.SetConfiguredFFmpegPath(fp)
+		}
 		danmaku.SetStyleConfig(danmaku.ParseStyleFields(fields))
-	}
-	lan.GlobalManager.SetWorkbenchHandlers(router.LANWorkbenchAPI(), staticDir)
-	if err := lan.GlobalManager.InitFromDB(db, activePort); err != nil {
-		log.Printf("LAN manager init warning: %v", err)
 	}
 }
 
-// addMissingColumns 添加可能缺失的列（用于数据库迁移）
 func addMissingColumns(db *sql.DB) error {
 	rows, err := db.Query(`PRAGMA table_info(task)`)
 	if err != nil {
@@ -412,10 +557,7 @@ func addMissingColumns(db *sql.DB) error {
 	return err
 }
 
-// initHistoryTask 将上一次程序运行时未完成的任务进度全部变为 error
 func initHistoryTask(db *sql.DB) error {
-	_, _ = db.Exec(`UPDATE "task" SET "status" = 'error', "stage_status" = 'interrupted' WHERE "delivery_mode" = 'direct' AND "status" IN ('waiting', 'running')`)
-	_, _ = db.Exec(`UPDATE "task" SET "status" = 'error', "stage_status" = 'error' WHERE "delivery_mode" = 'staged' AND "status" IN ('waiting', 'running')`)
 	_, err := db.Exec(`UPDATE "task" SET "status" = 'error' WHERE "status" IN ('waiting', 'running')`)
 	return err
 }

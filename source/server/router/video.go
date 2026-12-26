@@ -29,13 +29,17 @@ func getVideoInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	db := util.MustGetDB()
-
-	sessdata, err := bilibili.GetSessdata(db)
-	if err != nil || sessdata == "" {
-		res_error.Send(w, res_error.NotLogin)
-		return
+	isPublic := r.FormValue("public") == "1"
+	sessdata := ""
+	if !isPublic {
+		var err error
+		sessdata, err = bilibili.GetSessdata(db)
+		if err != nil || sessdata == "" {
+			res_error.Send(w, res_error.NotLogin)
+			return
+		}
 	}
-	client := bilibili.BiliClient{SESSDATA: sessdata, Context: r.Context()}
+	client := bilibili.BiliClient{SESSDATA: sessdata, PublicOnly: isPublic, Context: r.Context()}
 	videoInfo, err := client.GetVideoInfo(bvid)
 	if err != nil {
 		util.Res{Success: false, Message: err.Error()}.Write(w)
@@ -106,12 +110,16 @@ func getPlayInfo(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	db := util.MustGetDB()
-	sessdata, err := bilibili.GetSessdata(db)
-	if err != nil || sessdata == "" {
-		res_error.Send(w, res_error.NotLogin)
-		return
+	isPublic := r.FormValue("public") == "1"
+	sessdata := ""
+	if !isPublic {
+		sessdata, err = bilibili.GetSessdata(db)
+		if err != nil || sessdata == "" {
+			res_error.Send(w, res_error.NotLogin)
+			return
+		}
 	}
-	client := bilibili.BiliClient{SESSDATA: sessdata, Context: r.Context()}
+	client := bilibili.BiliClient{SESSDATA: sessdata, PublicOnly: isPublic, Context: r.Context()}
 	playInfo, err := client.GetPlayInfoWithOptions(db, bvid, cid, epid)
 	if err != nil {
 		util.Res{Success: false, Message: fmt.Sprintf("client.GetPlayInfo: %v", err)}.Write(w)

@@ -2,28 +2,42 @@ package service
 
 import (
 	"database/sql"
-	"os"
 	"sync"
+	"sync/atomic"
 	"time"
-
-	"kamiyadown/task"
 )
 
 type RecoveryReport struct {
-	BootAt                 string `json:"bootAt"`
-	ReadyStagedCount       int    `json:"readyStagedCount"`
-	ExpiredStagedCount     int    `json:"expiredStagedCount"`
-	InterruptedStagedCount int    `json:"interruptedStagedCount"`
-	InterruptedDirectCount int    `json:"interruptedDirectCount"`
-	InterruptedLocalCount  int    `json:"interruptedLocalCount"`
+	BootAt                string `json:"bootAt"`
+	LegacyLANCount        int    `json:"legacyLanCount"`
+	InterruptedLocalCount int    `json:"interruptedLocalCount"`
 }
 
 var (
-	stateMu        sync.RWMutex
-	bootTime       = time.Now().UTC()
-	lastReport     = RecoveryReport{BootAt: bootTime.Format(time.RFC3339)}
-	activeLogger   *RollingLogger
+	stateMu      sync.RWMutex
+	bootTime     = time.Now().UTC()
+	lastReport   = RecoveryReport{BootAt: bootTime.Format(time.RFC3339)}
+	activeLogger *RollingLogger
+	lastActNano  atomic.Int64
 )
+
+func init() {
+	TouchActivity()
+}
+
+// TouchActivity records the latest API or CLI heartbeat timestamp for managed idle shutdown.
+func TouchActivity() {
+	lastActNano.Store(time.Now().UnixNano())
+}
+
+// LastActivity returns the timestamp of the latest recorded activity.
+func LastActivity() time.Time {
+	n := lastActNano.Load()
+	if n <= 0 {
+		return bootTime
+	}
+	return time.Unix(0, n)
+}
 
 func SetRollingLogger(rl *RollingLogger) {
 	stateMu.Lock()
@@ -59,72 +73,60 @@ func GetRecoveryReport() RecoveryReport {
 	return lastReport
 }
 
-// RecoverPersistedTasks reconciles in-flight and staged tasks after a restart or crash.
-// It never silently initiates outbound downloads.
+func taskHasColumn(db *sql.DB, col string) bool {
+	rows, err := db.Query(`PRAGMA table_info(task)`)
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, notNull, pk int
+		var name, kind string
+		var dflt sql.NullString
+		if err := rows.Scan(&id, &name, &kind, &notNull, &dflt, &pk); err == nil && name == col {
+			return true
+		}
+	}
+	return false
+}
+
+// RecoverPersistedTasks reconciles in-flight local tasks after a restart and safely freezes
+// any legacy LAN-delivery rows without deleting historical data/files or re-triggering LAN jobs.
 func RecoverPersistedTasks(db *sql.DB, now time.Time) (RecoveryReport, error) {
 	rep := RecoveryReport{BootAt: now.UTC().Format(time.RFC3339)}
 
-	// 1. Inspect completed staged tasks and verify their artifact still exists on disk.
-	type stagedRow struct {
-		id     int64
-		folder string
-		title  string
-		ext    string
-		dtype  string
-	}
-	var readyRows []stagedRow
-	rows, err := db.Query(`SELECT id, folder, title, COALESCE(output_ext,''), download_type FROM task WHERE delivery_mode = 'staged' AND status = 'done' AND stage_status = 'ready'`)
-	if err == nil {
-		for rows.Next() {
-			var r stagedRow
-			if serr := rows.Scan(&r.id, &r.folder, &r.title, &r.ext, &r.dtype); serr == nil {
-				readyRows = append(readyRows, r)
+	hasDeliveryMode := taskHasColumn(db, "delivery_mode")
+	hasStageStatus := taskHasColumn(db, "stage_status")
+	hasErrorMessage := taskHasColumn(db, "error_message")
+
+	// 1. Freeze any legacy in-flight or awaiting-claim LAN tasks without deleting rows or files.
+	if hasDeliveryMode && hasStageStatus && hasErrorMessage {
+		const legacyMsg = "该历史任务属于旧版局域网交付模式，当前版本已移除局域网功能；不会自动重新触发。如需保存请作为普通本机任务重新下载。"
+		if res, err := db.Exec(
+			`UPDATE task SET status = 'error', stage_status = 'legacy_removed', error_message = ? WHERE delivery_mode IN ('staged', 'direct', 'lan') AND (status IN ('waiting', 'running') OR stage_status IN ('staging', 'awaiting_claim', 'streaming'))`,
+			legacyMsg,
+		); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				rep.LegacyLANCount = int(n)
 			}
 		}
-		rows.Close()
-	}
-	for _, r := range readyRows {
-		tk := task.TaskInDB{
-			ID: r.id,
-			TaskInitOption: task.TaskInitOption{
-				Folder:       r.folder,
-				Title:        r.title,
-				OutputExt:    r.ext,
-				DownloadType: r.dtype,
-			},
-		}
-		if info, serr := os.Stat(tk.FilePath()); serr == nil && info.Mode().IsRegular() {
-			rep.ReadyStagedCount++
-		} else {
-			_, _ = db.Exec(`UPDATE task SET stage_status = 'expired', stage_bytes = 0, error_message = ? WHERE id = ?`,
-				"主机重启后暂存文件已不存在，请重新下载。", r.id)
-			rep.ExpiredStagedCount++
-		}
 	}
 
-	// 2. Mark interrupted staged tasks as retryable error.
-	if res, err := db.Exec(`UPDATE task SET status = 'error', stage_status = 'interrupted', error_message = ? WHERE delivery_mode = 'staged' AND status IN ('waiting', 'running')`,
-		"主机重启或异常中断，暂存任务未完成；可点击重试重新下载合并。"); err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
-			rep.InterruptedStagedCount = int(n)
+	// 2. Mark interrupted local tasks as retryable error.
+	if hasErrorMessage {
+		if res, err := db.Exec(
+			`UPDATE task SET status = 'error', error_message = ? WHERE status IN ('waiting', 'running')`,
+			"程序重启或异常中断，可点击重试。",
+		); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				rep.InterruptedLocalCount = int(n)
+			}
 		}
-	}
-
-	// 3. Mark interrupted direct tasks (no host copy) as non-resumable and revoke dangling claims.
-	if res, err := db.Exec(`UPDATE task SET status = 'error', stage_status = 'interrupted', stage_bytes = 0, error_message = ? WHERE delivery_mode = 'direct' AND (status IN ('waiting', 'running') OR stage_status IN ('awaiting_claim', 'streaming'))`,
-		"直传模式不在主机保留副本，主机重启后无法续传；请重新发起下载或改选「主机暂存」。"); err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
-			rep.InterruptedDirectCount = int(n)
-		}
-	}
-	_, _ = db.Exec(`UPDATE lan_claim SET status = 'revoked', download_token = '', last_error = ? WHERE mode = 'direct' AND status IN ('active', 'confirmed', 'streaming')`,
-		"主机已重启，直传领取已失效，请重新发起下载或改选主机暂存。")
-
-	// 4. Mark interrupted local tasks.
-	if res, err := db.Exec(`UPDATE task SET status = 'error', error_message = ? WHERE status IN ('waiting', 'running')`,
-		"主机重启或异常中断，可点击重试。"); err == nil {
-		if n, _ := res.RowsAffected(); n > 0 {
-			rep.InterruptedLocalCount = int(n)
+	} else {
+		if res, err := db.Exec(`UPDATE task SET status = 'error' WHERE status IN ('waiting', 'running')`); err == nil {
+			if n, _ := res.RowsAffected(); n > 0 {
+				rep.InterruptedLocalCount = int(n)
+			}
 		}
 	}
 

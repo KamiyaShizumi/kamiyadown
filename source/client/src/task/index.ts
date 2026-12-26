@@ -5,8 +5,6 @@ import PQueue from 'p-queue'
 import { Route, goto, now } from '../router'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { ActiveTask, cancelTask, DanmakuSnapshot, deleteTask, getActiveTask, getTaskList, holdTask, isUnauthorizedError, MergeSnapshot, prioritizeTask, resumeTask, showFile, TrackSnapshot } from './data'
-import { checkDirectModeEligibility, cleanLANStage, createLANClaim, getLANStatus, LANClaim, LANDiscoveredDevice, listLANClaims, listLANDevices, revokeLANClaim, sendLANHandoff } from '../lan/data'
-import { createTaskRecovery, getTaskRecoveryStatuses, isLANMode, markHostReachable, markHostUnreachable, recoverTaskByCode, registerHostReconnectListener, revokeTaskRecovery, TaskRecoveryStatus, WORKBENCH_CTX } from '../lan/workbench'
 import {
     captureTaskSnapshots,
     diffTaskSnapshots,
@@ -54,7 +52,6 @@ import {
     trackStateLabels,
     transferPhase,
 } from './transfer'
-import { resolveDirectThrottleView } from './directThrottle'
 
 type ViewTask = Omit<TaskInDB, 'activeConnections' | 'configuredConnections' | 'effectiveConnections' | 'throttleReason' | 'cooldownUntil' | 'directDualTrackAbort'> & {
     state: State<TaskStatus>
@@ -136,20 +133,7 @@ export class TaskRoute {
     page = 0
     generation = 0
     timer?: ReturnType<typeof setTimeout>
-    lanRunning = van.state(false)
-    lanClaims = van.state<Record<number, LANClaim[]>>({})
-    lanDevices = van.state<LANDiscoveredDevice[]>([])
-    handoffFeedback = van.state<Record<number, string>>({})
-    openClaimTaskId = van.state<number | null>(null)
     lanActionBusy = van.state(false)
-    savingTaskIds = van.state<Record<number, boolean>>({})
-    recoveryStatuses = van.state<Record<number, TaskRecoveryStatus>>({})
-    issuedRecoveryCodes = van.state<Record<number, string>>({})
-    recoverInput = van.state('')
-    recoverBusy = van.state(false)
-    recoverMessage = van.state('')
-    recoverError = van.state('')
-    private lastClaimPollAt = 0
     failedCount = van.derive(() => this.tasks.val.filter(t => t.state.val === 'error').length)
     overview = van.derive<TransferOverview>(() => computeTransferOverview(
         this.tasks.val.map(t => ({
@@ -169,7 +153,7 @@ export class TaskRoute {
         {
             syncState: this.syncState.val,
             hasMore: this.hasMore.val,
-            isLAN: isLANMode(),
+            isLAN: false,
         },
     ))
     filtered = van.derive(() => this.tasks.val.filter(task => {
@@ -184,7 +168,6 @@ export class TaskRoute {
                 clearTimeout(this.timer)
                 this.resumeCoalescer.dispose()
                 this.generation++
-                this.issuedRecoveryCodes.val = {}
                 for (const c of this.retryControllers) c.abort()
                 this.retryControllers = []
             }
@@ -238,9 +221,6 @@ export class TaskRoute {
         window.addEventListener('focus', () => {
             if (!document.hidden) scheduleResume(false)
         })
-        registerHostReconnectListener(() => {
-            if (this.active() && !this.loading.val) this.triggerManualReconnect()
-        })
         van.derive(() => {
             GLOBAL_ACTIVE_TASK_COUNT.val = this.tasks.val.filter(t => t.state.val === 'waiting' || t.state.val === 'running').length
         })
@@ -264,7 +244,6 @@ export class TaskRoute {
                 this.Toolbar(),
                 this.SyncStatusBar(),
                 this.ReconcileSummaryBanner(),
-                this.LANRecoveryBar(),
                 this.RetryReportBanner(),
                 div({ class: 'task-error', role: 'alert', hidden: () => !this.error.val && !this.pollError.val },
                     p(() => this.error.val || this.pollError.val), button({ class: 'btn btn-secondary', onclick: () => this.load() }, '重试'),
@@ -493,11 +472,9 @@ export class TaskRoute {
         }
         try {
             const fetchSize = Math.min(200, Math.max(PAGE_SIZE, (this.page + 1) * PAGE_SIZE))
-            const [list, active, claims, recStatuses] = await Promise.all([
+            const [list, active] = await Promise.all([
                 getTaskList(0, fetchSize),
                 getActiveTask(),
-                listLANClaims(0),
-                isLANMode() ? getTaskRecoveryStatuses() : Promise.resolve({} as Record<number, TaskRecoveryStatus>),
             ])
             if (version !== this.generation || !this.active()) return
             if (!list) {
@@ -608,12 +585,9 @@ export class TaskRoute {
                 this.downloadCount.val = count
             }
 
-            this.syncClaims(claims)
-            this.recoveryStatuses.val = recStatuses
             this.ensureCooldownClock()
             this.pollError.val = ''
             this.error.val = ''
-            markHostReachable()
 
             const changes = diffTaskSnapshots(before, Array.from(this.captureCurrentSnapshots().values()))
             this.awaySnapshot = null
@@ -645,7 +619,6 @@ export class TaskRoute {
                 : '当前设备已断开网络，列表显示旧快照（未同步）。'
             this.syncState.val = 'offline'
             this.syncMessage.val = msg
-            markHostUnreachable(msg)
         }
     }
 
@@ -714,7 +687,7 @@ export class TaskRoute {
                 (ov.counts.readyToSave > 0 || ov.counts.failed > 0)
                     ? div({ class: 'overview-secondary-chips' },
                         ov.counts.readyToSave > 0
-                            ? span({ class: 'overview-chip is-ready', 'data-overview-bucket': 'readyToSave' }, `暂存可保存 ${ov.counts.readyToSave}`)
+                            ? span({ class: 'overview-chip is-ready', 'data-overview-bucket': 'readyToSave' }, `可保存 ${ov.counts.readyToSave}`)
                             : '',
                         ov.counts.failed > 0
                             ? span({ class: 'overview-chip is-failed', 'data-overview-bucket': 'failed' }, `失败 ${ov.counts.failed}`)
@@ -727,7 +700,7 @@ export class TaskRoute {
                             span({ class: 'overview-metric-label' }, Icon('download'), span('源站拉取速率')),
                             span({ class: 'speed-value' }, ov.sourceSpeedText),
                         ),
-                        p({ class: 'overview-metric-hint' }, '主机向源站抓取速度，非局域网交付或网卡速率'),
+                        p({ class: 'overview-metric-hint' }, '当前向源站抓取的实时速度'),
                     ),
                     div({ class: 'overview-metric overview-metric-remaining', 'aria-label': '当前拉取轨道剩余' },
                         div({ class: 'overview-metric-head' },
@@ -773,15 +746,8 @@ export class TaskRoute {
                     this.syncMessage.val ? p({ class: 'sync-status-text' }, this.syncMessage.val) : '',
                 ),
                 div({ class: 'sync-status-actions' },
-                    st === 'unauthorized' ? button({
-                        class: 'btn btn-primary btn-sm sync-reauth-btn',
-                        type: 'button',
-                        onclick: () => {
-                            WORKBENCH_CTX.val = { ...WORKBENCH_CTX.val, authorized: false }
-                        },
-                    }, '重新接入工作台') : '',
                     button({
-                        class: st === 'unauthorized' ? 'btn btn-secondary btn-sm sync-reconnect-btn' : 'btn btn-primary btn-sm sync-reconnect-btn',
+                        class: 'btn btn-primary btn-sm sync-reconnect-btn',
                         type: 'button',
                         disabled: st === 'syncing',
                         onclick: () => this.triggerManualReconnect(),
@@ -829,27 +795,19 @@ export class TaskRoute {
         this.downloadCount.val = 0
         this.page = 0
         try {
-            const [list, lanSt, claims, recStatuses] = await Promise.all([
+            const [list] = await Promise.all([
                 getTaskList(0, PAGE_SIZE),
-                isLANMode() ? Promise.resolve(null) : getLANStatus(),
-                listLANClaims(0),
-                isLANMode() ? getTaskRecoveryStatuses() : Promise.resolve({} as Record<number, TaskRecoveryStatus>),
             ])
             if (!list || version !== this.generation || !this.active()) return
             const mapped = list.map(task => this.make(task))
             this.syncTaskMap(mapped)
             this.tasks.val = mapped
             this.hasMore.val = list.length === PAGE_SIZE
-            this.lanRunning.val = isLANMode() ? true : Boolean(lanSt?.running)
-            this.lanDevices.val = lanSt?.discoveredDevices || []
-            this.syncClaims(claims)
-            this.recoveryStatuses.val = recStatuses
             this.ensureCooldownClock()
             this.awaySnapshot = null
             this.lastSyncedAt.val = Date.now()
             this.syncState.val = 'synced'
             this.syncMessage.val = ''
-            markHostReachable()
         } catch (error) {
             if (version === this.generation) {
                 if (isUnauthorizedError(error)) {
@@ -866,27 +824,6 @@ export class TaskRoute {
                 if (this.active() && this.syncState.val !== 'unauthorized') this.poll(version)
             }
         }
-    }
-
-    private syncClaims(claims: LANClaim[]) {
-        const grouped: Record<number, LANClaim[]> = {}
-        for (const c of claims) {
-            if (!grouped[c.taskId]) grouped[c.taskId] = []
-            grouped[c.taskId].push(c)
-        }
-        this.lanClaims.val = grouped
-    }
-
-    private async refreshClaims(taskId = 0) {
-        const claims = await listLANClaims(0)
-        this.syncClaims(claims)
-        if (taskId > 0) this.openClaimTaskId.val = taskId
-    }
-
-    private async refreshLANDevices() {
-        if (isLANMode()) return
-        const snap = await listLANDevices()
-        if (snap) this.lanDevices.val = snap.devices || []
     }
 
     async loadMore() {
@@ -934,26 +871,6 @@ export class TaskRoute {
                 this.lastSyncedAt.val = Date.now()
                 this.syncState.val = 'synced'
                 this.syncMessage.val = ''
-                markHostReachable()
-            }
-            const hasActiveLAN = this.lanRunning.val && this.tasks.val.some(t =>
-                (t.deliveryMode === 'direct' || t.deliveryMode === 'staged') &&
-                ['waiting', 'running'].includes(t.state.val),
-            )
-            if (hasActiveLAN && Date.now() - this.lastClaimPollAt >= 2000) {
-                this.lastClaimPollAt = Date.now()
-                listLANClaims(0).then(c => {
-                    if (version !== this.generation || !this.active()) return
-                    this.syncClaims(c)
-                    const shouldReconcile = c.some(cl => {
-                        if (!['interrupted', 'completed', 'revoked', 'error'].includes(cl.status)) return false
-                        const t = this.taskMap.get(cl.taskId)
-                        return Boolean(t && t.deliveryMode === 'direct' && ['waiting', 'running'].includes(t.state.val))
-                    })
-                    if (shouldReconcile) {
-                        this.resumeCoalescer.schedule({ immediate: true })
-                    }
-                })
             }
         } catch (err) {
             if (version === this.generation) {
@@ -965,16 +882,15 @@ export class TaskRoute {
                 }
                 if (isUnauthorizedError(err)) {
                     this.syncState.val = 'unauthorized'
-                    this.syncMessage.val = '当前局域网会话已过期（401），列表仅显示旧快照（未同步）。'
+                    this.syncMessage.val = '未授权访问（401），列表仅显示旧快照（未同步）。'
                     this.pollError.val = ''
                     return
                 }
                 this.syncState.val = 'offline'
                 this.syncMessage.val = navigator.onLine
-                    ? '设备已联网，但主机仍暂不可达；当前显示旧快照（未同步）。'
+                    ? '设备已联网，但后端服务暂不可达；当前显示旧快照（未同步）。'
                     : '当前设备已断开网络，列表显示旧快照（未同步）。'
                 this.pollError.val = ''
-                markHostUnreachable(this.syncMessage.val)
             }
         } finally {
             if (this.pollInFlight === version) this.pollInFlight = undefined
@@ -982,139 +898,6 @@ export class TaskRoute {
                 const busy = this.tasks.val.some(task => ['waiting', 'running'].includes(task.state.val))
                 this.timer = setTimeout(() => this.poll(version), busy ? 1000 : 5000)
             }
-        }
-    }
-
-    LANRecoveryBar() {
-        return () => {
-            if (!isLANMode()) return ''
-            const submit = async (event: Event) => {
-                event.preventDefault()
-                const code = this.recoverInput.val.trim()
-                if (!code || this.recoverBusy.val) return
-                this.recoverBusy.val = true
-                this.recoverError.val = ''
-                this.recoverMessage.val = ''
-                try {
-                    const res = await recoverTaskByCode(code)
-                    this.recoverInput.val = ''
-                    this.recoverMessage.val = res.message
-                    notify('已找回该条任务')
-                    await this.load()
-                } catch (err) {
-                    this.recoverError.val = err instanceof Error ? err.message : '恢复凭证无效或已撤销'
-                } finally {
-                    this.recoverBusy.val = false
-                }
-            }
-            return div({ class: 'lan-recover-bar' },
-                div({ class: 'lan-recover-copy' },
-                    p({ class: 'lan-recover-title' }, '隔夜或会话过期后找回单条任务'),
-                    p({ class: 'lan-recover-hint' }, '输入此前保存的单任务恢复凭证，仅找回该条任务，不会访问其他设备或主机任务。'),
-                ),
-                van.tags.form({ class: 'lan-recover-form', onsubmit: submit },
-                    input({
-                        class: 'form-control lan-recover-input',
-                        type: 'password',
-                        autocomplete: 'off',
-                        spellcheck: false,
-                        placeholder: '输入单任务恢复凭证（KMR-…）',
-                        'aria-label': '单任务恢复凭证',
-                        value: this.recoverInput,
-                        oninput: (e: Event) => this.recoverInput.val = (e.target as HTMLInputElement).value,
-                    }),
-                    button({
-                        class: 'btn btn-secondary lan-recover-submit',
-                        type: 'submit',
-                        disabled: () => this.recoverBusy.val || !this.recoverInput.val.trim(),
-                    }, () => this.recoverBusy.val ? '正在找回…' : '找回任务'),
-                ),
-                () => this.recoverMessage.val ? p({ class: 'lan-recover-status', role: 'status' }, this.recoverMessage.val) : '',
-                () => this.recoverError.val ? p({ class: 'lan-recover-error', role: 'alert' }, this.recoverError.val) : '',
-            )
-        }
-    }
-
-    private TaskRecoveryControls(task: ViewTask) {
-        return () => {
-            if (!isLANMode()) return ''
-            const st = this.recoveryStatuses.val[task.id]
-            const issued = this.issuedRecoveryCodes.val[task.id]
-            return div({ class: 'lan-recovery-row' },
-                div({ class: 'lan-recovery-actions' },
-                    span({ class: 'lan-recovery-badge' }, st?.active ? `已设恢复凭证（${st.hint || '已启用'}）` : '未设恢复凭证'),
-                    button({
-                        class: 'btn btn-secondary btn-sm lan-recovery-create-btn',
-                        type: 'button',
-                        disabled: this.lanActionBusy,
-                        onclick: async () => {
-                            this.lanActionBusy.val = true
-                            try {
-                                const res = await createTaskRecovery(task.id)
-                                this.recoveryStatuses.val = {
-                                    ...this.recoveryStatuses.val,
-                                    [task.id]: { taskId: task.id, active: true, hint: res.hint, createdAt: res.createdAt },
-                                }
-                                this.issuedRecoveryCodes.val = { ...this.issuedRecoveryCodes.val, [task.id]: res.code }
-                                notify('已生成单任务恢复凭证，请妥善保存')
-                            } catch (err) {
-                                this.error.val = err instanceof Error ? err.message : '生成恢复凭证失败'
-                            } finally {
-                                this.lanActionBusy.val = false
-                            }
-                        },
-                    }, st?.active ? '轮换恢复凭证' : '生成恢复凭证'),
-                    st?.active ? button({
-                        class: 'btn btn-outline-danger btn-sm lan-recovery-revoke-btn',
-                        type: 'button',
-                        disabled: this.lanActionBusy,
-                        onclick: async () => {
-                            this.lanActionBusy.val = true
-                            try {
-                                await revokeTaskRecovery(task.id)
-                                const nextSt = { ...this.recoveryStatuses.val }
-                                delete nextSt[task.id]
-                                this.recoveryStatuses.val = nextSt
-                                const nextIssued = { ...this.issuedRecoveryCodes.val }
-                                delete nextIssued[task.id]
-                                this.issuedRecoveryCodes.val = nextIssued
-                                notify('单任务恢复凭证已撤销')
-                            } catch (err) {
-                                this.error.val = err instanceof Error ? err.message : '撤销恢复凭证失败'
-                            } finally {
-                                this.lanActionBusy.val = false
-                            }
-                        },
-                    }, '撤销凭证') : '',
-                ),
-                issued ? div({ class: 'lan-recovery-secret-box', role: 'status' },
-                    div({ class: 'lan-recovery-secret-head' },
-                        van.tags.code({ class: 'lan-recovery-secret-code' }, issued),
-                        button({
-                            class: 'btn btn-secondary btn-sm',
-                            type: 'button',
-                            onclick: async () => {
-                                try {
-                                    await navigator.clipboard.writeText(issued)
-                                    notify('恢复凭证已复制')
-                                } catch {
-                                    notify('请手动选中并复制凭证')
-                                }
-                            },
-                        }, '复制凭证'),
-                        button({
-                            class: 'btn btn-link btn-sm',
-                            type: 'button',
-                            onclick: () => {
-                                const next = { ...this.issuedRecoveryCodes.val }
-                                delete next[task.id]
-                                this.issuedRecoveryCodes.val = next
-                            },
-                        }, '已保存，隐藏'),
-                    ),
-                    p({ class: 'lan-recovery-secret-note' }, '仅本次显示，不写入 URL 或日志；会话过期或换浏览器后凭此凭证仅可找回本条任务。'),
-                ) : '',
-            )
         }
     }
 
@@ -1705,25 +1488,6 @@ export class TaskRoute {
                         }
                         : '',
                     () => {
-                        const direct429 = resolveDirectThrottleView({
-                            deliveryMode: task.deliveryMode,
-                            status: task.state.val,
-                            stageStatus: task.stageStatusState.val,
-                            errorText: task.errorText.val,
-                            configuredConnections: task.configuredConnections.val,
-                            effectiveConnections: task.effectiveConnections.val,
-                            throttleReason: task.throttleReason.val,
-                            cooldownUntil: task.cooldownUntil.val,
-                            directDualTrackAbort: task.directDualTrackAbort.val,
-                        }, this.clockNow.val)
-                        if (direct429.isDirect429Abort) {
-                            const text = direct429.cooldownState === 'cooling'
-                                ? `429 降为 ${direct429.effectiveConnections} 路 · 剩余 ${direct429.remainingSeconds}s`
-                                : direct429.cooldownState === 'expired'
-                                    ? '429 已中断 · 冷却已到期'
-                                    : '429 限流中断'
-                            return span({ class: 'throttle-badge', role: 'status' }, text)
-                        }
                         if (task.state.val !== 'running') return ''
                         const reason = task.throttleReason.val
                         const cd = this.formatCooldown(task.cooldownUntil.val, this.clockNow.val)
@@ -1851,105 +1615,24 @@ export class TaskRoute {
                     )
                 },
                 () => {
-                    if (task.deliveryMode === 'staged' && ['waiting', 'running'].includes(task.state.val)) {
-                        return p({ class: 'task-stage-hint' }, '主机正在从源站拉取并混流，完成后可直接保存到本设备。')
-                    }
-                    if (task.deliveryMode === 'staged' && task.state.val === 'done' && task.stageStatusState.val === 'ready') {
-                        return p({ class: 'task-stage-hint' }, '主机暂存已就绪，可直接保存到本设备（支持断点续传，不重复拉取源站）。')
-                    }
-                    if (task.deliveryMode === 'direct' && ['awaiting_claim', 'streaming'].includes(task.stageStatusState.val) && task.state.val !== 'error') {
-                        return p({ class: 'task-stage-hint' }, '确认后由主机有界内存缓冲直传到设备，不在主机保留完整副本。')
-                    }
-                    return ''
-                },
-                () => {
                     const mode = normalizeDeliveryMode(task.deliveryMode)
                     return DestinationLine(
                         mode,
                         destinationText(mode, {
-                            isLAN: isLANMode(),
-                            folder: isLANMode() ? '' : task.folder,
+                            folder: task.folder,
                             stageStatus: task.stageStatusState.val,
                             taskStatus: task.state.val,
                         }),
                     )
                 },
-                p({ class: 'task-path', hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', title: task.folder }, task.folder),
+                p({ class: 'task-path', hidden: () => task.state.val !== 'done' || normalizeDeliveryMode(task.deliveryMode) === 'legacy', title: task.folder }, task.folder),
                 () => {
-                    const st = task.stageStatusState.val
                     const state = task.state.val
-                    if (task.deliveryMode === 'direct' && (state === 'error' || st === 'interrupted')) {
-                        const direct429 = resolveDirectThrottleView({
-                            deliveryMode: task.deliveryMode,
-                            status: state,
-                            stageStatus: st,
-                            errorText: task.errorText.val,
-                            configuredConnections: task.configuredConnections.val,
-                            effectiveConnections: task.effectiveConnections.val,
-                            throttleReason: task.throttleReason.val,
-                            cooldownUntil: task.cooldownUntil.val,
-                            directDualTrackAbort: task.directDualTrackAbort.val,
-                        }, this.clockNow.val)
-                        if (direct429.isDirect429Abort) {
-                            return div({
-                                class: 'task-next-step is-direct-429',
-                                role: 'alert',
-                                'data-direct-429': 'true',
-                                'data-cooldown-state': direct429.cooldownState,
-                            },
-                                p({ class: 'direct-throttle-why' }, direct429.whyStopped),
-                                div({ class: 'direct-throttle-metrics' },
-                                    span({ class: 'direct-throttle-metric' }, `当前活跃：${direct429.activeConnections} 路`),
-                                    span({ class: 'direct-throttle-metric' }, `限流后上限：${direct429.effectiveConnections} 路`),
-                                    direct429.configuredConnections > 0
-                                        ? span({ class: 'direct-throttle-metric' }, `已选档位上限：${direct429.configuredConnections} 路`)
-                                        : '',
-                                ),
-                                p({ class: `direct-throttle-cooldown is-${direct429.cooldownState}`, role: 'status' }, direct429.cooldownNotice),
-                                p({ class: 'task-next-step-hint' }, direct429.nextStepNotice),
-                                div({ class: 'task-next-step-actions' },
-                                    button({
-                                        class: 'btn btn-primary btn-sm task-switch-staged-btn',
-                                        type: 'button',
-                                        disabled: () => this.isSingleRetryDisabled(task),
-                                        onclick: () => this.retrySingleTask(task, 'staged'),
-                                    }, '改选主机暂存重新下载'),
-                                    button({
-                                        class: 'btn btn-secondary btn-sm task-retry-one-btn',
-                                        type: 'button',
-                                        disabled: () => this.isSingleRetryDisabled(task) || !direct429.canManualDirectRetry,
-                                        onclick: () => this.retrySingleTask(task, 'direct'),
-                                    }, direct429.cooldownState === 'cooling'
-                                        ? `冷却中（${direct429.remainingSeconds}s 后可重试直传）`
-                                        : '手动重试直传'),
-                                ),
-                                this.RetryTrackerPanel(task),
-                            )
-                        }
-                        return div({ class: 'task-next-step', role: 'alert' },
-                            p(task.errorText.val || '直传中断且主机未保留副本，无法直接续传。'),
-                            p({ class: 'task-next-step-hint' }, '下一步：可改选「主机暂存」下载一次后再保存，或显式重试直传。'),
-                            div({ class: 'task-next-step-actions' },
-                                button({
-                                    class: 'btn btn-primary btn-sm task-switch-staged-btn',
-                                    type: 'button',
-                                    disabled: () => this.isSingleRetryDisabled(task),
-                                    onclick: () => this.retrySingleTask(task, 'staged'),
-                                }, '改选主机暂存重新下载'),
-                                button({
-                                    class: 'btn btn-secondary btn-sm task-retry-one-btn',
-                                    type: 'button',
-                                    disabled: () => this.isSingleRetryDisabled(task),
-                                    onclick: () => this.retrySingleTask(task, 'direct'),
-                                }, '重试直传'),
-                            ),
-                            this.RetryTrackerPanel(task),
-                        )
-                    }
-                    if (task.deliveryMode === 'staged' && (st === 'expired' || st === 'cleaned')) {
+                    const mode = normalizeDeliveryMode(task.deliveryMode)
+                    if (mode === 'legacy' || task.stageStatusState.val === 'legacy_removed') {
                         return div({ class: 'task-next-step', role: 'status' },
-                            p(task.errorText.val || '主机暂存文件已过期或已清理，无法继续从暂存保存。'),
-                            p({ class: 'task-next-step-hint' }, '下一步：如需再次获取，请重新解析并下载该视频。'),
+                            p(task.errorText.val || '此任务为旧版局域网记录，局域网功能已在 v2.4.0 中移除，仅保留历史状态。'),
+                            p({ class: 'task-next-step-hint' }, '下一步：如需重新下载到本地目录，请重新解析该视频。'),
                             div({ class: 'task-next-step-actions' },
                                 a({ class: 'btn btn-secondary btn-sm', href: `#/work/bv/${task.bvid}` }, '重新解析并下载'),
                             ),
@@ -1957,41 +1640,6 @@ export class TaskRoute {
                     }
                     if (state === 'error') {
                         const errMsg = task.errorText.val || ''
-                        const isSpaceErr = task.deliveryMode === 'staged' && (
-                            task.stageSpaceStatusState.val === 'insufficient' ||
-                            errMsg.includes('空间不足') ||
-                            errMsg.includes('磁盘上限') ||
-                            errMsg.includes('配额不足')
-                        )
-                        if (isSpaceErr) {
-                            const taskExt = (task.outputExt || (task.downloadType === 'audio' ? '.m4a' : '.mp4')).toLowerCase()
-                            const containerMode = taskExt === '.mkv' ? 'mkv' : taskExt === '.mp4' ? 'mp4' : 'auto'
-                            const directChk = checkDirectModeEligibility(task.downloadType, containerMode, Boolean(task.includeDanmaku), taskExt)
-                            return div({ class: 'task-next-step is-space-error', role: 'alert' },
-                                p(errMsg || '主机空间不足，暂存写入已中止并释放本任务临时占用（未删除已有文件）。'),
-                                p({ class: 'task-next-step-hint' }, directChk.ok
-                                    ? '下一步：可先清理主机空间后再试暂存，或主动改选「直传」（不留主机副本）。'
-                                    : `下一步：可先清理主机空间后再试暂存，或重新解析调整格式（${directChk.reason}）。`),
-                                div({ class: 'task-next-step-actions' },
-                                    button({
-                                        class: 'btn btn-secondary btn-sm task-retry-one-btn',
-                                        type: 'button',
-                                        disabled: () => this.isSingleRetryDisabled(task),
-                                        onclick: () => this.retrySingleTask(task, 'staged'),
-                                    }, '重新尝试暂存'),
-                                    directChk.ok ? button({
-                                        class: 'btn btn-primary btn-sm task-switch-direct-btn',
-                                        type: 'button',
-                                        disabled: () => this.isSingleRetryDisabled(task),
-                                        onclick: () => this.retrySingleTask(task, 'direct'),
-                                    }, '改选直传下载') : a({
-                                        class: 'btn btn-secondary btn-sm',
-                                        href: `#/work/bv/${task.bvid}`,
-                                    }, '重新解析调整选项'),
-                                ),
-                                this.RetryTrackerPanel(task),
-                            )
-                        }
                         return div({ class: 'task-next-step', role: 'alert' },
                             p(errMsg || '源站下载或混流失败。'),
                             p({ class: 'task-next-step-hint' }, '下一步：确认网络正常后点击「重试此项」，或使用顶部「仅重试失败项」。'),
@@ -2008,199 +1656,6 @@ export class TaskRoute {
                     }
                     return ''
                 },
-                () => {
-                    if (task.deliveryMode !== 'direct' && task.deliveryMode !== 'staged') return ''
-                    const claimList = this.lanClaims.val[task.id] || []
-                    const activeClaim = claimList.find(c => ['active', 'confirmed', 'streaming', 'interrupted'].includes(c.status)) || claimList[0]
-                    const showBox = this.openClaimTaskId.val === task.id || (task.deliveryMode === 'direct' && Boolean(activeClaim))
-                    return div({ class: 'lan-task-panel' },
-                        div({ class: 'lan-task-actions' },
-                            task.deliveryMode === 'staged' && task.state.val === 'done' && task.stageStatusState.val === 'ready'
-                                ? a({
-                                    class: () => `btn btn-primary btn-sm lan-save-local-btn ${this.savingTaskIds.val[task.id] ? 'is-saving' : ''}`,
-                                    href: `/api/saveStaged?id=${task.id}`,
-                                    download: '',
-                                    'aria-disabled': () => String(Boolean(this.savingTaskIds.val[task.id])),
-                                    onclick: (event: MouseEvent) => {
-                                        if (this.savingTaskIds.val[task.id]) {
-                                            event.preventDefault()
-                                            return
-                                        }
-                                        this.savingTaskIds.val = { ...this.savingTaskIds.val, [task.id]: true }
-                                        setTimeout(() => {
-                                            const next = { ...this.savingTaskIds.val }
-                                            delete next[task.id]
-                                            this.savingTaskIds.val = next
-                                        }, 1500)
-                                    },
-                                }, () => this.savingTaskIds.val[task.id] ? '正在发起保存…' : (isLANMode() ? '保存到当前设备' : '保存到本机'))
-                                : '',
-                            task.deliveryMode === 'direct' && activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) && activeClaim.canDownload && isLANMode()
-                                ? button({
-                                    class: 'btn btn-primary btn-sm lan-direct-save-btn',
-                                    type: 'button',
-                                    disabled: () => this.lanActionBusy.val || task.busy.val,
-                                    onclick: async () => {
-                                        if (this.lanActionBusy.val || task.busy.val) return
-                                        this.lanActionBusy.val = true
-                                        task.busy.val = true
-                                        try {
-                                            const res = await fetch('/claim/api/confirm', {
-                                                method: 'POST',
-                                                headers: { 'Content-Type': 'application/json' },
-                                                body: JSON.stringify({ code: activeClaim.code }),
-                                            }).then(r => r.json()) as { success: boolean; message?: string; data?: { downloadUrl?: string } }
-                                            if (!res.success || !res.data?.downloadUrl) {
-                                                this.error.val = res.message || '直传确认失败'
-                                                return
-                                            }
-                                            const link = document.createElement('a')
-                                            link.href = res.data.downloadUrl
-                                            link.download = ''
-                                            document.body.appendChild(link)
-                                            link.click()
-                                            link.remove()
-                                            notify('已开始直传保存到当前设备')
-                                        } catch (err) {
-                                            this.error.val = err instanceof Error ? err.message : '直传请求失败'
-                                        } finally {
-                                            task.busy.val = false
-                                            this.lanActionBusy.val = false
-                                        }
-                                    },
-                                }, '确认并直传保存')
-                                : '',
-                            task.stageStatusState.val !== 'cleaned' && task.stageStatusState.val !== 'expired' && task.state.val !== 'canceled'
-                                ? button({
-                                    class: 'btn btn-secondary btn-sm lan-claim-btn',
-                                    type: 'button',
-                                    disabled: () => this.lanActionBusy.val || !this.lanRunning.val,
-                                    onclick: async () => {
-                                        if (activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) && this.openClaimTaskId.val !== task.id) {
-                                            this.openClaimTaskId.val = task.id
-                                            this.refreshLANDevices()
-                                            return
-                                        }
-                                        this.lanActionBusy.val = true
-                                        try {
-                                            await createLANClaim(task.id)
-                                            await Promise.all([this.refreshClaims(task.id), this.refreshLANDevices()])
-                                            notify('已生成限时领取码')
-                                        } catch (err) {
-                                            this.error.val = err instanceof Error ? err.message : '生成领取码失败'
-                                        } finally {
-                                            this.lanActionBusy.val = false
-                                        }
-                                    },
-                                }, activeClaim && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? (isLANMode() ? '跨设备转交' : '查看领取码') : (isLANMode() ? '生成转交码' : '生成领取码'))
-                                : '',
-                            !isLANMode() && task.deliveryMode === 'staged' && task.stageStatusState.val === 'ready'
-                                ? button({
-                                    class: 'btn btn-outline-danger btn-sm lan-clean-btn',
-                                    type: 'button',
-                                    disabled: this.lanActionBusy,
-                                    onclick: async () => {
-                                        this.lanActionBusy.val = true
-                                        try {
-                                            await cleanLANStage(task.id)
-                                            task.stageStatusState.val = 'cleaned'
-                                            task.stageBytesState.val = 0
-                                            await this.refreshClaims()
-                                            notify('已清理暂存文件')
-                                        } catch (err) {
-                                            this.error.val = err instanceof Error ? err.message : '清理失败'
-                                        } finally {
-                                            this.lanActionBusy.val = false
-                                        }
-                                    },
-                                }, '清理暂存')
-                                : '',
-                        ),
-                        showBox && activeClaim ? div({ class: 'lan-claim-box', 'data-claim-code': activeClaim.code },
-                            div({ class: 'lan-claim-head' },
-                                span('领取码：'),
-                                span({ class: 'lan-claim-code' }, activeClaim.code),
-                                ['active', 'confirmed', 'streaming', 'interrupted'].includes(activeClaim.status)
-                                    ? button({
-                                        class: 'btn btn-outline-danger btn-sm lan-revoke-btn',
-                                        type: 'button',
-                                        disabled: this.lanActionBusy,
-                                        onclick: async () => {
-                                            this.lanActionBusy.val = true
-                                            try {
-                                                await revokeLANClaim(activeClaim.code)
-                                                await this.refreshClaims(task.id)
-                                                notify('已撤销领取码')
-                                            } catch (err) {
-                                                this.error.val = err instanceof Error ? err.message : '撤销失败'
-                                            } finally {
-                                                this.lanActionBusy.val = false
-                                            }
-                                        },
-                                    }, '撤销领取码')
-                                    : '',
-                            ),
-                            div({ class: 'lan-claim-body' },
-                                ['active', 'confirmed', 'interrupted'].includes(activeClaim.status)
-                                    ? img({
-                                        class: 'lan-claim-qr',
-                                        src: `/api/lan/qrcode?code=${encodeURIComponent(activeClaim.code)}`,
-                                        alt: '单次领取二维码',
-                                        width: 96,
-                                        height: 96,
-                                    })
-                                    : '',
-                                div({ class: 'lan-claim-details' },
-                                    activeClaim.claimUrl ? p({ class: 'lan-claim-url' }, `领取地址：${activeClaim.claimUrl}`) : '',
-                                    p({ class: 'lan-claim-meta' }, `${activeClaim.statusReason || activeClaim.status}${task.stageExpiresAt ? ` · 保留至 ${task.stageExpiresAt}` : ''}`),
-                                ),
-                            ),
-                            !isLANMode() && ['active', 'confirmed', 'interrupted'].includes(activeClaim.status) ? div({ class: 'lan-handoff-bar' },
-                                div({ class: 'lan-handoff-head' },
-                                    span({ class: 'lan-handoff-title' }, '单次交接到在线接收页'),
-                                    button({
-                                        class: 'btn btn-link btn-sm',
-                                        type: 'button',
-                                        onclick: () => this.refreshLANDevices(),
-                                    }, '刷新在线设备'),
-                                ),
-                                () => {
-                                    const readyDevices = this.lanDevices.val.filter(d => d.status === 'online' && d.willing)
-                                    if (!readyDevices.length) {
-                                        return p({ class: 'lan-claim-meta' }, '暂无在线且愿意接收的接收页；请目标设备扫描上方二维码、打开 /claim 接收页或手工输入领取码。')
-                                    }
-                                    return div({ class: 'lan-handoff-list' },
-                                        readyDevices.map(dev => div({ class: 'lan-handoff-item', 'data-session-id': dev.sessionId },
-                                            span(`${dev.label} (${dev.remoteIp})`),
-                                            button({
-                                                class: 'btn btn-secondary btn-sm lan-handoff-btn',
-                                                type: 'button',
-                                                disabled: this.lanActionBusy,
-                                                onclick: async () => {
-                                                    this.lanActionBusy.val = true
-                                                    try {
-                                                        const res = await sendLANHandoff(activeClaim.code, dev.sessionId)
-                                                        this.handoffFeedback.val = { ...this.handoffFeedback.val, [task.id]: res.message }
-                                                        notify('已发送单次领取提示')
-                                                    } catch (err) {
-                                                        const msg = err instanceof Error ? err.message : '发送领取提示失败'
-                                                        this.handoffFeedback.val = { ...this.handoffFeedback.val, [task.id]: msg }
-                                                    } finally {
-                                                        this.lanActionBusy.val = false
-                                                    }
-                                                },
-                                            }, '发送领取提示'),
-                                        )),
-                                    )
-                                },
-                                () => this.handoffFeedback.val[task.id]
-                                    ? p({ class: 'lan-handoff-feedback', role: 'status' }, this.handoffFeedback.val[task.id])
-                                    : '',
-                            ) : '',
-                        ) : '',
-                    )
-                },
-                this.TaskRecoveryControls(task),
             ),
             div({ class: 'task-transfer', hidden: () => !downloading() },
                 span({ class: 'task-speed speed-value', 'aria-label': '下载速度' }, () => formatSpeed(task.speed.val)),
@@ -2221,10 +1676,10 @@ export class TaskRoute {
                     'aria-controls': drawerId,
                     onclick: () => task.expanded.val = !task.expanded.val,
                 }, Icon('chevronDown')),
-                button({ class: 'icon-button', title: '播放', 'aria-label': `播放 ${task.title}`, hidden: () => task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', onclick: open }, Icon('play')),
+                button({ class: 'icon-button', title: '播放', 'aria-label': `播放 ${task.title}`, hidden: () => task.state.val !== 'done' || normalizeDeliveryMode(task.deliveryMode) === 'legacy', onclick: open }, Icon('play')),
                 button({
                     class: 'icon-button', title: '打开文件位置', 'aria-label': `打开文件位置：${task.title}`, disabled: task.busy,
-                    hidden: () => isLANMode() || task.state.val !== 'done' || task.deliveryMode === 'direct' || task.deliveryMode === 'staged', onclick: async () => {
+                    hidden: () => task.state.val !== 'done' || normalizeDeliveryMode(task.deliveryMode) === 'legacy', onclick: async () => {
                         task.busy.val = true
                         try { await showFile(task.id) }
                         catch (error) { this.error.val = error instanceof Error ? error.message : '无法打开文件位置' }
