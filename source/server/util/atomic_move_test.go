@@ -227,3 +227,133 @@ func TestR73GUtilMoveFileNoOverwrite16WayAndCrossDir(t *testing.T) {
 		t.Fatalf("winner payload mismatch")
 	}
 }
+
+func TestR73GAudit_RejectNestedJunctionAncestor(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(filepath.Join(target, "existing"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	createUtilDirLink(t, alias, target)
+	dest := filepath.Join(alias, "existing", "child.csv")
+	if err := ValidateDestinationPath(dest, false); !errors.Is(err, ErrUnsafeDestination) {
+		t.Fatalf("nested existing-dir hid junction ancestor (overwrite=false): %v", err)
+	}
+	if err := ValidateDestinationPath(dest, true); !errors.Is(err, ErrUnsafeDestination) {
+		t.Fatalf("nested existing-dir hid junction ancestor (overwrite=true): %v", err)
+	}
+}
+
+func TestR73GAudit_RejectWindowsADS(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows NTFS ADS test")
+	}
+	dir := t.TempDir()
+	base := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(base, []byte("sentinel"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, ads := range []string{
+		base + ":hidden",
+		base + ":hidden:$DATA",
+		filepath.Join(dir, "dir:ads", "a.csv"),
+		"existing.txt:hidden",
+	} {
+		if err := ValidateDestinationPath(ads, false); !errors.Is(err, ErrUnsafeDestination) {
+			t.Fatalf("ADS path %q accepted or misclassified: %v", ads, err)
+		}
+	}
+}
+
+func TestR73GAudit_RelativeDotInsideJunctionRejected(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	nested := filepath.Join(target, "existing")
+	if err := os.MkdirAll(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	createUtilDirLink(t, alias, target)
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(filepath.Join(alias, "existing")); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	for _, rel := range []string{"child.csv", "./child.csv"} {
+		if err := ValidateDestinationPath(rel, false); !errors.Is(err, ErrUnsafeDestination) {
+			t.Fatalf("relative path %q inside junction ancestor accepted: %v", rel, err)
+		}
+	}
+}
+
+func TestR73GAudit_DotDotThroughJunctionRejected(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	if err := os.MkdirAll(target, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	createUtilDirLink(t, alias, target)
+	escaped := alias + string(os.PathSeparator) + ".." + string(os.PathSeparator) + "escaped.csv"
+	if err := ValidateDestinationPath(escaped, false); !errors.Is(err, ErrUnsafeDestination) {
+		t.Fatalf("raw .. traversal through junction accepted: %v", err)
+	}
+}
+
+func TestR73GAudit_TrailingSpaceDotAndDeviceSegmentsWindows(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows-specific filename rule test")
+	}
+	dir := t.TempDir()
+	for _, bad := range []string{
+		filepath.Join(dir, "existing.txt "),
+		filepath.Join(dir, "existing.txt."),
+		filepath.Join(dir, "NUL", "child.csv"),
+		filepath.Join(dir, "CONIN$.mp4"),
+		filepath.Join(dir, "CLOCK$.csv"),
+	} {
+		if err := ValidateDestinationPath(bad, true); !errors.Is(err, ErrUnsafeDestination) {
+			t.Fatalf("expected ErrUnsafeDestination for %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestR73GAudit_NormalAbsoluteAndRelativePathsAllowed(t *testing.T) {
+	dir := t.TempDir()
+	absNew := filepath.Join(dir, "normal.mp4")
+	if err := ValidateDestinationPath(absNew, false); err != nil {
+		t.Fatalf("normal absolute path rejected: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		colonFile := filepath.Join(dir, "clip:2026.mp4")
+		if err := ValidateDestinationPath(colonFile, false); err != nil {
+			t.Fatalf("legal POSIX colon path rejected: %v", err)
+		}
+	}
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+	for _, rel := range []string{"normal-out.mp4", filepath.Join("sub", "normal.csv")} {
+		if err := ValidateDestinationPath(rel, false); err != nil {
+			t.Fatalf("normal relative path %q rejected: %v", rel, err)
+		}
+	}
+	existing := filepath.Join(dir, "exists.txt")
+	_ = os.WriteFile(existing, []byte("keep"), 0600)
+	if err := ValidateDestinationPath("exists.txt", false); !errors.Is(err, ErrAtomicTargetExists) {
+		t.Fatalf("expected ErrAtomicTargetExists for relative existing file, got %v", err)
+	}
+	if err := ValidateDestinationPath("exists.txt", true); err != nil {
+		t.Fatalf("expected nil for relative existing file with overwrite=true, got %v", err)
+	}
+}

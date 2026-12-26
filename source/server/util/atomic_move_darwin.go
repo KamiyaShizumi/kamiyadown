@@ -5,7 +5,9 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 
 	"golang.org/x/sys/unix"
 )
@@ -31,6 +33,30 @@ func moveFileNoOverwrite(src, dst string) error {
 	)
 }
 
-func isSymlinkOrReparse(_ string, info os.FileInfo) bool {
-	return info != nil && info.Mode()&os.ModeSymlink != 0
+func isSymlinkOrReparse(_ string, info os.FileInfo) (bool, error) {
+	if info == nil {
+		return false, fmt.Errorf("%w: 无法验证路径属性", ErrUnsafeDestination)
+	}
+	return info.Mode()&os.ModeSymlink != 0, nil
+}
+
+// isAllowedSystemSymlinkAncestor permits only Apple's exact canonical top-level OS aliases.
+func isAllowedSystemSymlinkAncestor(cleanPath string) bool {
+	var want string
+	switch cleanPath {
+	case "/tmp":
+		want = "/private/tmp"
+	case "/var":
+		want = "/private/var"
+	case "/etc":
+		want = "/private/etc"
+	default:
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(cleanPath)
+	return err == nil && filepath.Clean(resolved) == want
+}
+
+func validatePlatformPathSyntax(_ string) error {
+	return nil
 }

@@ -5,7 +5,10 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -26,6 +29,21 @@ func moveFileNoOverwrite(src, dst string) error {
 	)
 }
 
-func isSymlinkOrReparse(_ string, info os.FileInfo) bool {
-	return info != nil && info.Mode()&os.ModeSymlink != 0
+func isSymlinkOrReparse(_ string, info os.FileInfo) (bool, error) {
+	if info == nil {
+		return false, fmt.Errorf("%w: 无法验证路径属性", ErrUnsafeDestination)
+	}
+	return info.Mode()&os.ModeSymlink != 0, nil
+}
+
+func isAllowedSystemSymlinkAncestor(cleanPath string) bool {
+	tmp := filepath.Clean(os.TempDir())
+	if tmp == "" || tmp == "/" || tmp == "." {
+		return false
+	}
+	return cleanPath == tmp || strings.HasPrefix(tmp, cleanPath+string(os.PathSeparator))
+}
+
+func validatePlatformPathSyntax(_ string) error {
+	return nil
 }

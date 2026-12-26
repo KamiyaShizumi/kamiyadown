@@ -499,3 +499,74 @@ func TestR73GRealBinaryCLIAtomicOutputSafety_E2E(t *testing.T) {
 	assertNoTmpLeftovers(t, outDir)
 	_, _, _, _ = io.Discard, strings.TrimSpace, "", 0
 }
+
+func TestR73GAudit_CLINestedJunctionADSAndRelativePaths(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "target")
+	existingSub := filepath.Join(target, "existing")
+	if err := os.MkdirAll(existingSub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(root, "alias")
+	createDirLinkForTest(t, alias, target)
+	nestedDest := filepath.Join(alias, "existing", "child.csv")
+	if err := ValidateFileDestination(nestedDest, false); !errors.Is(err, util.ErrUnsafeDestination) {
+		t.Fatalf("CLI ValidateFileDestination accepted nested junction ancestor: %v", err)
+	}
+	tmpF := filepath.Join(root, "src.tmp")
+	_ = os.WriteFile(tmpF, []byte("data"), 0600)
+	if err := CommitTempFile(tmpF, nestedDest, true); !errors.Is(err, util.ErrUnsafeDestination) {
+		t.Fatalf("CLI CommitTempFile accepted nested junction ancestor: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(existingSub, "child.csv")); !os.IsNotExist(err) {
+		t.Fatalf("CLI wrote inside target/existing through nested junction: %v", err)
+	}
+
+	if runtime.GOOS == "windows" {
+		base := filepath.Join(root, "existing.txt")
+		_ = os.WriteFile(base, []byte("sentinel"), 0600)
+		ads := base + ":hidden"
+		if err := ValidateFileDestination(ads, false); !errors.Is(err, util.ErrUnsafeDestination) {
+			t.Fatalf("CLI ValidateFileDestination accepted Windows ADS: %v", err)
+		}
+		tmp2 := filepath.Join(root, "src2.tmp")
+		_ = os.WriteFile(tmp2, []byte("ads-data"), 0600)
+		if err := CommitTempFile(tmp2, ads, true); !errors.Is(err, util.ErrUnsafeDestination) {
+			t.Fatalf("CLI CommitTempFile accepted Windows ADS: %v", err)
+		}
+		if got, _ := os.ReadFile(base); string(got) != "sentinel" {
+			t.Fatalf("base sentinel modified after ADS rejection: %q", got)
+		}
+	}
+
+	// Normal relative output path in clean temp dir succeeds and obeys overwrite semantics.
+	normalDir := filepath.Join(root, "normal")
+	_ = os.Mkdir(normalDir, 0755)
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(normalDir); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+	tmpRel := filepath.Join(normalDir, "rel.tmp")
+	_ = os.WriteFile(tmpRel, []byte("v1"), 0600)
+	if err := CommitTempFile(tmpRel, "rel.csv", false); err != nil {
+		t.Fatalf("normal relative CommitTempFile failed: %v", err)
+	}
+	tmpRel2 := filepath.Join(normalDir, "rel2.tmp")
+	_ = os.WriteFile(tmpRel2, []byte("v2"), 0600)
+	var fe *FileExistsError
+	if err := CommitTempFile(tmpRel2, "rel.csv", false); !errors.As(err, &fe) {
+		t.Fatalf("expected FileExistsError for existing relative file, got %v", err)
+	}
+	tmpRel3 := filepath.Join(normalDir, "rel3.tmp")
+	_ = os.WriteFile(tmpRel3, []byte("v3"), 0600)
+	if err := CommitTempFile(tmpRel3, "rel.csv", true); err != nil {
+		t.Fatalf("expected overwrite=true relative CommitTempFile to succeed, got %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(normalDir, "rel.csv")); string(got) != "v3" {
+		t.Fatalf("relative overwrite content mismatch: %q", got)
+	}
+}
