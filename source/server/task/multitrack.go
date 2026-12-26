@@ -306,7 +306,11 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 	if err != nil {
 		return err
 	}
-	workToken, _ := service.RegisterWorkDir(t.ID, workDir)
+	workToken, regErr := service.RegisterWorkDir(t.ID, workDir)
+	if regErr != nil {
+		log.Printf("temp artifact ledger register workDir warning (multitrack task=%d): %v", t.ID, regErr)
+		workToken = ""
+	}
 	cleanup := func() {
 		if workDir != "" {
 			if remErr := os.RemoveAll(workDir); remErr != nil && !os.IsNotExist(remErr) {

@@ -122,7 +122,10 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 	}
 	tempPath := temporary.Name()
 	temporary.Close()
-	tempToken, _ := service.RegisterTempFile(t.ID, "merge_temp", tempPath)
+	tempToken, regErr := service.RegisterTempFile(t.ID, "merge_temp", tempPath)
+	if regErr != nil {
+		tempToken = ""
+	}
 	defer func() {
 		if tempPath != "" {
 			if rerr := os.Remove(tempPath); rerr == nil || os.IsNotExist(rerr) {
@@ -317,7 +320,10 @@ func copyFileAtomicWithRenameInfo(srcPath, dstPath string) (os.FileInfo, error) 
 		return nil, err
 	}
 	tmpPath := tmp.Name()
-	sidecarToken, _ := service.RegisterTempFile(0, "sidecar_temp", tmpPath)
+	sidecarToken, regErr := service.RegisterTempFile(0, "sidecar_temp", tmpPath)
+	if regErr != nil {
+		sidecarToken = ""
+	}
 	cleanup := true
 	defer func() {
 		tmp.Close()

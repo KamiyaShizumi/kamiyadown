@@ -363,13 +363,13 @@ func run() int {
 
 	mustInitTables()
 	if ledger, lerr := service.InitTempArtifactLedger(resolved.DataDir, activeDataDirID, instanceToken); lerr != nil {
-		log.Printf("temp artifact ledger init warning: %v", lerr)
+		log.Printf("temp artifact ledger degraded (fail-closed, original temp-artifacts.json preserved; downloads continue safely): %v", lerr)
 	} else if sum, ierr := ledger.InspectOrphans(); ierr != nil {
 		log.Printf("temp artifact orphan inspect warning: %v", ierr)
 	} else {
 		service.SetRecoveryOrphanSummary(sum.Count, sum.TotalBytes)
 		if sum.Count > 0 {
-			log.Printf("recovery orphan temp artifacts detected (preserved by default): count=%d bytes=%d skipped=%d", sum.Count, sum.TotalBytes, sum.SkippedCount)
+			log.Printf("recovery orphan temp artifacts detected (read-only report, preserved for manual review): count=%d bytes=%d skipped=%d", sum.Count, sum.TotalBytes, sum.SkippedCount)
 		}
 	}
 	lockMetaPath = filepath.Join(resolved.DataDir, "backend.lock.json")

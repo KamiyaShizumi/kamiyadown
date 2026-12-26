@@ -128,7 +128,11 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 	if err != nil {
 		return err
 	}
-	workToken, _ := service.RegisterWorkDir(t.ID, workDir)
+	workToken, regErr := service.RegisterWorkDir(t.ID, workDir)
+	if regErr != nil {
+		log.Printf("temp artifact ledger register workDir warning (task=%d): %v", t.ID, regErr)
+		workToken = ""
+	}
 	fragments := make([]string, len(media))
 	var danmakuASSPath string
 	cleanup := func() {

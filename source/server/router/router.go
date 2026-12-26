@@ -71,31 +71,8 @@ func API() *http.ServeMux {
 	router.HandleFunc("/downloadDanmaku", downloadDanmaku)
 	router.HandleFunc("/getSeasonsArchivesListFirstBvid", getSeasonsArchivesListFirstBvid)
 	router.HandleFunc("/getFavList", getFavList)
-	router.HandleFunc("/cleanupOrphanTemps", cleanupOrphanTemps)
 	router.HandleFunc("/health", apiHealth)
 	return router
-}
-
-func cleanupOrphanTemps(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		util.Res{Success: false, Message: "不支持的请求方法"}.Write(w)
-		return
-	}
-	ledger := service.GetTempArtifactLedger()
-	if ledger == nil {
-		util.Res{Success: true, Message: "无可用临时文件台账", Data: service.OrphanCleanupResult{}}.Write(w)
-		return
-	}
-	res, err := ledger.CleanupVerifiedOrphans()
-	if err != nil {
-		util.Res{Success: false, Message: fmt.Sprintf("清理孤儿临时文件失败：%v", err), Data: res}.Write(w)
-		return
-	}
-	if sum, serr := ledger.InspectOrphans(); serr == nil {
-		service.SetRecoveryOrphanSummary(sum.Count, sum.TotalBytes)
-	}
-	util.Res{Success: true, Message: "已清理可证明归属的孤儿临时文件", Data: res}.Write(w)
 }
 
 func apiHealth(w http.ResponseWriter, r *http.Request) {

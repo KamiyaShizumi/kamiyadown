@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -72,15 +73,75 @@ type DownloadFileOptions struct {
 }
 
 func allocateEphemeralLoopbackURL() string {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "http://127.0.0.1:0"
-	}
-	defer ln.Close()
-	if tcp, ok := ln.Addr().(*net.TCPAddr); ok && tcp != nil {
-		return fmt.Sprintf("http://127.0.0.1:%d", tcp.Port)
+	for i := 0; i < 4; i++ {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return "http://127.0.0.1:0"
+		}
+		tcp, ok := ln.Addr().(*net.TCPAddr)
+		_ = ln.Close()
+		if ok && tcp != nil && tcp.Port != 8098 {
+			return fmt.Sprintf("http://127.0.0.1:%d", tcp.Port)
+		}
 	}
 	return "http://127.0.0.1:0"
+}
+
+func readValidatedLockMetaURL(lockPath, effectiveDir string) (string, bool) {
+	info, err := os.Lstat(lockPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return "", false
+	}
+	raw, err := os.ReadFile(lockPath)
+	if err != nil {
+		return "", false
+	}
+	var meta struct {
+		App       string `json:"app"`
+		Mode      string `json:"mode"`
+		DataDirID string `json:"dataDirId"`
+		Host      string `json:"host"`
+		Port      int    `json:"port"`
+	}
+	if json.Unmarshal(raw, &meta) != nil || meta.Port <= 0 || meta.Port > 65535 {
+		return "", false
+	}
+	if meta.App != "" && meta.App != service.AppName {
+		return "", false
+	}
+	if meta.Mode != "" && meta.Mode != service.LocalMode {
+		return "", false
+	}
+	if strings.TrimSpace(meta.DataDirID) != "" && meta.DataDirID != service.ComputeDataDirID(effectiveDir) {
+		return "", false
+	}
+	h := strings.Trim(strings.TrimSpace(meta.Host), "[]")
+	if h == "" {
+		h = "127.0.0.1"
+	}
+	candidate := "http://" + net.JoinHostPort(h, strconv.Itoa(meta.Port))
+	if _, _, ok := isLoopbackURL(candidate); !ok {
+		return "", false
+	}
+	return candidate, true
+}
+
+// removeStaleLockMetaLocked removes backend.lock.json only while the caller holds service.mutex.
+// Unrelated JSON files with a different non-empty app name are preserved.
+func removeStaleLockMetaLocked(lockPath string) {
+	info, err := os.Lstat(lockPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return
+	}
+	if raw, rerr := os.ReadFile(lockPath); rerr == nil {
+		var meta struct {
+			App string `json:"app"`
+		}
+		if json.Unmarshal(raw, &meta) == nil && meta.App != "" && meta.App != service.AppName {
+			return
+		}
+	}
+	_ = os.Remove(lockPath)
 }
 
 func ResolveDefaultServerURL(dataDir string) string {
@@ -96,29 +157,21 @@ func ResolveDefaultServerURL(dataDir string) string {
 	}
 	if effectiveDir != "" {
 		lockPath := filepath.Join(effectiveDir, "backend.lock.json")
-		if raw, err := os.ReadFile(lockPath); err == nil {
-			// Only trust backend.lock.json when a live backend actually holds service.mutex.
-			// If we can acquire service.mutex non-blockingly, the prior process crashed hard
-			// and backend.lock.json is provably stale; remove it safely while holding the mutex.
+		if info, statErr := os.Lstat(lockPath); statErr == nil && info.Mode().IsRegular() {
+			// Only inspect/trust backend.lock.json on real lock contention (lerr == nil && !acquired).
+			// On mutex diagnostic/open error (lerr != nil), fail closed: never trust or delete lockPath.
 			mutexPath := filepath.Join(effectiveDir, "service.mutex")
 			fl, acquired, lerr := service.TryAcquireFileLock(mutexPath)
-			if lerr == nil && acquired {
-				_ = os.Remove(lockPath)
+			switch {
+			case lerr != nil:
+				// Fail closed on lock diagnostic/open error.
+			case acquired:
+				removeStaleLockMetaLocked(lockPath)
 				_ = fl.Release()
-			} else {
-				var meta struct {
-					Host string `json:"host"`
-					Port int    `json:"port"`
-				}
-				if json.Unmarshal(raw, &meta) == nil && meta.Port > 0 && meta.Port <= 65535 {
-					h := strings.Trim(strings.TrimSpace(meta.Host), "[]")
-					if h == "" {
-						h = "127.0.0.1"
-					}
-					candidate := "http://" + net.JoinHostPort(h, fmt.Sprintf("%d", meta.Port))
-					if _, _, ok := isLoopbackURL(candidate); ok {
-						return candidate
-					}
+			default:
+				// Real lock contention: re-read and validate the CURRENT lock metadata.
+				if candidate, ok := readValidatedLockMetaURL(lockPath, effectiveDir); ok {
+					return candidate
 				}
 			}
 		}

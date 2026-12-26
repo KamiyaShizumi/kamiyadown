@@ -68,6 +68,70 @@ func TestR73FStaleBackendLockSelfHeals(t *testing.T) {
 			t.Fatalf("active backend.lock.json was erroneously removed: %v", err)
 		}
 	})
+
+	t.Run("contended_lock_validates_current_meta_identity", func(t *testing.T) {
+		dataDir := t.TempDir()
+		fl, acquired, err := service.TryAcquireFileLock(filepath.Join(dataDir, "service.mutex"))
+		if err != nil || !acquired {
+			t.Fatalf("failed to hold service.mutex: acquired=%v err=%v", acquired, err)
+		}
+		defer fl.Release()
+		lockPath := filepath.Join(dataDir, "backend.lock.json")
+
+		// Wrong app name must be rejected.
+		if err := os.WriteFile(lockPath, []byte(`{"pid":1234,"host":"127.0.0.1","port":19877,"app":"unrelated"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := ResolveDefaultServerURL(dataDir); got == "http://127.0.0.1:19877" || strings.HasSuffix(got, ":8098") {
+			t.Fatalf("contended lock trusted unrelated app meta: %s", got)
+		}
+
+		// Mismatched dataDirId must be rejected.
+		if err := os.WriteFile(lockPath, []byte(`{"pid":1234,"host":"127.0.0.1","port":19878,"app":"kamiyadown","mode":"local","dataDirId":"wrongid"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := ResolveDefaultServerURL(dataDir); got == "http://127.0.0.1:19878" || strings.HasSuffix(got, ":8098") {
+			t.Fatalf("contended lock trusted mismatched dataDirId meta: %s", got)
+		}
+
+		// Matching app/mode/dataDirId must be returned.
+		wantID := service.ComputeDataDirID(dataDir)
+		meta := fmt.Sprintf(`{"pid":1234,"host":"127.0.0.1","port":19879,"app":"kamiyadown","mode":"local","dataDirId":%q}`, wantID)
+		if err := os.WriteFile(lockPath, []byte(meta), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := ResolveDefaultServerURL(dataDir); got != "http://127.0.0.1:19879" {
+			t.Fatalf("expected matching contended meta URL http://127.0.0.1:19879, got %s", got)
+		}
+	})
+}
+
+func TestIndependentMutexDiagnosticMustFailClosed(t *testing.T) {
+	t.Setenv("KAMIYADOWN_SERVER", "")
+	dataDir := t.TempDir()
+	// Create service.mutex as a directory to simulate OS lock open/diagnostic failure.
+	if err := os.Mkdir(filepath.Join(dataDir, "service.mutex"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(dataDir, "backend.lock.json")
+	staleMeta := []byte(`{"pid":999999,"host":"127.0.0.1","port":56987,"app":"kamiyadown"}`)
+	if err := os.WriteFile(lockPath, staleMeta, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got := ResolveDefaultServerURL(dataDir)
+	if got == "http://127.0.0.1:56987" {
+		t.Fatalf("trusted persisted endpoint after mutex open error: %s", got)
+	}
+	if strings.HasSuffix(got, ":8098") {
+		t.Fatalf("explicit data-dir fell back to live port 8098: %s", got)
+	}
+	if _, _, ok := isLoopbackURL(got); !ok {
+		t.Fatalf("expected loopback URL, got %s", got)
+	}
+	after, err := os.ReadFile(lockPath)
+	if err != nil || !bytes.Equal(after, staleMeta) {
+		t.Fatalf("mutex open error modified/deleted backend.lock.json: err=%v after=%q", err, after)
+	}
 }
 
 func fileSHA256Hex(path string) (string, int64, error) {
@@ -408,6 +472,17 @@ func TestR73FRealChildProcessCrashAndRecovery_E2E(t *testing.T) {
 	t.Logf("After crash1 orphan work dirs (excluding user sentinel): %v", orphanWorks)
 	checkSentinels("after-crash1")
 
+	// Place an unregistered nested user file inside each crashed orphan work dir before restart.
+	nestedUserFiles := map[string][]byte{}
+	for _, ow := range orphanWorks {
+		np := filepath.Join(dlDir, ow, "unrelated-user-notes.txt")
+		data := []byte("nested-user-notes-must-survive-" + ow)
+		if err := os.WriteFile(np, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		nestedUserFiles[np] = data
+	}
+
 	// Restart same isolated data-dir!
 	pauseSlow.Store(false)
 	startServer()
@@ -423,50 +498,54 @@ func TestR73FRealChildProcessCrashAndRecovery_E2E(t *testing.T) {
 	}
 	checkSentinels("after-restart1")
 
-	// If explicit orphan cleanup endpoint is present (R73-F), verify default-preserve + explicit cleanup!
+	// Verify read-only orphan summary & that NO cleanup/deletion endpoint is exposed in production.
 	hRes := mustHTTPGetJSON(t, childBase+"/api/health")
 	var hData struct {
 		Recovery struct {
-			InterruptedLocalCount int   `json:"interruptedLocalCount"`
-			OrphanTempCount       int   `json:"orphanTempCount"`
-			OrphanTempBytes       int64 `json:"orphanTempBytes"`
+			InterruptedLocalCount int    `json:"interruptedLocalCount"`
+			OrphanTempCount       int    `json:"orphanTempCount"`
+			OrphanTempBytes       int64  `json:"orphanTempBytes"`
+			LedgerWarning         string `json:"ledgerWarning"`
 		} `json:"recovery"`
 	}
 	_ = json.Unmarshal(hRes.Data, &hData)
-	t.Logf("Restart1 recovery report: interruptedLocal=%d orphanCount=%d orphanBytes=%d",
-		hData.Recovery.InterruptedLocalCount, hData.Recovery.OrphanTempCount, hData.Recovery.OrphanTempBytes)
+	t.Logf("Restart1 recovery report: interruptedLocal=%d orphanCount=%d orphanBytes=%d warning=%q",
+		hData.Recovery.InterruptedLocalCount, hData.Recovery.OrphanTempCount, hData.Recovery.OrphanTempBytes, hData.Recovery.LedgerWarning)
 	if os.Getenv("KAMIYADOWN_R73F_EXPECT_LEDGER") == "1" {
 		if hData.Recovery.OrphanTempCount == 0 || hData.Recovery.OrphanTempBytes == 0 {
 			t.Fatalf("expected non-zero verified orphan temp count/bytes in health report: %+v", hData.Recovery)
 		}
-		// Default-preserve: orphan work dirs must STILL exist before explicit cleanup.
 		if len(orphanWorks) == 0 {
-			t.Fatal("expected crashed work dir to exist prior to explicit cleanup")
+			t.Fatal("expected crashed work dir to exist on restart")
 		}
+		// Production MUST NOT expose /api/cleanupOrphanTemps.
+		req, _ := http.NewRequest(http.MethodPost, childBase+"/api/cleanupOrphanTemps", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Kamiya-CSRF", "1")
+		cResp, cerr := (&http.Client{Timeout: 5 * time.Second}).Do(req)
+		if cerr != nil {
+			t.Fatalf("request to /api/cleanupOrphanTemps failed unexpectedly: %v", cerr)
+		}
+		_ = cResp.Body.Close()
+		if cResp.StatusCode != http.StatusNotFound {
+			t.Fatalf("expected /api/cleanupOrphanTemps to be removed (HTTP 404), got HTTP %d", cResp.StatusCode)
+		}
+		// Default-preserve: orphan work dirs AND nested unrelated user files MUST survive untouched.
 		for _, ow := range orphanWorks {
 			if _, serr := os.Stat(filepath.Join(dlDir, ow)); serr != nil {
-				t.Fatalf("orphan %s was auto-deleted instead of default-preserved: %v", ow, serr)
+				t.Fatalf("orphan %s was auto-deleted instead of preserved: %v", ow, serr)
 			}
 		}
-		cleanRes := mustHTTPPostJSON(t, childBase+"/api/cleanupOrphanTemps", map[string]any{})
-		if !cleanRes.Success {
-			t.Fatalf("cleanupOrphanTemps failed: %s", cleanRes.Message)
+		for np, want := range nestedUserFiles {
+			got, rerr := os.ReadFile(np)
+			if rerr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("nested unrelated user file %s damaged: err=%v got=%q", np, rerr, got)
+			}
 		}
-		var cleanData struct {
-			RemovedCount   int   `json:"removedCount"`
-			RemovedBytes   int64 `json:"removedBytes"`
-			SkippedCount   int   `json:"skippedCount"`
-			RemainingCount int   `json:"remainingCount"`
-		}
-		_ = json.Unmarshal(cleanRes.Data, &cleanData)
-		t.Logf("Explicit orphan cleanup: %+v", cleanData)
-		if cleanData.RemovedCount == 0 || cleanData.RemainingCount != 0 {
-			t.Fatalf("unexpected cleanup result: %+v", cleanData)
-		}
-		checkSentinels("after-explicit-orphan-cleanup")
+		checkSentinels("after-readonly-inspect")
 		shaStill, _, _ := fileSHA256Hex(task1File)
 		if shaStill != task1SHA {
-			t.Fatalf("Task #1 output altered by orphan cleanup")
+			t.Fatalf("Task #1 output altered after restart")
 		}
 	}
 
@@ -515,6 +594,64 @@ func TestR73FRealChildProcessCrashAndRecovery_E2E(t *testing.T) {
 		t.Fatalf("backend.lock.json remained after graceful stop: %v", serr)
 	}
 	checkSentinels("final")
+
+	// Phase 2: Isolated corrupt temp-artifacts.json must stay untouched while downloads continue safely.
+	if os.Getenv("KAMIYADOWN_R73F_EXPECT_LEDGER") == "1" {
+		corruptDir := filepath.Join(tmpDir, "data-corrupt")
+		corruptDL := filepath.Join(tmpDir, "downloads-corrupt")
+		if err := os.MkdirAll(corruptDir, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(corruptDL, 0755); err != nil {
+			t.Fatal(err)
+		}
+		ledgerPath := filepath.Join(corruptDir, "temp-artifacts.json")
+		sentinel := []byte("corrupt-ledger-e2e-sentinel\x00\xff")
+		if err := os.WriteFile(ledgerPath, sentinel, 0600); err != nil {
+			t.Fatal(err)
+		}
+		dataDir = corruptDir
+		startServer()
+		chRes := mustHTTPGetJSON(t, childBase+"/api/health")
+		var chData struct {
+			Recovery struct {
+				LedgerWarning string `json:"ledgerWarning"`
+			} `json:"recovery"`
+		}
+		_ = json.Unmarshal(chRes.Data, &chData)
+		if chData.Recovery.LedgerWarning == "" {
+			t.Fatalf("expected non-empty recovery.ledgerWarning for corrupt temp-artifacts.json")
+		}
+		if res := mustHTTPPostJSON(t, childBase+"/api/saveFields", [][2]string{
+			{"download_folder", corruptDL},
+			{"max_concurrent_downloads", "1"},
+			{"download_threads", "1"},
+		}); !res.Success {
+			t.Fatalf("corrupt-ledger saveFields failed: %s", res.Message)
+		}
+		cTaskID := makeTask("r73f_corrupt_ok", mockSrv.URL+"/fast.mp4", 9)
+		var cDone bool
+		for i := 0; i < 80; i++ {
+			if row, ok := findTask(cTaskID); ok && row.Status == "done" {
+				cDone = true
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !cDone {
+			t.Fatalf("download with corrupt ledger did not finish cleanly (id=%d)", cTaskID)
+		}
+		_, out, errS, code = runCLIExe(t, cliExe, "", "--data-dir", corruptDir, "server", "stop", "--yes")
+		if code != 0 {
+			t.Fatalf("corrupt-ledger kdown server stop --yes failed: code=%d out=%s err=%s", code, out, errS)
+		}
+		_ = childCmd.Wait()
+		childCmd = nil
+		gotSentinel, rerr := os.ReadFile(ledgerPath)
+		if rerr != nil || !bytes.Equal(gotSentinel, sentinel) {
+			t.Fatalf("corrupt temp-artifacts.json was modified during server run: err=%v got=%q", rerr, gotSentinel)
+		}
+	}
 }
 
 func retryDataBytes(raw json.RawMessage) []byte { return raw }

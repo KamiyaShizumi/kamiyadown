@@ -42,6 +42,12 @@ Set-Location source\server
 go test -race -buildvcs=false -count=1 ./... -timeout 240s
 ```
 
+## 崩溃临时文件台账说明（R73-F）
+
+- `<DataDir>/temp-artifacts.json` 仅用于记录当前实例创建的临时工作目录/文件以便启动时只读统计孤儿数量与字节（`/api/health` → `data.recovery`）。
+- 生产环境**不包含**任何自动清理、递归删除或 `/api/cleanupOrphanTemps` 接口；遗留临时目录/文件一律默认保留供用户手动审查。
+- 若台账文件损坏、不可读或非普通文件，初始化 fail-closed 并原样保留文件，在 `data.recovery.ledgerWarning` 返回告警提示，同时不阻塞正常下载。
+
 ## macOS `.pkg` 最终化（原生 Apple Silicon）
 
 在真实 macOS 主机解压 `kamiyadown-v2.4.0-macos-arm64-pkg-stage.tar.gz` 并运行：

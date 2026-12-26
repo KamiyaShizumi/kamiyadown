@@ -52,6 +52,14 @@ v2.4.0 为**统一 GUI + CLI 产品**（不再单独发布 CLI ZIP），**彻底
 
 未检测到 FFmpeg 时应用仍可正常启动，并在「设置 → 外部 FFmpeg」与 `/api/health` 中明确提示状态与安装命令。也可通过 `kdown config set --ffmpeg <路径>` 或网页设置保存自定义路径。
 
+## 崩溃临时文件台账与手动恢复
+
+应用在 `<DataDir>/temp-artifacts.json` 中仅作**只读崩溃孤儿报告**，在 `/api/health` 的 `data.recovery` 字段中提供 `orphanTempCount`、`orphanTempBytes` 与 `ledgerWarning`：
+
+- 正常结束的任务仅清理本次执行自身创建的临时目录/文件。
+- 异常中断遗留的临时目录/文件**默认全部保留**，生产环境不提供自动清理或递归删除接口；如需释放空间，请人工核对后手动删除。
+- 若 `temp-artifacts.json` 损坏或不可读，程序会进入 fail-closed 降级模式：原样保留损坏文件、禁用台账写入并在 `/api/health` 显示 `ledgerWarning`；下载本身仍可安全继续。如需恢复台账记录，请退出程序后手动检查或移走 `temp-artifacts.json` 再重启。
+
 ## 许可与对应源码
 
 根目录采用 **GNU AGPL v3 (`AGPL-3.0-only`)**，并保留上游 `iuroc/bilidown` 的 **Apache License 2.0** 原文与第三方许可清单。完整对应源码 `kamiyadown-v2.4.0-corresponding-source.zip` 与安装包一并独立发布，校验值见随包 `SOURCE-OFFER.txt` 与 `SHA256SUMS.txt`。

@@ -15,6 +15,7 @@ type RecoveryReport struct {
 	InterruptedLocalCount int    `json:"interruptedLocalCount"`
 	OrphanTempCount       int    `json:"orphanTempCount"`
 	OrphanTempBytes       int64  `json:"orphanTempBytes"`
+	LedgerWarning         string `json:"ledgerWarning,omitempty"`
 }
 
 var (
@@ -69,6 +70,7 @@ func SetRecoveryReport(rep RecoveryReport) {
 	stateMu.Lock()
 	rep.OrphanTempCount = lastReport.OrphanTempCount
 	rep.OrphanTempBytes = lastReport.OrphanTempBytes
+	rep.LedgerWarning = lastReport.LedgerWarning
 	lastReport = rep
 	stateMu.Unlock()
 }
@@ -78,6 +80,13 @@ func SetRecoveryOrphanSummary(count int, bytes int64) {
 	stateMu.Lock()
 	lastReport.OrphanTempCount = count
 	lastReport.OrphanTempBytes = bytes
+	stateMu.Unlock()
+}
+
+// SetRecoveryLedgerWarning updates only the temp ledger warning message on the active report.
+func SetRecoveryLedgerWarning(msg string) {
+	stateMu.Lock()
+	lastReport.LedgerWarning = msg
 	stateMu.Unlock()
 }
 
