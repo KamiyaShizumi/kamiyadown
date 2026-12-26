@@ -150,7 +150,7 @@ func downloadSubtitleTrack(ctx context.Context, client *bilibili.BiliClient, tr 
 			if errors.As(err, &status) && status.Code == 429 {
 				rate429Attempts++
 				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
-				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				_, effCap, until, _, rerr := originLim.Record429WithOverflow(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow)
 				release()
 				if t != nil {
 					_, reason, _ := originLim.Status(threads)
@@ -161,6 +161,23 @@ func downloadSubtitleTrack(ctx context.Context, client *bilibili.BiliClient, tr 
 				}
 				lastErr = err
 				// Stay on exact same tr.URL on 429; never switch mirrors/identities.
+				continue
+			}
+			if errors.As(err, &status) && status.Code == 503 && (status.RetryAfter > 0 || status.RetryAfterOverflow) {
+				_, until, cerr := originLim.RecordCooldownWithOverflow(status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow, status.Code)
+				release()
+				if t != nil {
+					effCap, reason, _ := originLim.Status(threads)
+					t.SetOriginThrottle(threads, effCap, reason, until)
+				}
+				if cerr != nil {
+					return "", "", cerr
+				}
+				lastErr = err
+				non429Attempts++
+				if non429Attempts >= 3 {
+					break
+				}
 				continue
 			}
 			release()

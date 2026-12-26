@@ -2,6 +2,7 @@ package bilibili
 
 import (
 	"fmt"
+	"math"
 	"net"
 	"net/http"
 	"regexp"
@@ -55,35 +56,65 @@ func checkRedirect(request *http.Request, via []*http.Request) error {
 	return nil
 }
 
+const (
+	// MaxRepresentableRetryAfterSeconds is the largest whole-second delta representable in time.Duration (9223372036s).
+	MaxRepresentableRetryAfterSeconds int64 = math.MaxInt64 / int64(time.Second)
+	MaxRepresentableRetryAfter              = time.Duration(MaxRepresentableRetryAfterSeconds) * time.Second
+)
+
 type HTTPStatusError struct {
-	Code            int
-	ContentRange    string
-	RetryAfter      time.Duration
-	RetryAfterRaw   string
-	RetryAfterValid bool
+	Code               int
+	ContentRange       string
+	RetryAfter         time.Duration
+	RetryAfterRaw      string
+	RetryAfterValid    bool
+	RetryAfterOverflow bool
 }
 
 func (err *HTTPStatusError) Error() string {
 	return fmt.Sprintf("下载服务器返回 HTTP %d", err.Code)
 }
 
-func parseRetryAfter(raw string, now time.Time) (time.Duration, bool) {
+func isASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseRetryAfter(raw string, now time.Time) (dur time.Duration, valid bool, overflow bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return 0, false
+		return 0, false, false
 	}
-	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		if secs < 0 {
-			return 0, false
+	if isASCIIDigits(raw) {
+		trimmed := strings.TrimLeft(raw, "0")
+		if trimmed == "" {
+			return 0, true, false
 		}
-		return time.Duration(secs) * time.Second, true
+		if len(trimmed) > 10 {
+			return MaxRepresentableRetryAfter, true, true
+		}
+		secs, err := strconv.ParseUint(trimmed, 10, 64)
+		if err != nil || secs > uint64(MaxRepresentableRetryAfterSeconds) {
+			return MaxRepresentableRetryAfter, true, true
+		}
+		return time.Duration(secs) * time.Second, true, false
 	}
 	if at, err := http.ParseTime(raw); err == nil {
-		d := at.Sub(now)
-		if d < 0 {
-			d = 0
+		if !at.After(now) {
+			return 0, true, false
 		}
-		return d, true
+		d := at.Sub(now)
+		if d == time.Duration(math.MaxInt64) || at.After(now.Add(MaxRepresentableRetryAfter)) {
+			return MaxRepresentableRetryAfter, true, true
+		}
+		return d, true, false
 	}
-	return 0, false
+	return 0, false, false
 }

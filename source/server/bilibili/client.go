@@ -11,7 +11,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"time"
 )
 
 type BiliClient struct {
@@ -93,15 +92,16 @@ func (client *BiliClient) get(ctx context.Context, rawURL string, params map[str
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
 		contentRange := response.Header.Get("Content-Range")
 		retryAfterRaw := response.Header.Get("Retry-After")
-		retryAfter, retryAfterValid := parseRetryAfter(retryAfterRaw, time.Now())
+		retryAfter, retryAfterValid, retryAfterOverflow := parseRetryAfter(retryAfterRaw, ThrottleNow())
 		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 4096))
 		response.Body.Close()
 		return nil, &HTTPStatusError{
-			Code:            response.StatusCode,
-			ContentRange:    contentRange,
-			RetryAfter:      retryAfter,
-			RetryAfterRaw:   retryAfterRaw,
-			RetryAfterValid: retryAfterValid,
+			Code:               response.StatusCode,
+			ContentRange:       contentRange,
+			RetryAfter:         retryAfter,
+			RetryAfterRaw:      retryAfterRaw,
+			RetryAfterValid:    retryAfterValid,
+			RetryAfterOverflow: retryAfterOverflow,
 		}
 	}
 	return response, nil

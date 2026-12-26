@@ -44,8 +44,25 @@ type DownloadOptions struct {
 func checkLongRetryAfter(err error) error {
 	var status *bilibili.HTTPStatusError
 	if errors.As(err, &status) && (status.Code == http.StatusTooManyRequests || status.Code == http.StatusServiceUnavailable) {
-		if status.RetryAfter > maxWaitableRetryAfter {
-			return fmt.Errorf("源站要求等待 %d 秒（超出自动等待上限 %d 秒），已暂停重试，请稍后再试", int(status.RetryAfter.Seconds()), int(maxWaitableRetryAfter.Seconds()))
+		if status.RetryAfterOverflow {
+			msg := fmt.Sprintf("源站临时限流（HTTP %d），Retry-After 超出可表示范围，已停止自动重试，请稍后再试", status.Code)
+			if status.Code == http.StatusTooManyRequests {
+				msg = "源站限流（HTTP 429），Retry-After 超出可表示范围，已停止自动重试，请稍后再试"
+			}
+			return &bilibili.RateLimitError{
+				RetryAfter: bilibili.MaxRepresentableRetryAfter,
+				Overflow:   true,
+				Reason:     msg,
+				Message:    msg,
+			}
+		}
+		if status.RetryAfterValid && status.RetryAfter > maxWaitableRetryAfter {
+			secs := int64(status.RetryAfter / time.Second)
+			if status.RetryAfter%time.Second != 0 {
+				secs++
+			}
+			limitSecs := int64(maxWaitableRetryAfter / time.Second)
+			return fmt.Errorf("源站要求等待 %d 秒（超出自动等待上限 %d 秒），已暂停重试，请稍后再试", secs, limitSecs)
 		}
 	}
 	return nil
@@ -561,10 +578,10 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 		if errors.As(err, &status) && status.Code == http.StatusTooManyRequests {
 			rate429Attempts++
 			// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
-			_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+			_, effCap, until, _, rerr := originLim.Record429WithOverflow(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow)
 			release()
-			if idleGuard != nil {
-				idleGuard.ExtendForCooldown(time.Until(until))
+			if rerr == nil && !until.IsZero() && idleGuard != nil {
+				idleGuard.ExtendForCooldown(until.Sub(bilibili.ThrottleNow()))
 			}
 			if t != nil {
 				_, reason, _ := originLim.Status(threads)
@@ -579,11 +596,11 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 			// Keep the same targetURL on 429; never rotate mirrors to bypass rate limiting.
 			continue
 		}
-		if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable && status.RetryAfter > 0 {
-			_, until, cerr := originLim.RecordCooldown(status.RetryAfter, status.RetryAfterValid, status.Code)
+		if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable && (status.RetryAfter > 0 || status.RetryAfterOverflow) {
+			_, until, cerr := originLim.RecordCooldownWithOverflow(status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow, status.Code)
 			release()
-			if idleGuard != nil {
-				idleGuard.ExtendForCooldown(time.Until(until))
+			if cerr == nil && !until.IsZero() && idleGuard != nil {
+				idleGuard.ExtendForCooldown(until.Sub(bilibili.ThrottleNow()))
 			}
 			if cerr != nil {
 				return nil, targetURL, nil, 0, nil, cerr
@@ -607,7 +624,7 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 		}
 		targetURL = urls[(non429Attempts+attemptOffset)%len(urls)]
 		delay := time.Duration(1<<(non429Attempts-1)) * 200 * time.Millisecond
-		if errors.As(err, &status) && status.RetryAfter > delay {
+		if errors.As(err, &status) && status.RetryAfterValid && !status.RetryAfterOverflow && status.RetryAfter <= maxWaitableRetryAfter && status.RetryAfter > delay {
 			delay = status.RetryAfter
 		}
 		if idleGuard != nil {
@@ -1007,10 +1024,10 @@ func downloadChunkWithRetry(
 			if errors.As(err, &status) && status.Code == http.StatusTooManyRequests {
 				rate429Attempts++
 				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
-				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				_, effCap, until, _, rerr := originLim.Record429WithOverflow(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow)
 				release()
-				if idleGuard != nil {
-					idleGuard.ExtendForCooldown(time.Until(until))
+				if rerr == nil && !until.IsZero() && idleGuard != nil {
+					idleGuard.ExtendForCooldown(until.Sub(bilibili.ThrottleNow()))
 				}
 				retries.Add(1)
 				if t != nil {
@@ -1027,11 +1044,11 @@ func downloadChunkWithRetry(
 				// Stay on the same targetURL on 429; never switch mirrors to bypass rate limiting.
 				continue
 			}
-			if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable && status.RetryAfter > 0 {
-				_, until, cerr := originLim.RecordCooldown(status.RetryAfter, status.RetryAfterValid, status.Code)
+			if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable && (status.RetryAfter > 0 || status.RetryAfterOverflow) {
+				_, until, cerr := originLim.RecordCooldownWithOverflow(status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow, status.Code)
 				release()
-				if idleGuard != nil {
-					idleGuard.ExtendForCooldown(time.Until(until))
+				if cerr == nil && !until.IsZero() && idleGuard != nil {
+					idleGuard.ExtendForCooldown(until.Sub(bilibili.ThrottleNow()))
 				}
 				if t != nil {
 					t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
@@ -1063,7 +1080,7 @@ func downloadChunkWithRetry(
 			retries.Add(1)
 			targetURL = urls[(mirrorOffset+non429Attempts)%len(urls)]
 			delay := time.Duration(1<<(non429Attempts-1)) * 200 * time.Millisecond
-			if errors.As(err, &status) && status.RetryAfter > delay {
+			if errors.As(err, &status) && status.RetryAfterValid && !status.RetryAfterOverflow && status.RetryAfter <= maxWaitableRetryAfter && status.RetryAfter > delay {
 				delay = status.RetryAfter
 			}
 			if idleGuard != nil {
@@ -1329,10 +1346,10 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				rate429Retries++
 				retries++
 				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
-				_, effCap, until, _, terr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
+				_, effCap, until, _, terr := originLim.Record429WithOverflow(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow)
 				release()
-				if idleGuard != nil {
-					idleGuard.ExtendForCooldown(time.Until(until))
+				if terr == nil && !until.IsZero() && idleGuard != nil {
+					idleGuard.ExtendForCooldown(until.Sub(bilibili.ThrottleNow()))
 				}
 				t.setTrackMeta(media, host, 0, 0, 1, retries)
 				_, reason, _ := originLim.Status(threads)
@@ -1343,11 +1360,11 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				}
 				continue
 			}
-			if errors.As(rerr, &status) && status.Code == http.StatusServiceUnavailable && status.RetryAfter > 0 {
-				_, until, cerr := originLim.RecordCooldown(status.RetryAfter, status.RetryAfterValid, status.Code)
+			if errors.As(rerr, &status) && status.Code == http.StatusServiceUnavailable && (status.RetryAfter > 0 || status.RetryAfterOverflow) {
+				_, until, cerr := originLim.RecordCooldownWithOverflow(status.RetryAfter, status.RetryAfterValid, status.RetryAfterOverflow, status.Code)
 				release()
-				if idleGuard != nil {
-					idleGuard.ExtendForCooldown(time.Until(until))
+				if cerr == nil && !until.IsZero() && idleGuard != nil {
+					idleGuard.ExtendForCooldown(until.Sub(bilibili.ThrottleNow()))
 				}
 				t.setTrackMeta(media, host, 0, 0, 1, retries)
 				if cerr != nil {
@@ -1379,7 +1396,7 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				break
 			}
 			delay := time.Duration(1<<(non429Retries-1)) * 200 * time.Millisecond
-			if errors.As(rerr, &status) && status.RetryAfter > delay {
+			if errors.As(rerr, &status) && status.RetryAfterValid && !status.RetryAfterOverflow && status.RetryAfter <= maxWaitableRetryAfter && status.RetryAfter > delay {
 				delay = status.RetryAfter
 			}
 			if idleGuard != nil {

@@ -463,7 +463,7 @@ func (t *Task) setTrackThrottle(media string, configured, effective int, reason 
 		tr.EffectiveConnections = effective
 	}
 	tr.ThrottleReason = reason
-	if !cooldownUntil.IsZero() && time.Now().Before(cooldownUntil) {
+	if !cooldownUntil.IsZero() && bilibili.ThrottleNow().Before(cooldownUntil) {
 		tr.CooldownUntil = cooldownUntil.UTC().Format(time.RFC3339Nano)
 	} else {
 		tr.CooldownUntil = ""

@@ -3,7 +3,6 @@ package bilibili
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -33,8 +32,52 @@ var (
 type RateLimitError struct {
 	RetryAfter time.Duration
 	Until      time.Time
+	Overflow   bool
 	Reason     string
 	Message    string
+}
+
+func ceilDurationSeconds(d time.Duration) int64 {
+	if d <= 0 {
+		return 0
+	}
+	secs := int64(d / time.Second)
+	if d%time.Second != 0 {
+		secs++
+	}
+	return secs
+}
+
+func formatRetryAt(now, until time.Time) string {
+	if until.IsZero() {
+		return ""
+	}
+	nl, ul := now.Local(), until.Local()
+	if until.Sub(now) < 24*time.Hour && ul.Year() == nl.Year() && ul.YearDay() == nl.YearDay() {
+		return ul.Format("15:04:05")
+	}
+	if ul.Year() >= nl.Year() && ul.Year() <= 9999 {
+		return ul.Format("2006-01-02 15:04:05")
+	}
+	return ""
+}
+
+func formatOverflowMessage(statusCode int) string {
+	if statusCode == 429 {
+		return "源站限流（HTTP 429），Retry-After 超出可表示范围，已停止自动重试，请稍后再试"
+	}
+	return fmt.Sprintf("源站临时限流（HTTP %d），Retry-After 超出可表示范围，已停止自动重试，请稍后再试", statusCode)
+}
+
+func formatLongWaitMessage(prefix string, secs int64, now, until time.Time, includeLimit bool) string {
+	limitPart := ""
+	if includeLimit {
+		limitPart = fmt.Sprintf("（超出自动等待上限 %d 秒）", ceilDurationSeconds(MaxWaitableRetryAfter))
+	}
+	if at := formatRetryAt(now, until); at != "" {
+		return fmt.Sprintf("%s，要求等待 %d 秒%s，请于 %s 后重试", prefix, secs, limitPart, at)
+	}
+	return fmt.Sprintf("%s，要求等待 %d 秒%s，请稍后再试", prefix, secs, limitPart)
 }
 
 func (e *RateLimitError) Error() string {
@@ -95,6 +138,7 @@ type OriginLimiter struct {
 	active           int
 	cap              int // 0 = no adaptive cap; >=1 once throttled by HTTP 429
 	cooldownUntil    time.Time
+	cooldownOverflow bool
 	waveEpoch        uint64
 	last429At        time.Time
 	last429WaveAt    time.Time
@@ -108,6 +152,9 @@ func (o *OriginLimiter) broadcastLocked() {
 }
 
 func (o *OriginLimiter) maybeResetIdleLocked(now time.Time) {
+	if o.cooldownOverflow {
+		return
+	}
 	if o.cap > 0 && !o.last429At.IsZero() && now.After(o.cooldownUntil) && now.Sub(o.last429At) >= originIdleResetAfter {
 		o.cap = 0
 		o.consecutiveWaves = 0
@@ -147,7 +194,25 @@ func (o *OriginLimiter) Acquire(ctx context.Context, callerMax int, onWait func(
 		o.mu.Lock()
 		o.maybeResetIdleLocked(now)
 		effCap := o.effectiveCapLocked(callerMax)
-		if now.Before(o.cooldownUntil) {
+		if o.cooldownOverflow || now.Before(o.cooldownUntil) {
+			if o.cooldownOverflow {
+				reason := o.reason
+				o.mu.Unlock()
+				if onWait != nil {
+					onWait(time.Time{}, effCap, reason)
+				}
+				msg := reason
+				if msg == "" {
+					msg = "源站仍处于限流冷却期（Retry-After 超出可表示范围），已停止自动重试，请稍后再试"
+				}
+				return 0, nil, &RateLimitError{
+					RetryAfter: MaxRepresentableRetryAfter,
+					Until:      time.Time{},
+					Overflow:   true,
+					Reason:     reason,
+					Message:    msg,
+				}
+			}
 			until := o.cooldownUntil
 			remaining := until.Sub(now)
 			reason := o.reason
@@ -156,8 +221,13 @@ func (o *OriginLimiter) Acquire(ctx context.Context, callerMax int, onWait func(
 				onWait(until, effCap, reason)
 			}
 			if remaining > MaxWaitableRetryAfter {
-				secs := int(math.Ceil(remaining.Seconds()))
-				msg := fmt.Sprintf("源站仍处于限流冷却期，还需等待 %d 秒，请于 %s 后重试", secs, until.Local().Format("15:04:05"))
+				secs := ceilDurationSeconds(remaining)
+				var msg string
+				if at := formatRetryAt(now, until); at != "" {
+					msg = fmt.Sprintf("源站仍处于限流冷却期，还需等待 %d 秒，请于 %s 后重试", secs, at)
+				} else {
+					msg = fmt.Sprintf("源站仍处于限流冷却期，还需等待 %d 秒，请稍后再试", secs)
+				}
 				return 0, nil, &RateLimitError{
 					RetryAfter: remaining,
 					Until:      until,
@@ -208,7 +278,7 @@ func (o *OriginLimiter) AllowDispatch(reqEpoch uint64, callerMax int) bool {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.maybeResetIdleLocked(now)
-	if now.Before(o.cooldownUntil) {
+	if o.cooldownOverflow || now.Before(o.cooldownUntil) {
 		return false
 	}
 	if reqEpoch != o.waveEpoch {
@@ -226,6 +296,10 @@ func (o *OriginLimiter) AllowDispatch(reqEpoch uint64, callerMax int) bool {
 // Explicit Retry-After values exceeding MaxWaitableRetryAfter are recorded in full (never truncated)
 // and then fail fast with an actionable *RateLimitError including the retry-at wall-clock time.
 func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter time.Duration, hasValidRetryAfter bool) (coalesced bool, effectiveCap int, cooldownUntil time.Time, waveCount int, err error) {
+	return o.Record429WithOverflow(reqEpoch, callerMax, retryAfter, hasValidRetryAfter, false)
+}
+
+func (o *OriginLimiter) Record429WithOverflow(reqEpoch uint64, callerMax int, retryAfter time.Duration, hasValidRetryAfter, retryAfterOverflow bool) (coalesced bool, effectiveCap int, cooldownUntil time.Time, waveCount int, err error) {
 	if callerMax < 1 {
 		callerMax = 1
 	}
@@ -236,7 +310,10 @@ func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 	o.maybeResetIdleLocked(now)
 
 	var waitDur time.Duration
-	if hasValidRetryAfter {
+	isOverflow := hasValidRetryAfter && retryAfterOverflow
+	if isOverflow {
+		waitDur = MaxRepresentableRetryAfter
+	} else if hasValidRetryAfter {
 		waitDur = retryAfter
 		if waitDur < 100*time.Millisecond {
 			waitDur = 100 * time.Millisecond
@@ -254,25 +331,39 @@ func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 		}
 	}
 	candidateUntil := now.Add(waitDur)
-	tooLong := hasValidRetryAfter && retryAfter > MaxWaitableRetryAfter
+	tooLong := hasValidRetryAfter && !isOverflow && retryAfter > MaxWaitableRetryAfter
 
-	inCooldown := !o.cooldownUntil.IsZero() && now.Before(o.cooldownUntil)
+	inCooldown := o.cooldownOverflow || (!o.cooldownUntil.IsZero() && now.Before(o.cooldownUntil))
 	inRecentWave := o.waveEpoch > 0 && now.Sub(o.last429WaveAt) <= waveCoalesceWindow && o.active > 0
 	if reqEpoch < o.waveEpoch || inCooldown || inRecentWave {
 		coalesced = true
+		if isOverflow {
+			o.cooldownOverflow = true
+		}
 		if candidateUntil.After(o.cooldownUntil) {
 			o.cooldownUntil = candidateUntil
 		}
 		o.last429At = now
 		effCap := o.effectiveCapLocked(callerMax)
+		if isOverflow || o.cooldownOverflow {
+			o.reason = formatOverflowMessage(429)
+			o.broadcastLocked()
+			return true, effCap, time.Time{}, o.consecutiveWaves, &RateLimitError{
+				RetryAfter: MaxRepresentableRetryAfter,
+				Until:      time.Time{},
+				Overflow:   true,
+				Reason:     o.reason,
+				Message:    o.reason,
+			}
+		}
 		if tooLong {
-			secs := int(math.Ceil(retryAfter.Seconds()))
-			o.reason = fmt.Sprintf("源站限流（HTTP 429），要求等待 %d 秒，请于 %s 后重试", secs, o.cooldownUntil.Local().Format("15:04:05"))
+			secs := ceilDurationSeconds(retryAfter)
+			o.reason = formatLongWaitMessage("源站限流（HTTP 429）", secs, now, o.cooldownUntil, false)
 		}
 		o.broadcastLocked()
 		if tooLong {
-			secs := int(math.Ceil(retryAfter.Seconds()))
-			msg := fmt.Sprintf("源站限流（HTTP 429），要求等待 %d 秒（超出自动等待上限 %d 秒），请于 %s 后重试", secs, int(MaxWaitableRetryAfter.Seconds()), o.cooldownUntil.Local().Format("15:04:05"))
+			secs := ceilDurationSeconds(retryAfter)
+			msg := formatLongWaitMessage("源站限流（HTTP 429）", secs, now, o.cooldownUntil, true)
 			return true, effCap, o.cooldownUntil, o.consecutiveWaves, &RateLimitError{
 				RetryAfter: retryAfter,
 				Until:      o.cooldownUntil,
@@ -298,12 +389,26 @@ func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 		nextCap = 1
 	}
 	o.cap = nextCap
+	if isOverflow {
+		o.cooldownOverflow = true
+	}
 	if candidateUntil.After(o.cooldownUntil) {
 		o.cooldownUntil = candidateUntil
 	}
+	if isOverflow || o.cooldownOverflow {
+		o.reason = formatOverflowMessage(429)
+		o.broadcastLocked()
+		return false, nextCap, time.Time{}, o.consecutiveWaves, &RateLimitError{
+			RetryAfter: MaxRepresentableRetryAfter,
+			Until:      time.Time{},
+			Overflow:   true,
+			Reason:     o.reason,
+			Message:    o.reason,
+		}
+	}
 	if tooLong {
-		secs := int(math.Ceil(retryAfter.Seconds()))
-		o.reason = fmt.Sprintf("源站限流（HTTP 429），要求等待 %d 秒，请于 %s 后重试", secs, o.cooldownUntil.Local().Format("15:04:05"))
+		secs := ceilDurationSeconds(retryAfter)
+		o.reason = formatLongWaitMessage("源站限流（HTTP 429）", secs, now, o.cooldownUntil, false)
 	} else if hasValidRetryAfter {
 		o.reason = fmt.Sprintf("源站限流（HTTP 429），已降并发至 %d 路", nextCap)
 	} else {
@@ -312,8 +417,8 @@ func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 	o.broadcastLocked()
 
 	if tooLong {
-		secs := int(math.Ceil(retryAfter.Seconds()))
-		msg := fmt.Sprintf("源站限流（HTTP 429），要求等待 %d 秒（超出自动等待上限 %d 秒），请于 %s 后重试", secs, int(MaxWaitableRetryAfter.Seconds()), o.cooldownUntil.Local().Format("15:04:05"))
+		secs := ceilDurationSeconds(retryAfter)
+		msg := formatLongWaitMessage("源站限流（HTTP 429）", secs, now, o.cooldownUntil, true)
 		return false, nextCap, o.cooldownUntil, o.consecutiveWaves, &RateLimitError{
 			RetryAfter: retryAfter,
 			Until:      o.cooldownUntil,
@@ -322,11 +427,17 @@ func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 		}
 	}
 	if o.consecutiveWaves > MaxConsecutive429Waves {
+		var msg string
+		if at := formatRetryAt(now, o.cooldownUntil); at != "" {
+			msg = fmt.Sprintf("源站持续限流（HTTP 429），已停止重试，请于 %s 后再试", at)
+		} else {
+			msg = "源站持续限流（HTTP 429），已停止重试，请稍后再试"
+		}
 		return false, nextCap, o.cooldownUntil, o.consecutiveWaves, &RateLimitError{
 			RetryAfter: waitDur,
 			Until:      o.cooldownUntil,
 			Reason:     o.reason,
-			Message:    fmt.Sprintf("源站持续限流（HTTP 429），已停止重试，请于 %s 后再试", o.cooldownUntil.Local().Format("15:04:05")),
+			Message:    msg,
 		}
 	}
 	return false, nextCap, o.cooldownUntil, o.consecutiveWaves, nil
@@ -336,9 +447,16 @@ func (o *OriginLimiter) Record429(reqEpoch uint64, callerMax int, retryAfter tim
 // monotonically so sibling tasks/tracks wait together without altering 429 adaptive caps.
 // Explicit Retry-After values exceeding MaxWaitableRetryAfter are recorded in full and fail fast.
 func (o *OriginLimiter) RecordCooldown(waitDur time.Duration, hasValidRetryAfter bool, statusCode int) (effectiveCap int, cooldownUntil time.Time, err error) {
-	if waitDur <= 0 {
+	return o.RecordCooldownWithOverflow(waitDur, hasValidRetryAfter, false, statusCode)
+}
+
+func (o *OriginLimiter) RecordCooldownWithOverflow(waitDur time.Duration, hasValidRetryAfter, retryAfterOverflow bool, statusCode int) (effectiveCap int, cooldownUntil time.Time, err error) {
+	if !retryAfterOverflow && waitDur <= 0 {
 		o.mu.Lock()
 		defer o.mu.Unlock()
+		if o.cooldownOverflow {
+			return o.cap, time.Time{}, nil
+		}
 		return o.cap, o.cooldownUntil, nil
 	}
 	now := ThrottleNow()
@@ -346,21 +464,49 @@ func (o *OriginLimiter) RecordCooldown(waitDur time.Duration, hasValidRetryAfter
 	defer o.mu.Unlock()
 	o.maybeResetIdleLocked(now)
 
+	if retryAfterOverflow {
+		o.cooldownOverflow = true
+		candidateUntil := now.Add(MaxRepresentableRetryAfter)
+		if candidateUntil.After(o.cooldownUntil) {
+			o.cooldownUntil = candidateUntil
+		}
+		o.reason = formatOverflowMessage(statusCode)
+		o.broadcastLocked()
+		return o.cap, time.Time{}, &RateLimitError{
+			RetryAfter: MaxRepresentableRetryAfter,
+			Until:      time.Time{},
+			Overflow:   true,
+			Reason:     o.reason,
+			Message:    o.reason,
+		}
+	}
+
 	candidateUntil := now.Add(waitDur)
 	if candidateUntil.After(o.cooldownUntil) {
 		o.cooldownUntil = candidateUntil
 	}
+	if o.cooldownOverflow {
+		o.reason = formatOverflowMessage(statusCode)
+		o.broadcastLocked()
+		return o.cap, time.Time{}, &RateLimitError{
+			RetryAfter: MaxRepresentableRetryAfter,
+			Until:      time.Time{},
+			Overflow:   true,
+			Reason:     o.reason,
+			Message:    o.reason,
+		}
+	}
 	tooLong := hasValidRetryAfter && waitDur > MaxWaitableRetryAfter
 	if tooLong {
-		secs := int(math.Ceil(waitDur.Seconds()))
-		o.reason = fmt.Sprintf("源站临时限流（HTTP %d），要求等待 %d 秒，请于 %s 后重试", statusCode, secs, o.cooldownUntil.Local().Format("15:04:05"))
+		secs := ceilDurationSeconds(waitDur)
+		o.reason = formatLongWaitMessage(fmt.Sprintf("源站临时限流（HTTP %d）", statusCode), secs, now, o.cooldownUntil, false)
 	} else if o.reason == "" {
 		o.reason = fmt.Sprintf("源站临时繁忙（HTTP %d），冷却等待中", statusCode)
 	}
 	o.broadcastLocked()
 	if tooLong {
-		secs := int(math.Ceil(waitDur.Seconds()))
-		msg := fmt.Sprintf("源站临时限流（HTTP %d），要求等待 %d 秒（超出自动等待上限 %d 秒），请于 %s 后重试", statusCode, secs, int(MaxWaitableRetryAfter.Seconds()), o.cooldownUntil.Local().Format("15:04:05"))
+		secs := ceilDurationSeconds(waitDur)
+		msg := formatLongWaitMessage(fmt.Sprintf("源站临时限流（HTTP %d）", statusCode), secs, now, o.cooldownUntil, true)
 		return o.cap, o.cooldownUntil, &RateLimitError{
 			RetryAfter: waitDur,
 			Until:      o.cooldownUntil,
@@ -389,7 +535,7 @@ func (o *OriginLimiter) Status(callerMax int) (effectiveCap int, reason string, 
 	defer o.mu.Unlock()
 	o.maybeResetIdleLocked(now)
 	effCap := o.effectiveCapLocked(callerMax)
-	if !o.cooldownUntil.IsZero() && now.Before(o.cooldownUntil) {
+	if !o.cooldownOverflow && !o.cooldownUntil.IsZero() && now.Before(o.cooldownUntil) {
 		cooldownUntil = o.cooldownUntil
 	}
 	return effCap, o.reason, cooldownUntil

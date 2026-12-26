@@ -96,7 +96,7 @@ func fetchBytes(ctx context.Context, client *bilibili.BiliClient, rawURL string,
 			if errors.As(err, &statusErr) && statusErr.Code == 429 {
 				rate429Attempts++
 				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
-				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, callerMax, statusErr.RetryAfter, statusErr.RetryAfterValid)
+				_, effCap, until, _, rerr := originLim.Record429WithOverflow(reqEpoch, callerMax, statusErr.RetryAfter, statusErr.RetryAfterValid, statusErr.RetryAfterOverflow)
 				release()
 				if opts.OnThrottle != nil {
 					_, reason, _ := originLim.Status(callerMax)
@@ -106,6 +106,23 @@ func fetchBytes(ctx context.Context, client *bilibili.BiliClient, rawURL string,
 					return nil, 429, rerr
 				}
 				lastErr = err
+				continue
+			}
+			if errors.As(err, &statusErr) && statusErr.Code == 503 && (statusErr.RetryAfter > 0 || statusErr.RetryAfterOverflow) {
+				_, until, cerr := originLim.RecordCooldownWithOverflow(statusErr.RetryAfter, statusErr.RetryAfterValid, statusErr.RetryAfterOverflow, statusErr.Code)
+				release()
+				if opts.OnThrottle != nil {
+					effCap, reason, _ := originLim.Status(callerMax)
+					opts.OnThrottle(until, effCap, reason)
+				}
+				if cerr != nil {
+					return nil, 503, cerr
+				}
+				lastErr = err
+				non429Attempts++
+				if non429Attempts >= 3 {
+					break
+				}
 				continue
 			}
 			release()
