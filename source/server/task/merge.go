@@ -120,7 +120,11 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 	}
 	tempPath := temporary.Name()
 	temporary.Close()
-	defer os.Remove(tempPath)
+	defer func() {
+		if tempPath != "" {
+			_ = os.Remove(tempPath)
+		}
+	}()
 	isMP4 := ext != ".mkv" && ext != ".flac"
 	var moovReserve int64
 	if isMP4 && !forceMP4FaststartForTest.Load() {

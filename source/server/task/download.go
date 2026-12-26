@@ -264,6 +264,15 @@ func (r *sizeLimitedReader) Read(p []byte) (int, error) {
 	if r.limit <= 0 {
 		return r.src.Read(p)
 	}
+	// Read at most 1 byte beyond the limit so we detect overflow without pulling excess data.
+	rem := r.limit - r.readBytes
+	if rem < 0 {
+		rem = 0
+	}
+	maxRead := rem + 1
+	if int64(len(p)) > maxRead {
+		p = p[:maxRead]
+	}
 	n, err := r.src.Read(p)
 	if n > 0 {
 		r.readBytes += int64(n)
@@ -272,6 +281,24 @@ func (r *sizeLimitedReader) Read(p []byte) (int, error) {
 		}
 	}
 	return n, err
+}
+
+// hasExtraByte probes at most 1 extra byte beyond a bounded LimitReader to detect
+// servers that send more bytes than their declared Content-Range length.
+func hasExtraByte(r io.Reader) bool {
+	if r == nil {
+		return false
+	}
+	var b [1]byte
+	for {
+		n, err := r.Read(b[:])
+		if n > 0 {
+			return true
+		}
+		if err != nil {
+			return false
+		}
+	}
 }
 
 func wrapStreamReader(ctx context.Context, body io.Reader, limiter *sharedRateLimiter, maxBytes int64) io.Reader {
@@ -297,12 +324,15 @@ func checkNoOverwrite(path string, enabled bool) error {
 	return nil
 }
 
-// idleResetter throttles time.Timer.Reset calls across concurrent workers.
+// idleResetter throttles time.Timer.Reset calls across concurrent workers and respects
+// legitimate rate-limit cooldown waits (clamped to maxWaitableRetryAfter).
 type idleResetter struct {
+	mu          sync.Mutex
 	timer       *time.Timer
 	timeout     time.Duration
 	minInterval int64
 	lastNanos   atomic.Int64
+	holdUntil   time.Time
 }
 
 func newIdleResetter(t *time.Timer, timeout time.Duration) *idleResetter {
@@ -325,14 +355,42 @@ func newIdleResetter(t *time.Timer, timeout time.Duration) *idleResetter {
 	return r
 }
 
+func (r *idleResetter) ExtendForCooldown(waitDur time.Duration) {
+	if r == nil || r.timer == nil || waitDur <= 0 {
+		return
+	}
+	if waitDur > maxWaitableRetryAfter {
+		waitDur = maxWaitableRetryAfter
+	}
+	now := time.Now()
+	target := now.Add(waitDur + r.timeout)
+	r.mu.Lock()
+	if target.After(r.holdUntil) {
+		r.holdUntil = target
+		r.timer.Reset(time.Until(target))
+	}
+	r.mu.Unlock()
+}
+
 func (r *idleResetter) Touch() {
 	if r == nil || r.timer == nil {
 		return
 	}
-	now := time.Now().UnixNano()
+	now := time.Now()
+	nowNano := now.UnixNano()
 	prev := r.lastNanos.Load()
-	if now-prev >= r.minInterval && r.lastNanos.CompareAndSwap(prev, now) {
-		r.timer.Reset(r.timeout)
+	if nowNano-prev >= r.minInterval && r.lastNanos.CompareAndSwap(prev, nowNano) {
+		target := now.Add(r.timeout)
+		r.mu.Lock()
+		if r.holdUntil.After(target) {
+			target = r.holdUntil
+		}
+		if d := time.Until(target); d > 0 {
+			r.timer.Reset(d)
+		} else {
+			r.timer.Reset(r.timeout)
+		}
+		r.mu.Unlock()
 	}
 }
 
@@ -455,7 +513,7 @@ func parseContentRange(header string) (start, end, total int64, ok bool) {
 	return s, e, t, true
 }
 
-func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, threads int, t *Task, media string, taskSem *util.Semaphore, gate *backoffGate, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, *originLimiter, uint64, func(), error) {
+func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int, threads int, t *Task, media string, taskSem *util.Semaphore, gate *backoffGate, idleGuard *idleResetter, fn func(rawURL string) (*http.Response, error)) (*http.Response, string, *originLimiter, uint64, func(), error) {
 	var lastErr error
 	targetURL := urls[attemptOffset%len(urls)]
 	non429Attempts := 0
@@ -466,6 +524,9 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 			return nil, "", nil, 0, nil, err
 		}
 		originLim, reqEpoch, release, perr := AcquireOriginPermits(ctx, targetURL, threads, taskSem, func(until time.Time, effCap int, reason string) {
+			if idleGuard != nil {
+				idleGuard.ExtendForCooldown(time.Until(until))
+			}
 			if t != nil {
 				t.setTrackThrottle(media, threads, effCap, reason, until)
 			}
@@ -489,6 +550,9 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 			// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
 			_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
 			release()
+			if idleGuard != nil {
+				idleGuard.ExtendForCooldown(time.Until(until))
+			}
 			if t != nil {
 				_, reason, _ := originLim.Status(threads)
 				if reason == "" {
@@ -517,6 +581,9 @@ func fetchWithMirrorRetry(ctx context.Context, urls []string, attemptOffset int,
 		delay := time.Duration(1<<(non429Attempts-1)) * 200 * time.Millisecond
 		if errors.As(err, &status) && status.RetryAfter > delay {
 			delay = status.RetryAfter
+		}
+		if idleGuard != nil {
+			idleGuard.ExtendForCooldown(delay)
 		}
 		if gate != nil {
 			gate.DelayFor(delay)
@@ -580,7 +647,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	limiter := newSharedRateLimiter(opts.MaxBytesPerSecond)
 
 	useRange := threads > 1
-	response, usedURL, _, _, probeRelease, err := fetchWithMirrorRetry(ctx, urls, 0, threads, t, media, opts.TaskConnSem, gate, func(u string) (*http.Response, error) {
+	response, usedURL, _, _, probeRelease, err := fetchWithMirrorRetry(ctx, urls, 0, threads, t, media, opts.TaskConnSem, gate, idleGuard, func(u string) (*http.Response, error) {
 		if useRange {
 			return client.StreamRangeGET(ctx, u, 0, probeChunkBytes-1)
 		}
@@ -625,7 +692,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	// this bounded probe and perform one atomic full GET.
 	if end+1 < total && (probeETag == "" || total < minConcurrentRangeFileBytes) {
 		releaseInitial()
-		fullResp, fullURL, _, _, fullRelease, ferr := fetchWithMirrorRetry(ctx, urls, 0, threads, t, media, opts.TaskConnSem, gate, func(u string) (*http.Response, error) {
+		fullResp, fullURL, _, _, fullRelease, ferr := fetchWithMirrorRetry(ctx, urls, 0, threads, t, media, opts.TaskConnSem, gate, idleGuard, func(u string) (*http.Response, error) {
 			return client.StreamGET(ctx, u)
 		})
 		if ferr != nil {
@@ -664,16 +731,23 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 	t.reportDownload(media, 0, total, 0, time.Now())
 
 	// Write the already-received probe chunk [0, end] directly at offset 0.
-	firstReader := wrapStreamReader(ctx, response.Body, limiter, 0)
+	// Strictly cap reads to expectedFirst so malformed oversized 206 bodies never write past the declared range.
+	expectedFirst := end - start + 1
+	firstReader := wrapStreamReader(ctx, io.LimitReader(response.Body, expectedFirst), limiter, 0)
 	firstChunkBytes, err := writeResponseAt(file, firstReader, 0, func(n int64) {
 		downloaded.Add(n)
 	}, idleGuard.Touch)
-	response.Body.Close()
-	probeRelease()
+	extraProbeByte := false
+	if err == nil && firstChunkBytes == expectedFirst {
+		extraProbeByte = hasExtraByte(response.Body)
+	}
+	releaseInitial()
 	if err != nil {
 		return err
 	}
-	expectedFirst := end - start + 1
+	if extraProbeByte {
+		return fmt.Errorf("下载首段超出声明范围（预期 %d 字节），已中止并发分段下载", expectedFirst)
+	}
 	if firstChunkBytes != expectedFirst {
 		return fmt.Errorf("下载首段不完整：收到 %d 字节，预期 %d 字节", firstChunkBytes, expectedFirst)
 	}
@@ -881,6 +955,9 @@ func downloadChunkWithRetry(
 				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
 				_, effCap, until, _, rerr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
 				release()
+				if idleGuard != nil {
+					idleGuard.ExtendForCooldown(time.Until(until))
+				}
 				retries.Add(1)
 				if t != nil {
 					_, reason, _ := originLim.Status(threads)
@@ -915,6 +992,9 @@ func downloadChunkWithRetry(
 			delay := time.Duration(1<<(non429Attempts-1)) * 200 * time.Millisecond
 			if errors.As(err, &status) && status.RetryAfter > delay {
 				delay = status.RetryAfter
+			}
+			if idleGuard != nil {
+				idleGuard.ExtendForCooldown(delay)
 			}
 			if errors.As(err, &status) && status.Code == http.StatusServiceUnavailable {
 				gate.DelayFor(delay)
@@ -968,11 +1048,18 @@ func downloadChunkWithRetry(
 		n, writeErr := writeResponseAt(file, reader, reqStart, func(delta int64) {
 			downloaded.Add(delta)
 		}, idleGuard.Touch)
+		extraChunkByte := false
+		if writeErr == nil && n == remaining {
+			extraChunkByte = hasExtraByte(resp.Body)
+		}
 		resp.Body.Close()
 		activeAfter := activeInFlight.Add(-1)
 		release()
 		if t != nil {
 			t.setTrackMeta(media, urlHost(targetURL), int(activeAfter), -1, -1, int(retries.Load()))
+		}
+		if extraChunkByte {
+			return fmt.Errorf("分段响应超出声明范围（预期 %d 字节），已中止并发分段下载", remaining)
 		}
 		writtenForChunk += n
 		if writeErr == nil && writtenForChunk == expected {
@@ -1117,13 +1204,20 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 		releaseInitial()
 	}
 	// Transparently resume dropped single-stream downloads ONLY with a strong ETag validator (If-Range).
-	// Separate 429 cooldown attempts from non-429 retry budget, with bounded backoff on transient failures.
+	// Safely continue valid short 206 Content-Range sub-ranges up to maxSubRangeHops without burning retry budget.
 	non429Retries := 0
 	rate429Retries := 0
+	subRangeHops := 0
+	continueSubRange := false
 	const max429Retries = maxConsecutive429Waves + 2
-	for err != nil && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && strongValidator != "" && totalExpected > 0 && written >= 0 && written < totalExpected && non429Retries < 3 && rate429Retries < max429Retries {
+	const maxSubRangeHops = 32
+	for (err != nil || continueSubRange) && !IsDiskFullError(err) && ctx.Err() == nil && acceptRanges && strongValidator != "" && totalExpected > 0 && written >= 0 && written < totalExpected && non429Retries < 3 && rate429Retries < max429Retries {
+		continueSubRange = false
 		t.setTrackMeta(media, host, 0, 0, 1, retries)
 		originLim, reqEpoch, release, perr := AcquireOriginPermits(ctx, usedURL, threads, opts.TaskConnSem, func(until time.Time, effCap int, reason string) {
+			if idleGuard != nil {
+				idleGuard.ExtendForCooldown(time.Until(until))
+			}
 			t.setTrackThrottle(media, threads, effCap, reason, until)
 		})
 		if perr != nil {
@@ -1146,6 +1240,9 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				// Commit cooldown and step-down BEFORE releasing permits so woken waiters cannot fire early.
 				_, effCap, until, _, terr := originLim.Record429(reqEpoch, threads, status.RetryAfter, status.RetryAfterValid)
 				release()
+				if idleGuard != nil {
+					idleGuard.ExtendForCooldown(time.Until(until))
+				}
 				t.setTrackMeta(media, host, 0, 0, 1, retries)
 				_, reason, _ := originLim.Status(threads)
 				t.setTrackThrottle(media, threads, effCap, reason, until)
@@ -1175,6 +1272,9 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 			if errors.As(rerr, &status) && status.RetryAfter > delay {
 				delay = status.RetryAfter
 			}
+			if idleGuard != nil {
+				idleGuard.ExtendForCooldown(delay)
+			}
 			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
@@ -1184,6 +1284,7 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 			}
 			continue
 		}
+		var expectedSub int64
 		if written == 0 {
 			if resumeResp.StatusCode != http.StatusOK {
 				resumeResp.Body.Close()
@@ -1198,13 +1299,14 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				err = errors.New("单流续传未返回 206 Partial Content")
 				break
 			}
-			crStart, _, crTotal, ok := parseContentRange(resumeResp.Header.Get("Content-Range"))
-			if !ok || crStart != written || (crTotal > 0 && crTotal != totalExpected) {
+			crStart, crEnd, crTotal, ok := parseContentRange(resumeResp.Header.Get("Content-Range"))
+			if !ok || crStart != written || crEnd < crStart || crTotal != totalExpected {
 				resumeResp.Body.Close()
 				release()
 				err = errors.New("单流续传 Content-Range 不匹配")
 				break
 			}
+			expectedSub = crEnd - crStart + 1
 		}
 		resumeETag := strongETag(resumeResp.Header)
 		if resumeResp.Header.Get("ETag") != "" && resumeETag != strongValidator {
@@ -1225,17 +1327,51 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 				break
 			}
 		}
-		resumeReader := wrapStreamReader(ctx, resumeResp.Body, limiter, remLimit)
+		srcBody := io.Reader(resumeResp.Body)
+		if expectedSub > 0 {
+			srcBody = io.LimitReader(resumeResp.Body, expectedSub)
+		}
+		resumeReader := wrapStreamReader(ctx, srcBody, limiter, remLimit)
 		more, cerr := copyStream(file, resumeReader, func(cur int64) {
 			report(baseWritten + cur)
 		})
+		extraSubByte := false
+		if expectedSub > 0 && cerr == nil && more == expectedSub {
+			extraSubByte = hasExtraByte(resumeResp.Body)
+		}
 		resumeResp.Body.Close()
 		release()
+		if extraSubByte {
+			err = fmt.Errorf("单流续传响应超出声明范围（预期 %d 字节）", expectedSub)
+			break
+		}
 		written += more
 		err = cerr
+		if cerr == nil && expectedSub > 0 && more == expectedSub && written < totalExpected {
+			subRangeHops++
+			if subRangeHops > maxSubRangeHops {
+				err = fmt.Errorf("单流续传连续返回过多子范围（超过 %d 次），已中止防止死循环", maxSubRangeHops)
+				break
+			}
+			continueSubRange = true
+			continue
+		}
 		if err != nil {
 			non429Retries++
 			retries++
+			if non429Retries < 3 && ctx.Err() == nil && !IsDiskFullError(err) {
+				delay := time.Duration(1<<(non429Retries-1)) * 200 * time.Millisecond
+				if idleGuard != nil {
+					idleGuard.ExtendForCooldown(delay)
+				}
+				timer := time.NewTimer(delay)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return ctx.Err()
+				case <-timer.C:
+				}
+			}
 		}
 	}
 	if err != nil {
