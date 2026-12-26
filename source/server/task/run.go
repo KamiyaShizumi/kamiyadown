@@ -3,6 +3,7 @@ package task
 import (
 	"kamiyadown/bilibili"
 	"kamiyadown/danmaku"
+	"kamiyadown/service"
 	"kamiyadown/util"
 	"context"
 	"database/sql"
@@ -127,14 +128,18 @@ func (t *Task) execute(db *sql.DB, client *bilibili.BiliClient) error {
 	if err != nil {
 		return err
 	}
+	workToken, _ := service.RegisterWorkDir(t.ID, workDir)
 	fragments := make([]string, len(media))
 	var danmakuASSPath string
 	cleanup := func() {
 		if workDir != "" {
 			if remErr := os.RemoveAll(workDir); remErr != nil && !os.IsNotExist(remErr) {
 				log.Printf("temporary workdir cleanup: %v", remErr)
+			} else {
+				service.UnregisterTempArtifact(workToken)
 			}
 			workDir = ""
+			workToken = ""
 		}
 	}
 	defer cleanup()

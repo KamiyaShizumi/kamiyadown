@@ -13,6 +13,8 @@ type RecoveryReport struct {
 	BootAt                string `json:"bootAt"`
 	LegacyLANCount        int    `json:"legacyLanCount"`
 	InterruptedLocalCount int    `json:"interruptedLocalCount"`
+	OrphanTempCount       int    `json:"orphanTempCount"`
+	OrphanTempBytes       int64  `json:"orphanTempBytes"`
 }
 
 var (
@@ -65,7 +67,17 @@ func BootTime() time.Time {
 
 func SetRecoveryReport(rep RecoveryReport) {
 	stateMu.Lock()
+	rep.OrphanTempCount = lastReport.OrphanTempCount
+	rep.OrphanTempBytes = lastReport.OrphanTempBytes
 	lastReport = rep
+	stateMu.Unlock()
+}
+
+// SetRecoveryOrphanSummary updates only the verified orphan temp counts on the active report.
+func SetRecoveryOrphanSummary(count int, bytes int64) {
+	stateMu.Lock()
+	lastReport.OrphanTempCount = count
+	lastReport.OrphanTempBytes = bytes
 	stateMu.Unlock()
 }
 
@@ -75,85 +87,96 @@ func GetRecoveryReport() RecoveryReport {
 	return lastReport
 }
 
-func taskHasColumn(db *sql.DB, col string) (bool, error) {
-	rows, err := db.Query(`PRAGMA table_info(task)`)
+func taskColumnsTx(tx *sql.Tx) (map[string]bool, error) {
+	rows, err := tx.Query(`PRAGMA table_info(task)`)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
 	defer rows.Close()
+	cols := make(map[string]bool)
 	for rows.Next() {
 		var id, notNull, pk int
 		var name, kind string
 		var dflt sql.NullString
 		if err := rows.Scan(&id, &name, &kind, &notNull, &dflt, &pk); err != nil {
-			return false, err
+			return nil, err
 		}
-		if name == col {
-			return true, rows.Err()
-		}
+		cols[name] = true
 	}
-	return false, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cols, nil
 }
 
 // RecoverPersistedTasks reconciles in-flight local tasks after a restart and safely freezes
-// any legacy LAN-delivery rows without deleting historical data/files or re-triggering LAN jobs.
-// Any database query or update failure is propagated instead of being silently treated as success.
+// any legacy LAN-delivery rows inside ONE atomic SQL transaction without deleting historical data/files.
+// Any schema inspection, UPDATE, RowsAffected, or COMMIT failure rolls back the entire transaction
+// and leaves the previous successful RecoveryReport intact.
 func RecoverPersistedTasks(db *sql.DB, now time.Time) (RecoveryReport, error) {
 	rep := RecoveryReport{BootAt: now.UTC().Format(time.RFC3339)}
 	if db == nil {
 		return rep, errors.New("recovery database is nil")
 	}
 
-	hasDeliveryMode, err := taskHasColumn(db, "delivery_mode")
+	tx, err := db.Begin()
 	if err != nil {
-		return rep, fmt.Errorf("检查任务表字段 delivery_mode 失败: %w", err)
+		return rep, fmt.Errorf("开启恢复事务失败: %w", err)
 	}
-	hasStageStatus, err := taskHasColumn(db, "stage_status")
+	defer func() { _ = tx.Rollback() }()
+
+	cols, err := taskColumnsTx(tx)
 	if err != nil {
-		return rep, fmt.Errorf("检查任务表字段 stage_status 失败: %w", err)
+		return rep, fmt.Errorf("检查任务表字段失败: %w", err)
 	}
-	hasErrorMessage, err := taskHasColumn(db, "error_message")
-	if err != nil {
-		return rep, fmt.Errorf("检查任务表字段 error_message 失败: %w", err)
-	}
+	hasDeliveryMode := cols["delivery_mode"]
+	hasStageStatus := cols["stage_status"]
+	hasErrorMessage := cols["error_message"]
 
 	// 1. Freeze any legacy in-flight or awaiting-claim LAN tasks without deleting rows or files.
 	if hasDeliveryMode && hasStageStatus && hasErrorMessage {
 		const legacyMsg = "该历史任务属于旧版局域网交付模式，当前版本已移除局域网功能；不会自动重新触发。如需保存请作为普通本机任务重新下载。"
-		res, execErr := db.Exec(
+		res, execErr := tx.Exec(
 			`UPDATE task SET status = 'error', stage_status = 'legacy_removed', error_message = ? WHERE delivery_mode IN ('staged', 'direct', 'lan') AND (status IN ('waiting', 'running') OR stage_status IN ('staging', 'awaiting_claim', 'streaming'))`,
 			legacyMsg,
 		)
 		if execErr != nil {
 			return rep, fmt.Errorf("恢复旧版局域网任务状态失败: %w", execErr)
 		}
-		if n, aerr := res.RowsAffected(); aerr == nil && n > 0 {
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return rep, fmt.Errorf("读取旧版局域网任务恢复行数失败: %w", aerr)
+		}
+		if n > 0 {
 			rep.LegacyLANCount = int(n)
 		}
 	}
 
 	// 2. Mark interrupted local tasks as retryable error.
+	var res sql.Result
+	var execErr error
 	if hasErrorMessage {
-		res, execErr := db.Exec(
+		res, execErr = tx.Exec(
 			`UPDATE task SET status = 'error', error_message = ? WHERE status IN ('waiting', 'running')`,
 			"程序重启或异常中断，可点击重试。",
 		)
-		if execErr != nil {
-			return rep, fmt.Errorf("恢复中断任务状态失败: %w", execErr)
-		}
-		if n, aerr := res.RowsAffected(); aerr == nil && n > 0 {
-			rep.InterruptedLocalCount = int(n)
-		}
 	} else {
-		res, execErr := db.Exec(`UPDATE task SET status = 'error' WHERE status IN ('waiting', 'running')`)
-		if execErr != nil {
-			return rep, fmt.Errorf("恢复中断任务状态失败: %w", execErr)
-		}
-		if n, aerr := res.RowsAffected(); aerr == nil && n > 0 {
-			rep.InterruptedLocalCount = int(n)
-		}
+		res, execErr = tx.Exec(`UPDATE task SET status = 'error' WHERE status IN ('waiting', 'running')`)
+	}
+	if execErr != nil {
+		return rep, fmt.Errorf("恢复中断任务状态失败: %w", execErr)
+	}
+	n, aerr := res.RowsAffected()
+	if aerr != nil {
+		return rep, fmt.Errorf("读取中断任务恢复行数失败: %w", aerr)
+	}
+	if n > 0 {
+		rep.InterruptedLocalCount = int(n)
 	}
 
+	if err := tx.Commit(); err != nil {
+		return rep, fmt.Errorf("提交恢复事务失败: %w", err)
+	}
 	SetRecoveryReport(rep)
 	return rep, nil
 }

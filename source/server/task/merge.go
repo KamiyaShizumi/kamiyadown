@@ -2,6 +2,7 @@ package task
 
 import (
 	"kamiyadown/danmaku"
+	"kamiyadown/service"
 	"kamiyadown/util"
 	"bufio"
 	"context"
@@ -121,9 +122,12 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 	}
 	tempPath := temporary.Name()
 	temporary.Close()
+	tempToken, _ := service.RegisterTempFile(t.ID, "merge_temp", tempPath)
 	defer func() {
 		if tempPath != "" {
-			_ = os.Remove(tempPath)
+			if rerr := os.Remove(tempPath); rerr == nil || os.IsNotExist(rerr) {
+				service.UnregisterTempArtifact(tempToken)
+			}
 		}
 	}()
 	isMP4 := ext != ".mkv" && ext != ".flac"
@@ -234,13 +238,16 @@ func (t *Task) MergeMediaWithDanmaku(output, danmakuASS string, inputs ...string
 		// Safe automatic fallback: if single-pass -moov_size failed (e.g. reservation too small)
 		// and caller did not cancel, retry once with standard -movflags +faststart.
 		if isMP4 && moovReserve > 0 && t.context().Err() == nil {
-			_ = os.Remove(tempPath)
+			if rerr := os.Remove(tempPath); rerr == nil || os.IsNotExist(rerr) {
+				service.UnregisterTempArtifact(tempToken)
+			}
 			fbTmp, ferr := os.CreateTemp(filepath.Dir(output), ".kamiyadown-merge-*"+filepath.Ext(output))
 			if ferr != nil {
 				return err
 			}
 			tempPath = fbTmp.Name()
 			fbTmp.Close()
+			tempToken, _ = service.RegisterTempFile(t.ID, "merge_temp", tempPath)
 			if err = runFFmpegMux(tempPath, 0); err != nil {
 				return err
 			}
@@ -310,11 +317,16 @@ func copyFileAtomicWithRenameInfo(srcPath, dstPath string) (os.FileInfo, error) 
 		return nil, err
 	}
 	tmpPath := tmp.Name()
+	sidecarToken, _ := service.RegisterTempFile(0, "sidecar_temp", tmpPath)
 	cleanup := true
 	defer func() {
 		tmp.Close()
 		if cleanup {
-			_ = os.Remove(tmpPath)
+			if rerr := os.Remove(tmpPath); rerr == nil || os.IsNotExist(rerr) {
+				service.UnregisterTempArtifact(sidecarToken)
+			}
+		} else {
+			service.UnregisterTempArtifact(sidecarToken)
 		}
 	}()
 

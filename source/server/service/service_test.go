@@ -1,4 +1,4 @@
-package service
+package service_test
 
 import (
 	"database/sql"
@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"kamiyadown/service"
 	"kamiyadown/task"
 	_ "modernc.org/sqlite"
 )
@@ -15,7 +16,7 @@ import (
 func TestRollingLoggerBoundsDiskUsage(t *testing.T) {
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "service.log")
-	rl, err := NewRollingLogger(logPath, 128, 2)
+	rl, err := service.NewRollingLogger(logPath, 128, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -113,7 +114,7 @@ func TestRecoverPersistedTasksLegacyLANDoubleMigrationIdempotent(t *testing.T) {
 	}
 
 	// First recovery pass.
-	rep1, err := RecoverPersistedTasks(db, time.Now().UTC())
+	rep1, err := service.RecoverPersistedTasks(db, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +123,7 @@ func TestRecoverPersistedTasksLegacyLANDoubleMigrationIdempotent(t *testing.T) {
 	}
 
 	// Second recovery pass must be idempotent (0 changes, all 4 rows preserved).
-	rep2, err := RecoverPersistedTasks(db, time.Now().UTC())
+	rep2, err := service.RecoverPersistedTasks(db, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -151,18 +152,18 @@ func TestRecoverPersistedTasksLegacyLANDoubleMigrationIdempotent(t *testing.T) {
 
 func TestFileLockMutualExclusion(t *testing.T) {
 	lockPath := filepath.Join(t.TempDir(), "service.mutex")
-	l1, ok, err := TryAcquireFileLock(lockPath)
+	l1, ok, err := service.TryAcquireFileLock(lockPath)
 	if err != nil || !ok || l1 == nil {
 		t.Fatalf("first lock acquire failed: ok=%v err=%v", ok, err)
 	}
-	l2, ok2, err2 := TryAcquireFileLock(lockPath)
+	l2, ok2, err2 := service.TryAcquireFileLock(lockPath)
 	if err2 != nil || ok2 || l2 != nil {
 		t.Fatalf("second lock must fail while held: ok=%v err=%v", ok2, err2)
 	}
 	if err := l1.Release(); err != nil {
 		t.Fatal(err)
 	}
-	l3, ok3, err3 := TryAcquireFileLock(lockPath)
+	l3, ok3, err3 := service.TryAcquireFileLock(lockPath)
 	if err3 != nil || !ok3 || l3 == nil {
 		t.Fatalf("lock after release failed: ok=%v err=%v", ok3, err3)
 	}

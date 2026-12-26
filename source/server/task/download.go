@@ -740,7 +740,7 @@ func DownloadMediaWithOptions(client *bilibili.BiliClient, rawURLs []string, t *
 		return streamSingleResponse(ctx, client, fullResp, fullURL, t, media, threads, idleGuard, limiter, opts, releaseFull)
 	}
 
-	file, err := os.CreateTemp(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
+	file, err := os.CreateTemp(filepath.Dir(fragment), strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
 	if err != nil {
 		return err
 	}
@@ -1252,7 +1252,7 @@ func streamSingleResponse(ctx context.Context, client *bilibili.BiliClient, resp
 	if opts.MaxFileBytes > 0 && totalExpected > opts.MaxFileBytes {
 		return fmt.Errorf("文件体积超过预算上限（%d > %d 字节）", totalExpected, opts.MaxFileBytes)
 	}
-	file, err := os.CreateTemp(t.Folder, strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
+	file, err := os.CreateTemp(filepath.Dir(fragment), strconv.FormatInt(t.ID, 10)+"."+media+".part-*")
 	if err != nil {
 		return err
 	}

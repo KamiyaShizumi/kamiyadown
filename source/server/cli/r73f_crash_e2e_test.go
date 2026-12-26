@@ -1,0 +1,520 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+package cli
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"kamiyadown/service"
+)
+
+func TestR73FStaleBackendLockSelfHeals(t *testing.T) {
+	t.Run("stale_lock_without_live_mutex_is_cleared", func(t *testing.T) {
+		dataDir := t.TempDir()
+		foreignSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = w.Write([]byte(`{"success":true,"data":{"ok":true,"app":"foreign-service"}}`))
+		}))
+		defer foreignSrv.Close()
+		host, portStr, ok := isLoopbackURL(foreignSrv.URL)
+		if !ok {
+			t.Fatal("foreign server must be loopback")
+		}
+		port, _ := strconv.Atoi(portStr)
+		lockPath := filepath.Join(dataDir, "backend.lock.json")
+		meta := fmt.Sprintf(`{"pid":999999,"host":%q,"port":%d,"app":"kamiyadown"}`, host, port)
+		if err := os.WriteFile(lockPath, []byte(meta), 0600); err != nil {
+			t.Fatal(err)
+		}
+		resolved := ResolveDefaultServerURL(dataDir)
+		if resolved == foreignSrv.URL {
+			t.Fatalf("ResolveDefaultServerURL trusted stale backend.lock.json pointing at foreign server %s", foreignSrv.URL)
+		}
+		if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
+			t.Fatalf("stale backend.lock.json was not cleaned up: %v", err)
+		}
+	})
+
+	t.Run("active_lock_with_live_mutex_is_preserved", func(t *testing.T) {
+		dataDir := t.TempDir()
+		fl, acquired, err := service.TryAcquireFileLock(filepath.Join(dataDir, "service.mutex"))
+		if err != nil || !acquired {
+			t.Fatalf("failed to hold service.mutex: acquired=%v err=%v", acquired, err)
+		}
+		defer fl.Release()
+		lockPath := filepath.Join(dataDir, "backend.lock.json")
+		if err := os.WriteFile(lockPath, []byte(`{"pid":1234,"host":"127.0.0.1","port":19876,"app":"kamiyadown"}`), 0600); err != nil {
+			t.Fatal(err)
+		}
+		resolved := ResolveDefaultServerURL(dataDir)
+		if resolved != "http://127.0.0.1:19876" {
+			t.Fatalf("expected active lock URL http://127.0.0.1:19876, got %s", resolved)
+		}
+		if _, err := os.Stat(lockPath); err != nil {
+			t.Fatalf("active backend.lock.json was erroneously removed: %v", err)
+		}
+	})
+}
+
+func fileSHA256Hex(path string) (string, int64, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", 0, err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), int64(len(data)), nil
+}
+
+func mustHTTPPostJSON(t *testing.T, url string, payload any) APIResponse {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Kamiya-CSRF", "1")
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+	if err != nil {
+		t.Fatalf("POST %s failed: %v", url, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var out APIResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("POST %s invalid JSON (%d): %s", url, resp.StatusCode, body)
+	}
+	return out
+}
+
+func mustHTTPGetJSON(t *testing.T, url string) APIResponse {
+	t.Helper()
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(url)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", url, err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	var out APIResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		t.Fatalf("GET %s invalid JSON (%d): %s", url, resp.StatusCode, body)
+	}
+	return out
+}
+
+func TestR73FRealChildProcessCrashAndRecovery_E2E(t *testing.T) {
+	if os.Getenv("KAMIYADOWN_R73F_CRASH_E2E") != "1" {
+		t.Skip("set KAMIYADOWN_R73F_CRASH_E2E=1 to run real child-process crash recovery E2E")
+	}
+	serverExe := os.Getenv("KAMIYADOWN_QA_EXE")
+	cliExe := os.Getenv("KAMIYADOWN_CLI_EXE")
+	ffmpegExe := os.Getenv("KAMIYADOWN_FFMPEG_EXE")
+	if serverExe == "" || cliExe == "" || ffmpegExe == "" {
+		t.Fatal("missing KAMIYADOWN_QA_EXE / KAMIYADOWN_CLI_EXE / KAMIYADOWN_FFMPEG_EXE")
+	}
+	absServerExe, err := filepath.Abs(serverExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpDir := t.TempDir()
+	dataDir := filepath.Join(tmpDir, "data")
+	dlDir := filepath.Join(tmpDir, "downloads")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dlDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build synthetic copyright-free video + silent audio MP4 (no protected music).
+	vPath := filepath.Join(tmpDir, "synth.mp4")
+	if out, err := exec.Command(ffmpegExe, "-y", "-hide_banner", "-loglevel", "error",
+		"-f", "lavfi", "-i", "color=c=navy:s=320x240:d=2:r=15",
+		"-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+		"-t", "2",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-c:a", "aac", "-shortest", "-movflags", "+faststart", vPath).CombinedOutput(); err != nil {
+		t.Fatalf("ffmpeg synth failed: %v %s", err, out)
+	}
+	videoBytes, err := os.ReadFile(vPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-populate unrelated user sentinels in download dir (including lookalike prefixes!).
+	sentinels := map[string][]byte{
+		"user-keep.mp4":                                      []byte("user-keep-mp4-sentinel"),
+		"1.video":                                            []byte("user-1-video-sentinel"),
+		filepath.Join(".kamiyadown-work-user-sentinel", "keep.txt"): []byte("user-work-lookalike-sentinel"),
+		".kamiyadown-merge-user-sentinel.mp4":                []byte("user-merge-lookalike-sentinel"),
+	}
+	for rel, data := range sentinels {
+		full := filepath.Join(dlDir, rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkSentinels := func(phase string) {
+		for rel, want := range sentinels {
+			got, rerr := os.ReadFile(filepath.Join(dlDir, rel))
+			if rerr != nil || !bytes.Equal(got, want) {
+				t.Fatalf("[%s] user sentinel %s damaged: err=%v got=%q", phase, rel, rerr, got)
+			}
+		}
+	}
+
+	// Controlled media mock server:
+	// - /fast.mp4: serves full synthetic MP4 immediately
+	// - /slow.mp4: flushes 160 KiB then blocks until client disconnects or releaseSlow closed
+	// - /slow-merge.mp4: serves valid synthetic MP4 slowly enough to catch merge start OR full stream for retry
+	var slowSent atomic.Bool
+	var releaseSlowMu sync.Mutex
+	releaseSlow := make(chan struct{})
+	resetSlow := func() {
+		slowSent.Store(false)
+		releaseSlowMu.Lock()
+		releaseSlow = make(chan struct{})
+		releaseSlowMu.Unlock()
+	}
+	getSlowCh := func() chan struct{} {
+		releaseSlowMu.Lock()
+		defer releaseSlowMu.Unlock()
+		return releaseSlow
+	}
+	var pauseSlow atomic.Bool
+	pauseSlow.Store(true)
+
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/fast.mp4":
+			w.Header().Set("Content-Length", strconv.Itoa(len(videoBytes)))
+			_, _ = w.Write(videoBytes)
+		case "/slow.mp4":
+			if !pauseSlow.Load() {
+				w.Header().Set("Content-Length", strconv.Itoa(len(videoBytes)))
+				_, _ = w.Write(videoBytes)
+				return
+			}
+			padded := make([]byte, 512*1024)
+			copy(padded, videoBytes)
+			w.Header().Set("Content-Length", strconv.Itoa(len(padded)))
+			w.WriteHeader(http.StatusOK)
+			fl, _ := w.(http.Flusher)
+			_, _ = w.Write(padded[:192*1024])
+			if fl != nil {
+				fl.Flush()
+			}
+			slowSent.Store(true)
+			ch := getSlowCh()
+			select {
+			case <-ch:
+				_, _ = w.Write(padded[192*1024:])
+			case <-r.Context().Done():
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer mockSrv.Close()
+
+	var childCmd *exec.Cmd
+	var childPort int
+	var childBase string
+	startServer := func() {
+		childPort = pickFreePort(t)
+		cmd := exec.Command(absServerExe, "--headless", "--host=127.0.0.1", "--port="+strconv.Itoa(childPort), "--data-dir="+dataDir)
+		cmd.Dir = filepath.Dir(absServerExe)
+		cmd.Env = append(os.Environ(),
+			"KAMIYADOWN_QA_BILI_UPSTREAM="+mockSrv.URL,
+			"KAMIYADOWN_FFMPEG="+ffmpegExe,
+		)
+		var buf bytes.Buffer
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start qa server: %v", err)
+		}
+		childCmd = cmd
+		childBase = fmt.Sprintf("http://127.0.0.1:%d", childPort)
+		ready := false
+		for i := 0; i < 60; i++ {
+			if resp, err := http.Get(childBase + "/api/health"); err == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode == 200 {
+					ready = true
+					break
+				}
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if !ready {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("qa server did not become ready on %s:\n%s", childBase, buf.String())
+		}
+	}
+	hardKillChild := func(label string) {
+		if childCmd == nil || childCmd.Process == nil {
+			t.Fatalf("[%s] no child process to kill", label)
+		}
+		if childCmd.Path != absServerExe {
+			t.Fatalf("[%s] refusing to kill mismatched executable %q != %q", label, childCmd.Path, absServerExe)
+		}
+		t.Logf("[%s] hard-killing verified child PID=%d exe=%s", label, childCmd.Process.Pid, childCmd.Path)
+		if err := childCmd.Process.Kill(); err != nil {
+			t.Fatalf("[%s] kill failed: %v", label, err)
+		}
+		_ = childCmd.Wait()
+		childCmd = nil
+	}
+	defer func() {
+		if childCmd != nil && childCmd.Process != nil && childCmd.Path == absServerExe {
+			_ = childCmd.Process.Kill()
+			_ = childCmd.Wait()
+		}
+	}()
+
+	type taskRow struct {
+		ID           int64  `json:"id"`
+		Bvid         string `json:"bvid"`
+		Title        string `json:"title"`
+		Status       string `json:"status"`
+		ErrorMessage string `json:"errorMessage"`
+		RetryOf      int64  `json:"retryOf"`
+	}
+	getTasks := func() []taskRow {
+		res := mustHTTPGetJSON(t, childBase+"/api/getTaskList?page=0&pageSize=100")
+		if !res.Success {
+			t.Fatalf("getTaskList failed: %s", res.Message)
+		}
+		var rows []taskRow
+		if err := json.Unmarshal(res.Data, &rows); err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+	findTask := func(id int64) (taskRow, bool) {
+		for _, r := range getTasks() {
+			if r.ID == id {
+				return r, true
+			}
+		}
+		return taskRow{}, false
+	}
+	makeTask := func(title, videoURL string, cid int) int64 {
+		res := mustHTTPPostJSON(t, childBase+"/api/createTask", []map[string]any{{
+			"bvid":         "BV1TEST12345",
+			"cid":          cid,
+			"format":       64,
+			"title":        title,
+			"owner":        "tester",
+			"cover":        "https://example.com/c.jpg",
+			"duration":     2,
+			"downloadType": "video",
+			"outputExt":    ".mp4",
+			"video":        videoURL,
+		}})
+		if !res.Success {
+			t.Fatalf("createTask %s failed: %s", title, res.Message)
+		}
+		var d struct {
+			TaskIDs []int64 `json:"taskIds"`
+		}
+		_ = json.Unmarshal(res.Data, &d)
+		if len(d.TaskIDs) != 1 || d.TaskIDs[0] <= 0 {
+			t.Fatalf("unexpected taskIds for %s: %s", title, res.Data)
+		}
+		return d.TaskIDs[0]
+	}
+
+	// Boot 1: configure isolated download folder & max_concurrent_downloads=1, complete Task #1.
+	startServer()
+	if res := mustHTTPPostJSON(t, childBase+"/api/saveFields", [][2]string{
+		{"download_folder", dlDir},
+		{"max_concurrent_downloads", "1"},
+		{"download_threads", "1"},
+	}); !res.Success {
+		t.Fatalf("saveFields failed: %s", res.Message)
+	}
+	task1ID := makeTask("r73f_completed_1", mockSrv.URL+"/fast.mp4", 1)
+	var task1Row taskRow
+	for i := 0; i < 80; i++ {
+		if row, ok := findTask(task1ID); ok && row.Status == "done" {
+			task1Row = row
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if task1Row.Status != "done" {
+		t.Fatalf("Task #1 did not complete: %+v", task1Row)
+	}
+	// Find Task #1's actual output file & hash.
+	var task1File, task1SHA string
+	entries, _ := os.ReadDir(dlDir)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "r73f_completed_1 ") && strings.HasSuffix(e.Name(), ".mp4") {
+			task1File = filepath.Join(dlDir, e.Name())
+			task1SHA, _, _ = fileSHA256Hex(task1File)
+			break
+		}
+	}
+	if task1File == "" || task1SHA == "" {
+		t.Fatalf("could not locate Task #1 output file in %s", dlDir)
+	}
+	t.Logf("Task #1 completed: id=%d file=%s sha256=%s", task1ID, filepath.Base(task1File), task1SHA[:12])
+
+	// Crash Scenario 1: Task #2 running mid-download (partial bytes on disk) + Task #3 queued waiting.
+	resetSlow()
+	task2ID := makeTask("r73f_mid_dl_2", mockSrv.URL+"/slow.mp4", 2)
+	task3ID := makeTask("r73f_waiting_3", mockSrv.URL+"/fast.mp4", 3)
+	for i := 0; i < 60 && !slowSent.Load(); i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !slowSent.Load() {
+		t.Fatal("Task #2 never received partial slow stream")
+	}
+	time.Sleep(200 * time.Millisecond) // allow write flush into workDir
+	hardKillChild("crash1-mid-download-and-waiting")
+
+	// Count orphan .kamiyadown-work-* dirs left by hard crash.
+	var orphanWorks []string
+	postCrashEntries, _ := os.ReadDir(dlDir)
+	for _, e := range postCrashEntries {
+		if strings.HasPrefix(e.Name(), ".kamiyadown-work-") && !strings.Contains(e.Name(), "user-sentinel") {
+			orphanWorks = append(orphanWorks, e.Name())
+		}
+	}
+	t.Logf("After crash1 orphan work dirs (excluding user sentinel): %v", orphanWorks)
+	checkSentinels("after-crash1")
+
+	// Restart same isolated data-dir!
+	pauseSlow.Store(false)
+	startServer()
+	r1, _ := findTask(task1ID)
+	r2, _ := findTask(task2ID)
+	r3, _ := findTask(task3ID)
+	if r1.Status != "done" || r2.Status != "error" || r3.Status != "error" {
+		t.Fatalf("unexpected recovery statuses after crash1: t1=%s t2=%s t3=%s", r1.Status, r2.Status, r3.Status)
+	}
+	shaAfter, _, _ := fileSHA256Hex(task1File)
+	if shaAfter != task1SHA {
+		t.Fatalf("Task #1 output hash changed after crash recovery: %s != %s", shaAfter, task1SHA)
+	}
+	checkSentinels("after-restart1")
+
+	// If explicit orphan cleanup endpoint is present (R73-F), verify default-preserve + explicit cleanup!
+	hRes := mustHTTPGetJSON(t, childBase+"/api/health")
+	var hData struct {
+		Recovery struct {
+			InterruptedLocalCount int   `json:"interruptedLocalCount"`
+			OrphanTempCount       int   `json:"orphanTempCount"`
+			OrphanTempBytes       int64 `json:"orphanTempBytes"`
+		} `json:"recovery"`
+	}
+	_ = json.Unmarshal(hRes.Data, &hData)
+	t.Logf("Restart1 recovery report: interruptedLocal=%d orphanCount=%d orphanBytes=%d",
+		hData.Recovery.InterruptedLocalCount, hData.Recovery.OrphanTempCount, hData.Recovery.OrphanTempBytes)
+	if os.Getenv("KAMIYADOWN_R73F_EXPECT_LEDGER") == "1" {
+		if hData.Recovery.OrphanTempCount == 0 || hData.Recovery.OrphanTempBytes == 0 {
+			t.Fatalf("expected non-zero verified orphan temp count/bytes in health report: %+v", hData.Recovery)
+		}
+		// Default-preserve: orphan work dirs must STILL exist before explicit cleanup.
+		if len(orphanWorks) == 0 {
+			t.Fatal("expected crashed work dir to exist prior to explicit cleanup")
+		}
+		for _, ow := range orphanWorks {
+			if _, serr := os.Stat(filepath.Join(dlDir, ow)); serr != nil {
+				t.Fatalf("orphan %s was auto-deleted instead of default-preserved: %v", ow, serr)
+			}
+		}
+		cleanRes := mustHTTPPostJSON(t, childBase+"/api/cleanupOrphanTemps", map[string]any{})
+		if !cleanRes.Success {
+			t.Fatalf("cleanupOrphanTemps failed: %s", cleanRes.Message)
+		}
+		var cleanData struct {
+			RemovedCount   int   `json:"removedCount"`
+			RemovedBytes   int64 `json:"removedBytes"`
+			SkippedCount   int   `json:"skippedCount"`
+			RemainingCount int   `json:"remainingCount"`
+		}
+		_ = json.Unmarshal(cleanRes.Data, &cleanData)
+		t.Logf("Explicit orphan cleanup: %+v", cleanData)
+		if cleanData.RemovedCount == 0 || cleanData.RemainingCount != 0 {
+			t.Fatalf("unexpected cleanup result: %+v", cleanData)
+		}
+		checkSentinels("after-explicit-orphan-cleanup")
+		shaStill, _, _ := fileSHA256Hex(task1File)
+		if shaStill != task1SHA {
+			t.Fatalf("Task #1 output altered by orphan cleanup")
+		}
+	}
+
+	// Retry Task #2 and confirm it finishes cleanly with zero duplicate outputs.
+	retryRes := mustHTTPPostJSON(t, childBase+"/api/createTask", []map[string]any{{
+		"retryOf":      task2ID,
+		"bvid":         "BV1TEST12345",
+		"cid":          2,
+		"format":       64,
+		"title":        "r73f_mid_dl_2",
+		"owner":        "tester",
+		"cover":        "https://example.com/c.jpg",
+		"duration":     2,
+		"downloadType": "video",
+		"outputExt":    ".mp4",
+		"video":        mockSrv.URL + "/fast.mp4",
+	}})
+	if !retryRes.Success {
+		t.Fatalf("retry Task #2 failed: %s", retryRes.Message)
+	}
+	var retryData struct {
+		TaskIDs []int64 `json:"taskIds"`
+	}
+	_ = json.Unmarshal(retryDataBytes(retryRes.Data), &retryData)
+	retry2ID := retryData.TaskIDs[0]
+	var retry2Done bool
+	for i := 0; i < 80; i++ {
+		if row, ok := findTask(retry2ID); ok && row.Status == "done" {
+			retry2Done = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !retry2Done {
+		t.Fatalf("retried Task #2 (id=%d) did not reach done", retry2ID)
+	}
+
+	// Clean shutdown via kdown server stop --yes and confirm backend.lock.json removed.
+	_, out, errS, code := runCLIExe(t, cliExe, "", "--data-dir", dataDir, "server", "stop", "--yes")
+	if code != 0 {
+		t.Fatalf("kdown server stop --yes failed: code=%d out=%s err=%s", code, out, errS)
+	}
+	_ = childCmd.Wait()
+	childCmd = nil
+	if _, serr := os.Stat(filepath.Join(dataDir, "backend.lock.json")); !os.IsNotExist(serr) {
+		t.Fatalf("backend.lock.json remained after graceful stop: %v", serr)
+	}
+	checkSentinels("final")
+}
+
+func retryDataBytes(raw json.RawMessage) []byte { return raw }

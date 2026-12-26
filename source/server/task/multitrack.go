@@ -10,6 +10,7 @@ import (
 	"io"
 	"kamiyadown/bilibili"
 	"kamiyadown/danmaku"
+	"kamiyadown/service"
 	"kamiyadown/util"
 	"log"
 	"os"
@@ -305,12 +306,16 @@ func (t *Task) executeMultiTrack(db *sql.DB, client *bilibili.BiliClient) error 
 	if err != nil {
 		return err
 	}
+	workToken, _ := service.RegisterWorkDir(t.ID, workDir)
 	cleanup := func() {
 		if workDir != "" {
 			if remErr := os.RemoveAll(workDir); remErr != nil && !os.IsNotExist(remErr) {
 				log.Printf("multitrack workdir cleanup: %v", remErr)
+			} else {
+				service.UnregisterTempArtifact(workToken)
 			}
 			workDir = ""
+			workToken = ""
 		}
 	}
 	defer cleanup()
@@ -462,7 +467,12 @@ func (t *Task) MergeMultiTrackMKV(output string, videos, audios, subtitles []dow
 	}
 	tempPath := temporary.Name()
 	temporary.Close()
-	defer os.Remove(tempPath)
+	tempToken, _ := service.RegisterTempFile(t.ID, "merge_temp", tempPath)
+	defer func() {
+		if err := os.Remove(tempPath); err == nil || os.IsNotExist(err) {
+			service.UnregisterTempArtifact(tempToken)
+		}
+	}()
 
 	args := []string{"-nostdin", "-hide_banner", "-loglevel", "error", "-nostats", "-y"}
 	inIdx := 0

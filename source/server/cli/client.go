@@ -97,18 +97,28 @@ func ResolveDefaultServerURL(dataDir string) string {
 	if effectiveDir != "" {
 		lockPath := filepath.Join(effectiveDir, "backend.lock.json")
 		if raw, err := os.ReadFile(lockPath); err == nil {
-			var meta struct {
-				Host string `json:"host"`
-				Port int    `json:"port"`
-			}
-			if json.Unmarshal(raw, &meta) == nil && meta.Port > 0 && meta.Port <= 65535 {
-				h := strings.Trim(strings.TrimSpace(meta.Host), "[]")
-				if h == "" {
-					h = "127.0.0.1"
+			// Only trust backend.lock.json when a live backend actually holds service.mutex.
+			// If we can acquire service.mutex non-blockingly, the prior process crashed hard
+			// and backend.lock.json is provably stale; remove it safely while holding the mutex.
+			mutexPath := filepath.Join(effectiveDir, "service.mutex")
+			fl, acquired, lerr := service.TryAcquireFileLock(mutexPath)
+			if lerr == nil && acquired {
+				_ = os.Remove(lockPath)
+				_ = fl.Release()
+			} else {
+				var meta struct {
+					Host string `json:"host"`
+					Port int    `json:"port"`
 				}
-				candidate := "http://" + net.JoinHostPort(h, fmt.Sprintf("%d", meta.Port))
-				if _, _, ok := isLoopbackURL(candidate); ok {
-					return candidate
+				if json.Unmarshal(raw, &meta) == nil && meta.Port > 0 && meta.Port <= 65535 {
+					h := strings.Trim(strings.TrimSpace(meta.Host), "[]")
+					if h == "" {
+						h = "127.0.0.1"
+					}
+					candidate := "http://" + net.JoinHostPort(h, fmt.Sprintf("%d", meta.Port))
+					if _, _, ok := isLoopbackURL(candidate); ok {
+						return candidate
+					}
 				}
 			}
 		}
