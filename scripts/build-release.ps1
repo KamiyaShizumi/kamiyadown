@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [switch]$SkipChecks,
     [string]$Version = '',
@@ -40,6 +40,7 @@ if ($FFmpegPath -or $FFmpegNoticesDir) {
     throw 'Public build uses external user-supplied FFmpeg only; binary bundling is disabled.'
 }
 
+& (Join-Path $PSScriptRoot 'build-windows-icon.ps1')
 $versionTag = "v$Version"
 if ($OutDir) {
     $releaseDir = [IO.Path]::GetFullPath($OutDir)
@@ -104,6 +105,9 @@ try {
             $env:GOARCH = $t.arch
             & $go build -buildvcs=false -mod=readonly -trimpath -ldflags $t.ldflags -o (Join-Path $buildDir $t.name) $t.pkg
             if ($LASTEXITCODE -ne 0) { throw "Build failed: $($t.name)" }
+            if ($t.os -eq 'windows') {
+                & (Join-Path $PSScriptRoot 'assert-windows-version.ps1') -Path (Join-Path $buildDir $t.name) -Version $Version -OriginalFilename $t.name
+            }
         }
     } finally { Pop-Location }
 
@@ -160,6 +164,7 @@ try {
         }
         & $go build -buildvcs=false -mod=readonly -trimpath -ldflags '-s -w -H windowsgui' -o $winSetupOut .
         if ($LASTEXITCODE -ne 0) { throw 'Windows Setup build failed' }
+        & (Join-Path $PSScriptRoot 'assert-windows-version.ps1') -Path $winSetupOut -Version $Version -OriginalFilename 'kamiyadown-setup.exe'
     } finally { Pop-Location }
     & python (Join-Path $PSScriptRoot 'verify-third-party.py') --go $go --binary $winSetupOut
     if ($LASTEXITCODE -ne 0) { throw 'Windows Setup third-party verification failed.' }

@@ -1,6 +1,22 @@
-﻿{
-    "icon_sha256":  "2ddc1def71abb1589846280ec3cd885dd211ef5a684ee7c0f647c91617279006",
-    "source_sha256":  "2d2bc88fb1625874795cbb9cdd114247c5eae73e7899d575a4003a46af17a267",
-    "object_sha256":  "039c99e98e5ac947ab2643d01d321838817f2ec6d46af78b118e3deb36bc52bc",
-    "architecture":  "windows/amd64"
+{
+  "architecture": "windows/amd64",
+  "version": "2.4.0",
+  "icon_sha256": "2ddc1def71abb1589846280ec3cd885dd211ef5a684ee7c0f647c91617279006",
+  "targets": {
+    "source/server": {
+      "file": "kamiyadown.exe",
+      "rc_lf_sha256": "b1e663e7c02b744afdf1cfc6e1a5c29c9529e3df8df979e96e72935d415b1521",
+      "object_sha256": "184d0feed4a31202f26a3e5cdf0b57f7d38b6964fa936119b3acf7b302b1abc4"
+    },
+    "source/server/cmd/kdown": {
+      "file": "kdown.exe",
+      "rc_lf_sha256": "c11f80ca24dbb22b80c4ab19e098e08f15d781d7b635a5a755efc1651f761a47",
+      "object_sha256": "c180561967e2855c4e73df08db7a19211289b1b66e425ad301266014b1976616"
+    },
+    "source/installer/windows": {
+      "file": "kamiyadown-setup.exe",
+      "rc_lf_sha256": "6eff13505dec06c56d79e2a16aab8cc05b6e4fdbe17e1665ce6fc76602268675",
+      "object_sha256": "bb111358e1e1fa958ad9096173b7a3586630759badb79d9bd22bbab097b26714"
+    }
+  }
 }
