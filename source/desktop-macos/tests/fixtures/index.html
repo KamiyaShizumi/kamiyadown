@@ -1,0 +1,13 @@
+<!doctype html><meta charset="utf-8"><title>窗口内操作回归夹具</title>
+<h1>本地合成夹具</h1><p>无登录、无外部资源。所有操作由验收人主动触发。</p>
+<a href="second.html" target="_blank">本地新窗口链接应在主窗口打开</a><br>
+<a href="fixture.ass" download="fixture.ass">保存 ASS</a><br>
+<button id="blob">保存本地生成的文件</button><br>
+<input aria-label="合成文本" value="fixture"><br><input type="file" multiple aria-label="选择合成文件"><br>
+<button id="popup">打开应用内空白辅助窗口</button>
+<button onclick="alert('本地提示')">提示</button><button onclick="document.querySelector('output').textContent=confirm('本地确认')">确认</button><button onclick="document.querySelector('output').textContent=prompt('输入合成文字','fixture')">输入</button>
+<a href="http://127.0.0.1:1/">应拒绝其他本机服务</a><output></output>
+<script>
+blob.onclick=()=>{const u=URL.createObjectURL(new Blob(['LOCAL FIXTURE'],{type:'text/plain'}));const a=document.createElement('a');a.href=u;a.download='local.txt';a.click();setTimeout(()=>URL.revokeObjectURL(u),30000)};
+popup.onclick=()=>{const w=window.open('about:blank');if(w){const page=new URL('second.html',location.href).href;const ass=new URL('fixture.ass',location.href).href;w.document.write(`<h1>辅助窗口</h1><a href="${page}">返回主窗口</a><br><a href="${ass}" download="fixture.ass">保存 ASS</a><br><input aria-label="合成文本" value="aux fixture"><input type="file" multiple><button onclick="alert('合成提示')">提示</button><button onclick="confirm('合成确认')">确认</button><button onclick="prompt('合成输入','fixture')">输入</button><button onclick="window.close()">关闭此窗口</button>`);w.document.close()}};
+</script>

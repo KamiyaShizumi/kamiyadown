@@ -25,6 +25,7 @@ func darwinAdapter() (LaunchAgentAdapter, error) {
 		return LaunchAgentAdapter{}, err
 	}
 	opts := GetLaunchOptions()
+	if os.Getenv("KAMIYADOWN_DESKTOP_LAUNCHER") != "" { opts.Headless = false; opts.Port = 0 }
 	return LaunchAgentAdapter{
 		PlistPath: filepath.Join(home, "Library", "LaunchAgents", DefaultMacLaunchAgentLabel+".plist"),
 		Label:     DefaultMacLaunchAgentLabel,
@@ -37,6 +38,7 @@ func darwinAdapter() (LaunchAgentAdapter, error) {
 
 func Get() (Status, error) {
 	executable, err := os.Executable()
+	if launcher := os.Getenv("KAMIYADOWN_DESKTOP_LAUNCHER"); launcher != "" { executable = launcher }
 	if err != nil {
 		return Status{Supported: true, Scope: "user-login", Mechanism: "macOS LaunchAgent (~/Library/LaunchAgents)", ScopeNote: MacUserLoginScopeNote}, err
 	}
@@ -49,6 +51,7 @@ func Get() (Status, error) {
 
 func Set(enabled bool) (Status, error) {
 	executable, err := os.Executable()
+	if launcher := os.Getenv("KAMIYADOWN_DESKTOP_LAUNCHER"); launcher != "" { executable = launcher }
 	if err != nil {
 		return Status{}, err
 	}

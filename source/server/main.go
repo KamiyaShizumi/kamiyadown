@@ -45,6 +45,7 @@ const (
 
 var host = flag.String("host", HTTP_HOST, "本机服务监听地址，仅允许回环地址（127.0.0.1 / ::1 / localhost）")
 var background = flag.Bool("background", false, "在后台启动，不打开浏览器")
+var desktopParent = flag.Bool("desktop-parent", false, "由内嵌桌面窗口拥有，通过标准输入关闭时退出")
 var headless = flag.Bool("headless", false, "不显示托盘，用于后台托管或本地验证")
 var managedLocal = flag.Bool("managed-local", false, "由 CLI 按需拉起的受管本机回环后端")
 var idleTimeout = flag.Duration("idle-timeout", 0, "受管本机后端空闲自动退出时间（0 表示不自动退出）")
@@ -223,6 +224,7 @@ func main() {
 
 func run() int {
 	flag.Parse()
+	if *desktopParent { *headless = true; *background = true; *host = "127.0.0.1" }
 	if !isLoopbackHost(*host) {
 		log.Fatalf("拒绝监听非回环地址 %q：kamiyadown %s 仅支持本机回环（127.0.0.1 / ::1 / localhost）", *host, VERSION)
 	}
@@ -268,6 +270,7 @@ func run() int {
 	if perr != nil {
 		log.Printf("服务端口配置警告：%v", perr)
 	}
+	if *desktopParent { effPort = 0; shouldPersistPort = false; perr = nil }
 	activePort = effPort
 
 	inheritedDataDir := ""
@@ -403,11 +406,14 @@ func run() int {
 				}
 			}()
 		}
+		parentClosed := make(chan struct{})
+		if *desktopParent { go func() { _, _ = io.Copy(io.Discard, os.Stdin); close(parentClosed) }() }
 		sig := make(chan os.Signal, 1)
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		select {
 		case <-sig:
 		case <-idleExit:
+		case <-parentClosed:
 		}
 		close(done)
 		router.StopApplication()
