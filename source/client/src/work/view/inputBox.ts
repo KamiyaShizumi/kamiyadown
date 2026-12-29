@@ -4,9 +4,25 @@ import van from 'vanjs-core'
 import { checkURL, handleB23, handleSeasonsArchivesList, start } from '../mixin'
 import { WorkRoute } from '..'
 import { Icon } from '../../icons'
+import { nativeNavigationIPC, desktopDestinations } from '../../desktopNavigation'
+import { desktopLinkDropHandlers } from '../../desktopLinkDrop'
+import { navigateAndFocus, nowHash } from '../../router'
+import { confirmAction, notify } from '../../view'
 
 const { button, div, form, input, label, p, span } = van.tags
 export default (route: WorkRoute) => {
+    const nativeDrop = !!nativeNavigationIPC()
+    const destination = desktopDestinations.newDownload
+    const dropHandlers = desktopLinkDropHandlers({
+        available: () => nativeDrop,
+        active: () => nowHash().split('/')[0] === destination.route && !!document.getElementById('video-url')?.getClientRects().length,
+        busy: () => route.btnLoading.val || route.initLoading.val,
+        value: () => route.urlValue.val,
+        commit: link => { route.urlValue.val = link; route.urlError.val = ''; route.urlInvalid.val = false },
+        confirm: () => confirmAction('替换视频链接？', '输入框已有内容，是否替换为拖入的链接？', '替换链接'),
+        focus: () => navigateAndFocus(destination.route, destination.focus),
+        notify,
+    })
     const parse = async (event: SubmitEvent) => {
         event.preventDefault()
         if (route.btnLoading.val) return
@@ -42,8 +58,9 @@ export default (route: WorkRoute) => {
         div({ class: 'parse-input-row' },
             div({ class: 'parse-input-wrap' }, Icon('link'),
                 input({ id: 'video-url', type: 'text', class: () => `form-control ${route.urlInvalid.val ? 'is-invalid' : ''}`,
-                    placeholder: '粘贴视频链接、分享文本，或输入 BV / EP / SS 号', value: route.urlValue, autocomplete: 'off', spellcheck: false,
+                    placeholder: nativeDrop ? '粘贴或拖入视频链接，或输入 BV / EP / SS 号' : '粘贴视频链接、分享文本，或输入 BV / EP / SS 号', value: route.urlValue, autocomplete: 'off', spellcheck: false,
                     disabled: route.btnLoading, 'aria-describedby': 'url-help url-error', 'aria-invalid': () => String(route.urlInvalid.val),
+                    ...dropHandlers,
                     oninput: event => { route.urlValue.val = event.target.value; route.urlError.val = ''; route.urlInvalid.val = false },
                 }),
                 button({ type: 'button', class: 'input-clear-btn', 'aria-label': '清空链接输入', title: '清空',
