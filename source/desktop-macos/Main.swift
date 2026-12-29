@@ -70,6 +70,30 @@ struct DesktopNavigationPolicy {
         ready && !busy && !closing && !loading && !error && !sheet && ownsMain && ownsURL && ownsKey && active
     }
 }
+final class DesktopNavigationLifecycle {
+    var ready = false
+    var busy = false
+    func provisional() { busy = false }
+    func committed() { ready = false; busy = false }
+}
+enum AppearanceStore {
+    static func valid(_ value: String) -> Bool { ["system", "light", "dark"].contains(value) }
+    static func read(_ directory: URL) -> String {
+        let file = directory.appendingPathComponent("appearance.txt")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: file.path),
+              attrs[.type] as? FileAttributeType == .typeRegular, let size = attrs[.size] as? NSNumber, size.intValue <= 16,
+              let value = try? String(contentsOf: file, encoding: .utf8), valid(value) else { return "system" }
+        return value
+    }
+    static func write(_ value: String, directory: URL) throws {
+        let file = directory.appendingPathComponent("appearance.txt")
+        guard valid(value) else { throw NSError(domain: "Appearance", code: 1) }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: file.path), attrs[.type] as? FileAttributeType != .typeRegular {
+            throw NSError(domain: "Appearance", code: 2)
+        }
+        try value.write(to: file, atomically: true, encoding: .utf8)
+    }
+}
 // END DESKTOP POLICY
 // The content controller retains this proxy, never the application delegate.
 private final class DirectoryPickerHandler: NSObject, WKScriptMessageHandlerWithReply {
@@ -88,6 +112,14 @@ private final class DesktopNavigationHandler: NSObject, WKScriptMessageHandlerWi
         owner.navigationDidBecomeReady(message, reply: replyHandler)
     }
 }
+private final class AppearanceHandler: NSObject, WKScriptMessageHandlerWithReply {
+    weak var owner: Desktop?
+    init(_ owner: Desktop) { self.owner = owner }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let owner = owner else { replyHandler(["status": "unavailable"], nil); return }
+        owner.saveAppearance(message, reply: replyHandler)
+    }
+}
 // macOS 13+, Swift 5 language mode. Bounded directory/navigation IPC; no browser subprocess.
 final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSWindowDelegate, NSMenuItemValidation {
     private var window: NSWindow!
@@ -99,6 +131,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     private var closing = false
     private var errorVisible = false
     private var started = Date()
+    private var healthProbeInFlight = false
     private let healthSession = URLSession(configuration: .ephemeral)
     private var origin: URL?
     private var downloads: [ObjectIdentifier: WKDownload] = [:]
@@ -110,8 +143,9 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     private let directoryGate = DirectoryPickerGate()
     private var directoryPanel: NSOpenPanel?
     private var directoryDocument = 0
-    private var navigationReady = false
-    private var navigationBusy = false
+    private let navigationLifecycle = DesktopNavigationLifecycle()
+    private var navigationReady: Bool { get { navigationLifecycle.ready } set { navigationLifecycle.ready = newValue } }
+    private var navigationBusy: Bool { get { navigationLifecycle.busy } set { navigationLifecycle.busy = newValue } }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu(); let item = NSMenuItem(); menu.addItem(item)
         let appMenu = NSMenu()
@@ -160,7 +194,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
         }
     }
     private func start() {
-        errorVisible = false; generation += 1; let version = generation; origin = nil; showStatus("正在启动 KamiyaDown…"); started = Date()
+        errorVisible = false; generation += 1; let version = generation; origin = nil; healthProbeInFlight = false; showStatus("正在启动 KamiyaDown…"); started = Date()
         do {
             try FileManager.default.createDirectory(at: data, withIntermediateDirectories: true)
             let process = Process(); let pipe = Pipe(); input = pipe
@@ -182,13 +216,16 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     private func poll(_ version: Int) {
         guard version == generation, let process = child, process.isRunning else { return }
         if Date().timeIntervalSince(started) > 20 { fail("本地服务启动超时，请重试。日志：\(data.path)/desktop-launch.log"); return }
+        guard !healthProbeInFlight else { return }
         guard let raw = try? Data(contentsOf: data.appendingPathComponent("backend.lock.json")),
               let meta = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
               (meta["pid"] as? NSNumber)?.int32Value == process.processIdentifier,
               meta["host"] as? String == "127.0.0.1", let port = meta["port"] as? Int, (1...65535).contains(port),
               let url = URL(string: "http://127.0.0.1:\(port)") else { return }
         var req = URLRequest(url: url.appendingPathComponent("api/health")); req.timeoutInterval = 1
+        healthProbeInFlight = true
         healthSession.dataTask(with: req) { bytes, response, _ in
+            defer { DispatchQueue.main.async { if version == self.generation { self.healthProbeInFlight = false } } }
             guard let bytes = bytes, (response as? HTTPURLResponse)?.statusCode == 200,
                   let json = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any], json["success"] as? Bool == true,
                   let health = json["data"] as? [String: Any], health["app"] as? String == "kamiyadown", health["version"] as? String == "v2.4.0", health["protocolVersion"] as? Int == 2,
@@ -203,6 +240,11 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
         let config = WKWebViewConfiguration(); config.websiteDataStore = ProcessInfo.processInfo.environment["KAMIYADOWN_ACCEPTANCE"] == "1" ? .nonPersistent() : .default(); config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.addScriptMessageHandler(DirectoryPickerHandler(self), contentWorld: .page, name: "directoryPicker")
         config.userContentController.addScriptMessageHandler(DesktopNavigationHandler(self), contentWorld: .page, name: "desktopNavigation")
+        config.userContentController.addScriptMessageHandler(AppearanceHandler(self), contentWorld: .page, name: "appearance")
+        let appearanceJSON = String(data: try! JSONEncoder().encode(AppearanceStore.read(data)), encoding: .utf8)!
+        let originJSON = String(data: try! JSONEncoder().encode("\(url.scheme!)://\(url.host!):\(url.port!)"), encoding: .utf8)!
+        let appearanceScript = "if (window.top === window && location.origin === \(originJSON)) Object.defineProperty(window, 'kamiyadownAppearance', {value: \(appearanceJSON), writable: false, configurable: false});"
+        config.userContentController.addUserScript(WKUserScript(source: appearanceScript, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         web = WKWebView(frame: window.contentView!.bounds, configuration: config); web.autoresizingMask = [.width, .height]; web.navigationDelegate = self; web.uiDelegate = self
         window.contentView = web
         let fixture = ProcessInfo.processInfo.environment["KAMIYADOWN_ACCEPTANCE"] == "1" && CommandLine.arguments.contains("--acceptance-fixture")
@@ -237,7 +279,10 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
         directoryPanel = nil; panel.cancel(nil)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if webView === web { directoryDocument += 1; navigationReady = false; navigationBusy = false; cancelDirectoryPanel() }
+        if webView === web { directoryDocument += 1; navigationLifecycle.provisional(); cancelDirectoryPanel() }
+    }
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if webView === web { navigationLifecycle.committed() }
     }
     fileprivate func chooseDirectory(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
         guard message.name == "directoryPicker", let origin = origin, let view = message.webView,
@@ -277,6 +322,17 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
             reply(["status": "unavailable"], nil); return
         }
         navigationReady = true; reply(["status": "ready"], nil)
+    }
+    fileprivate func saveAppearance(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
+        guard message.name == "appearance", let origin = origin, let view = message.webView,
+              let body = message.body as? [String: String], body.count == 2, body["action"] == "set", let value = body["value"], AppearanceStore.valid(value),
+              view === web, view.window === window, window.contentView === view, !closing, !errorVisible, message.frameInfo.isMainFrame,
+              let frameURL = message.frameInfo.request.url, let currentURL = view.url,
+              DesktopPolicy.owns(frameURL, origin: origin), DesktopPolicy.owns(currentURL, origin: origin),
+              message.frameInfo.securityOrigin.protocol == origin.scheme, message.frameInfo.securityOrigin.host == origin.host,
+              message.frameInfo.securityOrigin.port == (origin.port ?? 80) else { reply(["status": "unavailable"], nil); return }
+        do { try AppearanceStore.write(value, directory: data); reply(["status": "saved"], nil) }
+        catch { reply(["status": "error"], nil) }
     }
     private var canNavigateMenu: Bool {
         guard let view = web, let main = window, let origin = origin, let url = view.url, let key = NSApp.keyWindow else { return false }
@@ -437,6 +493,9 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
         let alert = NSAlert(); alert.messageText = prompt; alert.addButton(withTitle: "确定"); alert.addButton(withTitle: "取消")
         let field = NSTextField(string: defaultText ?? ""); field.frame = NSRect(x: 0, y: 0, width: 300, height: 24); alert.accessoryView = field
         alert.beginSheetModal(for: owner) { response in completionHandler(response == .alertFirstButtonReturn ? field.stringValue : nil) }
+    }
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin, initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType, decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(.deny)
     }
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if webView === web { navigationReady = false; navigationBusy = false }

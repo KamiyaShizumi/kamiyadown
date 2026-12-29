@@ -2,11 +2,12 @@ import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { sourceText } from './source-loader.mjs'
 const base = new URL('../source/client/src/', import.meta.url)
-const ts = async path => stripTypeScriptTypes(await readFile(new URL(path, base), 'utf8'), { mode: 'transform' })
+const ts = sourceText
 const moduleURL = text => 'data:text/javascript;base64,' + Buffer.from(text).toString('base64')
 const drop = await import(moduleURL(await ts('desktopLinkDrop.ts')))
-const { desktopDestinations } = await import(moduleURL(await ts('desktopNavigation.ts')))
+const { desktopDestinations, nativeNavigationIPC: probeNavigation } = await import(moduleURL(await ts('desktopNavigation.ts')))
 const flush = () => new Promise(resolve => setImmediate(resolve))
 function deferred() { let resolve; const promise = new Promise(r => { resolve = r }); return { resolve, promise } }
 function transfer(text, uri = '', extra = {}) {
@@ -67,8 +68,10 @@ async function inputEntry(native = true) {
     const route = { btnLoading: { val: false }, initLoading: { val: false }, urlValue: { val: '' }, urlError: { val: '原有提示' }, urlInvalid: { val: true }, urlInvalidClass: { val: 'is-invalid' }, videoInfoCardMode: { val: 'video' }, selectedPages: { val: ['synthetic-selection'] } }
     const messages = [], focuses = [], confirmations = []; let answer = async () => true; let parseCalls = 0
     const forbidden = () => { parseCalls++; assert.fail('drop must not parse, fetch or download') }
+    const host = native === 'windows' ? { kamiyadownDesktopBridge: { platform: 'windows', version: 1, request: async () => ({ status: 'ready' }) } }
+        : native ? { webkit: { messageHandlers: { desktopNavigation: { postMessage: async () => ({ status: 'ready' }) } } } } : {}
     globalThis.__r4Deps = { van, Icon: () => '', checkURL: forbidden, handleB23: forbidden, handleSeasonsArchivesList: forbidden, start: forbidden,
-        nativeNavigationIPC: () => native ? {} : undefined, desktopDestinations, desktopLinkDropHandlers: drop.desktopLinkDropHandlers,
+        nativeNavigationIPC: () => probeNavigation(host), desktopDestinations, desktopLinkDropHandlers: drop.desktopLinkDropHandlers,
         nowHash: router.nowHash, navigateAndFocus: (...args) => { focuses.push(args); return router.navigateAndFocus(...args) },
         confirmAction: (...args) => { confirmations.push(args); return answer() }, notify: text => messages.push(text) }
     const inputText = (await ts('work/view/inputBox.ts')).replace(/^import .*$/gm, '')
@@ -147,9 +150,19 @@ test('same link preserves existing feedback; failed confirmation recovers for th
     app.answer(async () => true); await app.drop(transfer('https://sample.invalid/retry'))
     assert.equal(app.route.urlValue.val, 'https://sample.invalid/retry'); assert.equal(app.parses(), 0)
 })
-test('browser and Windows entry retains its original placeholder and has no drop handlers', async () => {
+test('ordinary browser entry retains its original placeholder and has no drop handlers', async () => {
     const app = await inputEntry(false)
     assert.equal(app.input.props.ondrop, undefined); assert.equal(app.input.props.ondragover, undefined)
     assert.equal(app.input.props.placeholder, '粘贴视频链接、分享文本，或输入 BV / EP / SS 号')
     app.input.props.oninput({ target: { value: '手动合成输入' } }); assert.equal(app.route.urlValue.val, '手动合成输入')
+})
+test('Windows and macOS native entry install the same drop behavior and draft confirmation', async () => {
+    for (const platform of [true, 'windows']) {
+        const app = await inputEntry(platform); app.route.urlValue.val = '合成草稿'; app.answer(async () => false)
+        await app.drop(transfer('https://sample.invalid/parity'))
+        assert.equal(app.route.urlValue.val, '合成草稿'); assert.equal(app.confirmations.length, 1)
+        app.answer(async () => true); await app.drop(transfer('https://sample.invalid/parity'))
+        assert.equal(app.route.urlValue.val, 'https://sample.invalid/parity'); assert.equal(app.parses(), 0)
+        assert.equal(app.input.props.placeholder, '粘贴或拖入视频链接，或输入 BV / EP / SS 号')
+    }
 })

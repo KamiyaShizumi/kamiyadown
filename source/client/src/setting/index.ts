@@ -434,8 +434,8 @@ export class SettingRoute {
         return div({ id: 'setting-startup', class: 'settings-section' }, h2('启动'),
             div({ class: 'setting-panel' },
                 div({ class: 'setting-row' },
-                    div(label({ for: 'startup-switch', class: 'setting-label' }, '登录后后台自启（默认关闭）'),
-                        p({ id: 'startup-help', class: 'setting-description' }, () => this.startup.val.scopeNote || '仅当前用户登录后在后台运行，严格按需开启，不等同于未登录开机即常驻。')),
+                    div(label({ for: 'startup-switch', class: 'setting-label' }, '登录后自动启动（默认关闭）'),
+                        p({ id: 'startup-help', class: 'setting-description' }, () => nativeNavigationIPC() ? '登录此设备后自动启动应用，默认关闭。' : this.startup.val.scopeNote || '仅当前用户登录后在后台运行，默认关闭。')),
                     input({ id: 'startup-switch', type: 'checkbox', role: 'switch', class: 'form-check-input startup-switch',
                         checked: this.startupChecked,
                         disabled: () => this.startupLoading.val || this.startupBusy.val || !!this.startupError.val || !this.startup.val.supported,
@@ -450,7 +450,7 @@ export class SettingRoute {
                             try {
                                 this.startup.val = await setStartup(enabled)
                                 this.startupChecked.val = this.startup.val.enabled
-                                this.startupMessage.val = enabled ? '已开启，下次登录 Windows 时生效。' : '已关闭开机自启。'
+                                this.startupMessage.val = enabled ? '已开启，下次登录此设备时生效。' : '已关闭开机自启。'
                             } catch (error) {
                                 this.startupChecked.val = this.startup.val.enabled
                                 this.startupError.val = error instanceof Error ? error.message : '更新失败，请重试'
@@ -489,7 +489,7 @@ export class SettingRoute {
                         : a({ class: 'btn btn-secondary', href: '#/login' }, '去登录'),
                 ),
                 div({ class: 'setting-row app-exit-row' }, div(span({ class: 'setting-label' }, '退出应用'),
-                    p({ class: 'setting-description' }, '关闭网页后，kamiyadown 仍会在托盘中继续运行。')),
+                    p({ class: 'setting-description' }, '退出应用会停止当前任务。')),
                     button({ class: 'btn btn-outline-danger', disabled: this.actionBusy, onclick: () => action(false) }, '退出应用'),
                 ),
                 p({ class: 'field-message text-danger', role: 'alert', hidden: () => !this.actionError.val }, this.actionError),

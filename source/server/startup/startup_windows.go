@@ -34,7 +34,7 @@ func expectedCommand() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return commandForWithOptions(executable, GetLaunchOptions())
+	return commandForDesktop(executable, os.Getenv("KAMIYADOWN_DESKTOP_LAUNCHER"), GetLaunchOptions())
 }
 func Get() (Status, error) {
 	opts := GetLaunchOptions()

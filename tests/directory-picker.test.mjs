@@ -2,10 +2,10 @@ import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { sourceText, moduleURL } from './source-loader.mjs'
 
 const root = new URL('../', import.meta.url)
-const ts = await readFile(new URL('source/client/src/desktopDirectory.ts', root), 'utf8')
-const { DirectoryPicker, nativeDirectoryIPC } = await import('data:text/javascript;base64,' + Buffer.from(stripTypeScriptTypes(ts, { mode: 'transform' })).toString('base64'))
+const { DirectoryPicker, nativeDirectoryIPC } = await import(moduleURL(await sourceText('desktopDirectory.ts')))
 const settings = await readFile(new URL('source/client/src/setting/index.ts', root), 'utf8')
 const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor
 // Run the production methods, with only Van state and the IPC/API boundaries replaced.

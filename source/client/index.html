@@ -15,6 +15,14 @@
         (() => {
             let mode = 'system';
             try { mode = localStorage.getItem('kamiyadown.appearance') || localStorage.getItem('bilidown.appearance') || mode; } catch {}
+            const native = window.kamiyadownAppearance;
+            if (['system', 'light', 'dark'].includes(native)) {
+                mode = native;
+                try {
+                    const saved = JSON.parse(sessionStorage.getItem('kamiyadown.appearance.session') || 'null');
+                    if (saved?.baseline === native && ['system', 'light', 'dark'].includes(saved?.value)) mode = saved.value;
+                } catch {}
+            }
             const dark = mode === 'dark' || (mode !== 'light' && matchMedia('(prefers-color-scheme: dark)').matches);
             document.documentElement.dataset.bsTheme = dark ? 'dark' : 'light';
         })();

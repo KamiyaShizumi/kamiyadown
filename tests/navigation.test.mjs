@@ -2,9 +2,10 @@ import { readFile } from 'node:fs/promises'
 import { stripTypeScriptTypes } from 'node:module'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { sourceText } from './source-loader.mjs'
 
 const base = new URL('../source/client/src/', import.meta.url)
-const loadTS = async name => stripTypeScriptTypes(await readFile(new URL(name, base), 'utf8'), { mode: 'transform' })
+const loadTS = sourceText
 const dataURL = source => 'data:text/javascript;base64,' + Buffer.from(source).toString('base64')
 const { DesktopNavigator, desktopDestinations, installDesktopNavigation, nativeNavigationIPC, registerDesktopGuard } = await import(dataURL(await loadTS('desktopNavigation.ts')))
 const flush = () => new Promise(resolve => setImmediate(resolve))

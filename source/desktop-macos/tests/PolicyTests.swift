@@ -115,5 +115,32 @@ import Foundation
   precondition(DesktopCommand.allCases.count == 3 && DesktopCommand(rawValue: "https://fixture.invalid/") == nil); navCount += 1
   precondition(navCount == 27)
   print("PASS: \(navCount) R3 navigation checks; \(count + pickerCount + navCount) total; no GUI or network")
+  let lifecycle = DesktopNavigationLifecycle()
+  var lifecycleCount = 0
+  func lifecycleCheck(_ ready: Bool, _ busy: Bool) {
+   precondition(lifecycle.ready == ready && lifecycle.busy == busy); lifecycleCount += 1
+  }
+  lifecycleCheck(false, false)
+  lifecycle.ready = true; lifecycle.busy = true; lifecycle.provisional(); lifecycleCheck(true, false)
+  lifecycle.committed(); lifecycleCheck(false, false)
+  lifecycle.ready = true; lifecycle.provisional(); lifecycleCheck(true, false)
+  lifecycle.busy = true; lifecycle.provisional(); lifecycleCheck(true, false)
+  lifecycle.ready = false; lifecycle.busy = true; lifecycle.committed(); lifecycleCheck(false, false)
+  lifecycle.ready = true; lifecycle.committed(); lifecycleCheck(false, false)
+  precondition(lifecycleCount == 7)
+  print("PASS: \(lifecycleCount) R5 lifecycle checks; \(count + pickerCount + navCount + lifecycleCount) total; no GUI or network")
+  let testBase = URL(fileURLWithPath: ProcessInfo.processInfo.environment["KAMIYADOWN_POLICY_WORKDIR"] ?? NSTemporaryDirectory())
+  let appearanceDirectory = testBase.appendingPathComponent("appearance-" + UUID().uuidString)
+  try! FileManager.default.createDirectory(at: appearanceDirectory, withIntermediateDirectories: true)
+  var appearanceCount = 0
+  precondition(AppearanceStore.read(appearanceDirectory) == "system"); appearanceCount += 1
+  try! AppearanceStore.write("dark", directory: appearanceDirectory)
+  precondition(AppearanceStore.read(appearanceDirectory) == "dark"); appearanceCount += 1
+  try! AppearanceStore.write("light", directory: appearanceDirectory)
+  precondition(AppearanceStore.read(appearanceDirectory) == "light"); appearanceCount += 1
+  var invalidRejected = false
+  do { try AppearanceStore.write("invalid", directory: appearanceDirectory) } catch { invalidRejected = true }
+  precondition(invalidRejected && AppearanceStore.read(appearanceDirectory) == "light"); appearanceCount += 1
+  print("PASS: \(appearanceCount) R5 appearance checks; \(count + pickerCount + navCount + lifecycleCount + appearanceCount) total; no GUI or network")
  }
 }

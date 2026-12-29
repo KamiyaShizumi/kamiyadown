@@ -1,0 +1,272 @@
+[
+  {
+    "url": "http://127.0.0.1:53123/#/setting",
+    "expected": "allow",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "http://127.0.0.1:53123/#/task",
+    "expected": "mainWindow",
+    "main": true,
+    "popup": true,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "http://127.0.0.1:53123/#/work",
+    "expected": "mainWindow",
+    "main": false,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "http://127.0.0.1:53123/api/downloadDanmaku?id=7",
+    "expected": "download",
+    "main": true,
+    "popup": true,
+    "top": true,
+    "user": true,
+    "download": true
+  },
+  {
+    "url": "http://127.0.0.1:53123/api/downloadVideo?id=7",
+    "expected": "download",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": true
+  },
+  {
+    "url": "https://help.fixture.invalid/start",
+    "expected": "auxiliary",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://help.fixture.invalid/start",
+    "expected": "auxiliary",
+    "main": true,
+    "popup": true,
+    "top": true,
+    "user": false,
+    "download": false
+  },
+  {
+    "url": "https://help.fixture.invalid/next",
+    "expected": "allow",
+    "main": false,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://help.fixture.invalid/redirect",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": false,
+    "download": false
+  },
+  {
+    "url": "https://help.fixture.invalid/frame",
+    "expected": "allow",
+    "main": true,
+    "popup": false,
+    "top": false,
+    "user": false,
+    "download": false
+  },
+  {
+    "url": "http://127.0.0.1:53123/private",
+    "expected": "block",
+    "main": false,
+    "popup": false,
+    "top": false,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://help.fixture.invalid/file",
+    "expected": "download",
+    "main": false,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": true
+  },
+  {
+    "url": "about:blank",
+    "expected": "allow",
+    "main": true,
+    "popup": true,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "about:config",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "javascript:alert(1)",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "file:///tmp/secret",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "data:text/html,hello",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "mailto:fixture@example.invalid",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "http://127.0.0.1:53124/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://127.0.0.1:53124/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://localhost:53124/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://[::1]:53124/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://[::ffff:127.0.0.1]/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://192.168.0.1/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://2130706433/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://device.local/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "http://public.fixture.invalid/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "https://user:password@help.fixture.invalid/",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": false
+  },
+  {
+    "url": "blob:http://127.0.0.1:53123/test",
+    "expected": "download",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": true
+  },
+  {
+    "url": "blob:https://help.fixture.invalid/test",
+    "expected": "block",
+    "main": true,
+    "popup": false,
+    "top": true,
+    "user": true,
+    "download": true
+  }
+]

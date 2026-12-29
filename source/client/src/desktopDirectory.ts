@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { desktopChannel } from './desktopTransport'
 export type DirectoryChoice = { status: 'selected'; path: string } | { status: 'cancelled' | 'busy' | 'unavailable' | 'error' }
 export type DirectoryIPC = { postMessage: (message: { action: 'chooseDirectory' }) => Promise<unknown> }
-type Host = { webkit?: { messageHandlers?: { directoryPicker?: DirectoryIPC } } }
-export function nativeDirectoryIPC(host: Host = globalThis as Host): DirectoryIPC | undefined {
-    const ipc = host.webkit?.messageHandlers?.directoryPicker
-    return typeof ipc?.postMessage === 'function' ? ipc : undefined
+export function nativeDirectoryIPC(host: unknown = globalThis): DirectoryIPC | undefined {
+    return desktopChannel('directoryPicker', host)
+}
+export function absoluteDirectory(path: string): boolean {
+    if (path.includes('\0')) return false
+    if (path.startsWith('/') || /^[a-z]:[\\/]/i.test(path)) return true
+    if (!path.startsWith('\\\\')) return false
+    const parts = path.slice(2).split('\\')
+    return parts.length >= 2 && !!parts[0] && !!parts[1] && !['?', '.'].includes(parts[0])
 }
 export class DirectoryPicker {
     private pending = false
@@ -20,7 +26,7 @@ export class DirectoryPicker {
             if (!raw || typeof raw !== 'object') return { status: 'error' }
             const result = raw as Record<string, unknown>
             if (result.status === 'selected') {
-                if (typeof result.path !== 'string' || !result.path.startsWith('/') || result.path.includes('\0')) return { status: 'error' }
+                if (typeof result.path !== 'string' || !absoluteDirectory(result.path)) return { status: 'error' }
                 return { status: 'selected', path: result.path }
             }
             if (result.status === 'cancelled' || result.status === 'busy' || result.status === 'unavailable') return { status: result.status }

@@ -7,4 +7,4 @@ awk '/BEGIN DESKTOP POLICY/{inside=1;next}/END DESKTOP POLICY/{inside=0}inside' 
 printf 'import Foundation\n' > "$work/Policy.swift"
 cat "$work/Policy.body" >> "$work/Policy.swift"
 xcrun swiftc -swift-version 5 -parse-as-library "$work/Policy.swift" PolicyTests.swift -o "$work/policy-tests"
-"$work/policy-tests"
+KAMIYADOWN_POLICY_WORKDIR="$work" "$work/policy-tests"

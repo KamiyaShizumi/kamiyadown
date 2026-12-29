@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { desktopChannel } from './desktopTransport'
 // Command destinations live in the frontend. Native menus never construct URLs.
 export const desktopDestinations = {
     newDownload: { route: 'work', focus: '#video-url' },
@@ -15,12 +16,11 @@ type Environment = {
     notify: (text: string) => void
 }
 type IPC = { postMessage: (message: { action: 'ready' }) => Promise<unknown> }
-type Host = { webkit?: { messageHandlers?: { desktopNavigation?: IPC } }; kamiyadownNavigate?: (command: unknown) => Promise<Result> }
+type Host = { webkit?: { messageHandlers?: { desktopNavigation?: IPC } }; kamiyadownNavigate?: (command: unknown) => Promise<Result>; addEventListener?: (name: string, listener: (event: Event) => void) => void }
 const guards = new Map<string, () => boolean>()
 export function registerDesktopGuard(route: string, canLeave: () => boolean) { guards.set(route, canLeave) }
 export function nativeNavigationIPC(host: unknown = globalThis): IPC | undefined {
-    const ipc = (host as Host).webkit?.messageHandlers?.desktopNavigation
-    return typeof ipc?.postMessage === 'function' ? ipc : undefined
+    return desktopChannel('desktopNavigation', host)
 }
 export class DesktopNavigator {
     private pending = false
@@ -48,7 +48,7 @@ export class DesktopNavigator {
         } finally { this.pending = false }
     }
 }
-export async function installDesktopNavigation(navigator: DesktopNavigator, host: unknown = globalThis): Promise<boolean> {
+export async function installDesktopNavigation(navigator: Pick<DesktopNavigator, 'perform'>, host: unknown = globalThis): Promise<boolean> {
     const ipc = nativeNavigationIPC(host)
     if (!ipc) return false
     const target = host as Host
@@ -56,7 +56,13 @@ export async function installDesktopNavigation(navigator: DesktopNavigator, host
     target.kamiyadownNavigate = handler
     try {
         const reply = await ipc.postMessage({ action: 'ready' })
-        if (reply && typeof reply === 'object' && (reply as { status?: string }).status === 'ready') return true
+        if (reply && typeof reply === 'object' && (reply as { status?: string }).status === 'ready') {
+            target.addEventListener?.('pageshow', event => {
+                if (!(event as PageTransitionEvent).persisted) return
+                void ipc.postMessage({ action: 'ready' }).catch(() => {})
+            })
+            return true
+        }
     } catch { /* The native menu remains disabled until a verified ready message. */ }
     if (target.kamiyadownNavigate === handler) delete target.kamiyadownNavigate
     return false
