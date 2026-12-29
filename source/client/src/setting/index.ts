@@ -3,6 +3,7 @@
 import van from 'vanjs-core'
 import { Route, nowHash } from '../router'
 import { desktopDirectoryPicker } from '../desktopDirectory'
+import { nativeNavigationIPC, registerDesktopGuard } from '../desktopNavigation'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { getFields, saveFields, getHealth, getStartup, setStartup, FFmpegStatus, StartupStatus } from './data'
 import { appearance, setAppearance, Appearance } from '../theme'
@@ -70,6 +71,9 @@ export class SettingRoute {
     element: HTMLElement
 
     constructor() {
+        registerDesktopGuard('setting', () => !this.stopped.val && !this.folderChoosing.val && !this.folderLoading.val &&
+            !this.folderBusy.val && !this.ffmpegBusy.val && !this.ffmpegLoading.val && !this.perfBusy.val &&
+            !this.danmakuBusy.val && !this.startupBusy.val && !this.actionBusy.val)
         this.element = Route({
             rule: 'setting',
             Loader: () => div({ class: 'settings-page' },
@@ -92,8 +96,12 @@ export class SettingRoute {
                     Icon('check'), h2('kamiyadown 已退出'), p('需要时，重新打开程序即可继续使用。'),
                 ),
             ),
-            onLoad: () => { checkLogin(false); this.load() },
+            onLoad: () => { checkLogin(false); if (!nativeNavigationIPC() || !this.hasPendingEdits()) return this.load() },
         })
+    }
+
+    hasPendingEdits() {
+        return this.folder.val !== this.savedFolder.val || this.ffmpegPath.val !== this.savedFFmpegPath.val
     }
 
     async load() {

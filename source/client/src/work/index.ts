@@ -10,6 +10,7 @@ import { ParseModalComp } from './view/parseModal'
 import InputBox from './view/inputBox'
 import { Modal } from '../modal'
 import { LoadingBox, PageHeading, EmptyState } from '../view'
+import { registerDesktopGuard } from '../desktopNavigation'
 
 const { div, li, ol, span } = van.tags
 
@@ -55,6 +56,7 @@ export class WorkRoute {
     sectionTabsActiveIndex = van.state(0)
 
     constructor() {
+        registerDesktopGuard('work', () => !this.btnLoading.val && !this.initLoading.val)
         const _that = this
         this.allSection = van.derive(() => {
             const list = (

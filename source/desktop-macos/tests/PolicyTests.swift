@@ -77,5 +77,43 @@ import Foundation
   gate.end(); precondition(!gate.busy && gate.begin()); pickerCount += 1
   gate.end(); gate.end(); precondition(!gate.busy); pickerCount += 1
   print("PASS: \(pickerCount) R2 directory checks; \(count + pickerCount) total; no GUI or network")
+  precondition(count + pickerCount == 62)
+  var navCount = 0
+  func ready(_ expected: Bool, body: [String: String] = ["action": "ready"], frame: String = "http://127.0.0.1:53123/", current: String = "http://127.0.0.1:53123/#/setting", scheme: String = "http", host: String = "127.0.0.1", port: Int = 53123, main: Bool = true, top: Bool = true) {
+   let result = DesktopNavigationPolicy.accepts(body: body, origin: origin, frameURL: URL(string: frame)!, currentURL: URL(string: current)!, securityScheme: scheme, securityHost: host, securityPort: port, mainView: main, mainFrame: top)
+   precondition(result == expected, "navigation ready \(navCount + 1)"); navCount += 1
+  }
+  ready(true)
+  ready(false, main: false)
+  ready(false, top: false)
+  ready(false, body: [:])
+  ready(false, body: ["action": "navigate"])
+  ready(false, body: ["action": "ready", "url": "https://fixture.invalid/"])
+  ready(false, frame: "https://fixture.invalid/")
+  ready(false, current: "http://127.0.0.1:53124/")
+  ready(false, frame: "http://user:password@127.0.0.1:53123/")
+  ready(false, scheme: "https")
+  ready(false, host: "localhost")
+  ready(false, port: 53124)
+  func invoke(_ expected: Bool, ready: Bool = true, busy: Bool = false, closing: Bool = false, loading: Bool = false, error: Bool = false, sheet: Bool = false, ownsMain: Bool = true, ownsURL: Bool = true, ownsKey: Bool = true, active: Bool = true) {
+   precondition(DesktopNavigationPolicy.canInvoke(ready: ready, busy: busy, closing: closing, loading: loading, error: error, sheet: sheet, ownsMain: ownsMain, ownsURL: ownsURL, ownsKey: ownsKey, active: active) == expected, "invoke \(navCount + 1)"); navCount += 1
+  }
+  invoke(true)
+  invoke(false, ready: false)
+  invoke(false, busy: true)
+  invoke(false, closing: true)
+  invoke(false, loading: true)
+  invoke(false, error: true)
+  invoke(false, sheet: true)
+  invoke(false, ownsMain: false)
+  invoke(false, ownsURL: false)
+  invoke(false, ownsKey: false)
+  invoke(false, active: false)
+  precondition(DesktopCommand.newDownload.keyEquivalent == "n"); navCount += 1
+  precondition(DesktopCommand.tasks.keyEquivalent == "2"); navCount += 1
+  precondition(DesktopCommand.settings.keyEquivalent == ","); navCount += 1
+  precondition(DesktopCommand.allCases.count == 3 && DesktopCommand(rawValue: "https://fixture.invalid/") == nil); navCount += 1
+  precondition(navCount == 27)
+  print("PASS: \(navCount) R3 navigation checks; \(count + pickerCount + navCount) total; no GUI or network")
  }
 }

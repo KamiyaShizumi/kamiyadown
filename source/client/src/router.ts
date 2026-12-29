@@ -45,6 +45,7 @@ export function Route<E extends HTMLElement>(config: Config<E>): E {
             console.error('Page could not be loaded', error)
         } finally {
             element.hidden = !match()
+            if (version === generation && !element.hidden) window.dispatchEvent(new Event('kamiyadown:route-ready'))
         }
     }
     window.addEventListener('hashchange', load)
@@ -53,6 +54,37 @@ export function Route<E extends HTMLElement>(config: Config<E>): E {
 }
 export function goto(name: string, ...args: unknown[]) {
     location.hash = name === 'home' && !args.length ? '' : `/${[name, ...args].join('/')}`
+}
+// Wait for the existing Route hooks; never reload an already active route.
+export function navigateAndFocus(name: string, selector: string): Promise<boolean> {
+    const active = () => nowHash().split('/')[0] === name
+    const focus = () => new Promise<boolean>(resolve => requestAnimationFrame(() => {
+        if (!active()) { resolve(false); return }
+        const target = document.querySelector<HTMLElement>(selector)
+        const usable = (element: HTMLElement | null) => element && element.getClientRects().length && !element.matches(':disabled')
+        const element = usable(target) ? target : document.querySelector<HTMLElement>('#main-content .route-page:not([hidden]) h1')
+        if (!usable(element)) { resolve(false); return }
+        element!.focus()
+        resolve(document.activeElement === element)
+    }))
+    if (active()) return focus()
+    return new Promise(resolve => {
+        let finished = false
+        const finish = (ready: boolean) => {
+            if (finished) return
+            finished = true
+            clearTimeout(timer)
+            window.removeEventListener('kamiyadown:route-ready', settled)
+            window.removeEventListener('hashchange', changed)
+            if (ready) focus().then(resolve); else resolve(false)
+        }
+        const settled = () => finish(active())
+        const changed = () => { if (!active()) finish(false) }
+        const timer = setTimeout(() => finish(false), 10000)
+        window.addEventListener('kamiyadown:route-ready', settled)
+        window.addEventListener('hashchange', changed)
+        goto(name)
+    })
 }
 export function redirect(from: string, to: string) {
     Route({ rule: from, Loader: van.tags.div, onLoad: () => goto(to) })

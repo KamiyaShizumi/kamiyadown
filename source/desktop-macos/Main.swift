@@ -54,6 +54,22 @@ final class DirectoryPickerGate {
     func begin() -> Bool { if busy { return false }; busy = true; return true }
     func end() { busy = false }
 }
+enum DesktopCommand: String, CaseIterable {
+    case newDownload, tasks, settings
+    var keyEquivalent: String {
+        switch self { case .newDownload: return "n"; case .tasks: return "2"; case .settings: return "," }
+    }
+}
+struct DesktopNavigationPolicy {
+    static func accepts(body: [String: String], origin: URL, frameURL: URL, currentURL: URL, securityScheme: String, securityHost: String, securityPort: Int, mainView: Bool, mainFrame: Bool) -> Bool {
+        body == ["action": "ready"] && mainView && mainFrame &&
+        DesktopPolicy.owns(frameURL, origin: origin) && DesktopPolicy.owns(currentURL, origin: origin) &&
+        securityScheme == origin.scheme && securityHost == origin.host && securityPort == (origin.port ?? 80)
+    }
+    static func canInvoke(ready: Bool, busy: Bool, closing: Bool, loading: Bool, error: Bool, sheet: Bool, ownsMain: Bool, ownsURL: Bool, ownsKey: Bool, active: Bool) -> Bool {
+        ready && !busy && !closing && !loading && !error && !sheet && ownsMain && ownsURL && ownsKey && active
+    }
+}
 // END DESKTOP POLICY
 // The content controller retains this proxy, never the application delegate.
 private final class DirectoryPickerHandler: NSObject, WKScriptMessageHandlerWithReply {
@@ -64,7 +80,15 @@ private final class DirectoryPickerHandler: NSObject, WKScriptMessageHandlerWith
         owner.chooseDirectory(message, reply: replyHandler)
     }
 }
-// macOS 13+, Swift 5 language mode. Directory-only IPC; no browser subprocess.
+private final class DesktopNavigationHandler: NSObject, WKScriptMessageHandlerWithReply {
+    weak var owner: Desktop?
+    init(_ owner: Desktop) { self.owner = owner }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let owner = owner else { replyHandler(["status": "unavailable"], nil); return }
+        owner.navigationDidBecomeReady(message, reply: replyHandler)
+    }
+}
+// macOS 13+, Swift 5 language mode. Bounded directory/navigation IPC; no browser subprocess.
 final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSWindowDelegate, NSMenuItemValidation {
     private var window: NSWindow!
     private var web: WKWebView!
@@ -86,15 +110,24 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     private let directoryGate = DirectoryPickerGate()
     private var directoryPanel: NSOpenPanel?
     private var directoryDocument = 0
+    private var navigationReady = false
+    private var navigationBusy = false
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu(); let item = NSMenuItem(); menu.addItem(item)
-        let appMenu = NSMenu(); appMenu.addItem(withTitle: "退出 KamiyaDown", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); item.submenu = appMenu
+        let appMenu = NSMenu()
+        let settings = appMenu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: DesktopCommand.settings.keyEquivalent); settings.target = self; settings.keyEquivalentModifierMask = [.command]
+        appMenu.addItem(.separator()); appMenu.addItem(withTitle: "退出 KamiyaDown", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); item.submenu = appMenu
+        let fileItem = NSMenuItem(); let fileMenu = NSMenu(title: "文件")
+        let create = fileMenu.addItem(withTitle: "新建下载", action: #selector(newDownload), keyEquivalent: DesktopCommand.newDownload.keyEquivalent); create.target = self; create.keyEquivalentModifierMask = [.command]
+        fileItem.submenu = fileMenu; menu.addItem(fileItem)
         let editItem = NSMenuItem(); let edit = NSMenu(title: "编辑")
         for (title, selector, key) in [("剪切", "cut:", "x"), ("复制", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] { edit.addItem(withTitle: title, action: Selector(selector), keyEquivalent: key) }
         edit.insertItem(withTitle: "撤销", action: Selector("undo:"), keyEquivalent: "z", at: 0)
         let redo = NSMenuItem(title: "重做", action: Selector("redo:"), keyEquivalent: "z"); redo.keyEquivalentModifierMask = [.command, .shift]; edit.insertItem(redo, at: 1)
         editItem.submenu = edit; menu.addItem(editItem)
         let viewItem = NSMenuItem(); let viewMenu = NSMenu(title: "显示")
+        let tasks = viewMenu.addItem(withTitle: "任务队列", action: #selector(showTasks), keyEquivalent: DesktopCommand.tasks.keyEquivalent); tasks.target = self; tasks.keyEquivalentModifierMask = [.command]
+        viewMenu.addItem(.separator())
         for (title, selector, key) in [("返回", #selector(goBack), "["), ("前进", #selector(goForward), "]"), ("重新加载", #selector(reloadPage), "r"), ("放大", #selector(zoomIn), "+"), ("缩小", #selector(zoomOut), "-"), ("实际大小", #selector(resetZoom), "0")] {
             let item = viewMenu.addItem(withTitle: title, action: selector, keyEquivalent: key); item.target = self
         }
@@ -169,6 +202,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     private func openUI(_ url: URL) {
         let config = WKWebViewConfiguration(); config.websiteDataStore = ProcessInfo.processInfo.environment["KAMIYADOWN_ACCEPTANCE"] == "1" ? .nonPersistent() : .default(); config.mediaTypesRequiringUserActionForPlayback = []
         config.userContentController.addScriptMessageHandler(DirectoryPickerHandler(self), contentWorld: .page, name: "directoryPicker")
+        config.userContentController.addScriptMessageHandler(DesktopNavigationHandler(self), contentWorld: .page, name: "desktopNavigation")
         web = WKWebView(frame: window.contentView!.bounds, configuration: config); web.autoresizingMask = [.width, .height]; web.navigationDelegate = self; web.uiDelegate = self
         window.contentView = web
         let fixture = ProcessInfo.processInfo.environment["KAMIYADOWN_ACCEPTANCE"] == "1" && CommandLine.arguments.contains("--acceptance-fixture")
@@ -181,6 +215,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     }
     private func stopOwned(_ done: @escaping () -> Void) {
         closing = true
+        navigationReady = false; navigationBusy = false
         cancelDirectoryPanel()
         for download in Array(downloads.values) { download.cancel { _ in } }
         downloads.removeAll(); downloadOwners.removeAll(); downloadOrigins.removeAll()
@@ -202,7 +237,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
         directoryPanel = nil; panel.cancel(nil)
     }
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
-        if webView === web { directoryDocument += 1; cancelDirectoryPanel() }
+        if webView === web { directoryDocument += 1; navigationReady = false; navigationBusy = false; cancelDirectoryPanel() }
     }
     fileprivate func chooseDirectory(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
         guard message.name == "directoryPicker", let origin = origin, let view = message.webView,
@@ -231,6 +266,47 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
             reply(["status": "selected", "path": selected.path], nil)
         }
     }
+    fileprivate func navigationDidBecomeReady(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
+        guard message.name == "desktopNavigation", let origin = origin, let view = message.webView,
+              let frameURL = message.frameInfo.request.url, let currentURL = view.url,
+              let body = message.body as? [String: String], view.window === window, window.contentView === view,
+              !closing, !errorVisible,
+              DesktopNavigationPolicy.accepts(body: body, origin: origin, frameURL: frameURL, currentURL: currentURL,
+                  securityScheme: message.frameInfo.securityOrigin.protocol, securityHost: message.frameInfo.securityOrigin.host,
+                  securityPort: message.frameInfo.securityOrigin.port, mainView: view === web, mainFrame: message.frameInfo.isMainFrame) else {
+            reply(["status": "unavailable"], nil); return
+        }
+        navigationReady = true; reply(["status": "ready"], nil)
+    }
+    private var canNavigateMenu: Bool {
+        guard let view = web, let main = window, let origin = origin, let url = view.url, let key = NSApp.keyWindow else { return false }
+        let ownsKey = key === main || auxiliary[ObjectIdentifier(key)] === key
+        return DesktopNavigationPolicy.canInvoke(ready: navigationReady, busy: navigationBusy, closing: closing,
+            loading: view.isLoading, error: errorVisible || pageErrors.contains(ObjectIdentifier(main)),
+            sheet: main.attachedSheet != nil || key.attachedSheet != nil,
+            ownsMain: view.window === main && main.contentView === view, ownsURL: DesktopPolicy.owns(url, origin: origin),
+            ownsKey: ownsKey, active: NSApp.isActive)
+    }
+    private func navigateMenu(_ command: DesktopCommand) {
+        guard canNavigateMenu, let view = web, let origin = origin else { return }
+        navigationBusy = true
+        let document = directoryDocument
+        window.deminiaturize(nil); window.makeKeyAndOrderFront(nil); window.makeFirstResponder(view)
+        // A fixed function with a bounded command argument. Route IDs stay in the frontend.
+        view.callAsyncJavaScript("if (typeof window.kamiyadownNavigate !== 'function') return 'unavailable'; return await window.kamiyadownNavigate(command);",
+            arguments: ["command": command.rawValue], in: nil, in: .page) { [weak self, weak view] result in
+            guard let self = self, let view = view, view === self.web, self.directoryDocument == document,
+                  self.origin == origin, !self.closing, let currentURL = view.url,
+                  DesktopPolicy.owns(currentURL, origin: origin) else { return }
+            self.navigationBusy = false
+            if case .success(let value) = result, let status = value as? String, ["done", "busy", "blocked"].contains(status) { return }
+            self.navigationReady = false
+            self.pageError(view, message: "页面导航暂时不可用，请重新加载后重试。")
+        }
+    }
+    @objc private func newDownload() { navigateMenu(.newDownload) }
+    @objc private func showTasks() { navigateMenu(.tasks) }
+    @objc private func showSettings() { navigateMenu(.settings) }
     private var focusedWeb: WKWebView? { (NSApp.keyWindow?.contentView as? WKWebView) ?? web }
     @objc private func goBack() { focusedWeb?.goBack() }
     @objc private func goForward() { focusedWeb?.goForward() }
@@ -239,6 +315,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     @objc private func zoomOut() { if let view = focusedWeb { view.pageZoom = DesktopPolicy.zoom(view.pageZoom - 0.1) } }
     @objc private func resetZoom() { focusedWeb?.pageZoom = 1 }
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if [#selector(newDownload), #selector(showTasks), #selector(showSettings)].contains(where: { menuItem.action == $0 }) { return canNavigateMenu }
         guard !errorVisible, let view = focusedWeb else { return false }
         if menuItem.action == #selector(goBack) { return view.canGoBack }
         if menuItem.action == #selector(goForward) { return view.canGoForward }
@@ -361,7 +438,10 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
         let field = NSTextField(string: defaultText ?? ""); field.frame = NSRect(x: 0, y: 0, width: 300, height: 24); alert.accessoryView = field
         alert.beginSheetModal(for: owner) { response in completionHandler(response == .alertFirstButtonReturn ? field.stringValue : nil) }
     }
-    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) { pageError(webView, message: "页面进程已退出，重新加载后可继续操作。") }
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        if webView === web { navigationReady = false; navigationBusy = false }
+        pageError(webView, message: "页面进程已退出，重新加载后可继续操作。")
+    }
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         if !DesktopPolicy.ignoresNavigationError(domain: (error as NSError).domain, code: (error as NSError).code) { pageError(webView, message: "页面加载失败：\(error.localizedDescription)") }
     }
