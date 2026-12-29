@@ -1,7 +1,8 @@
 // Modified by the kamiyadown contributors; derived from iuroc/bilidown v2.1.1 (Apache-2.0 upstream). See source/UPSTREAM-MODIFICATIONS.md.
 
 import van from 'vanjs-core'
-import { Route } from '../router'
+import { Route, nowHash } from '../router'
+import { desktopDirectoryPicker } from '../desktopDirectory'
 import { checkLogin, GLOBAL_HAS_LOGIN } from '../mixin'
 import { getFields, saveFields, getHealth, getStartup, setStartup, FFmpegStatus, StartupStatus } from './data'
 import { appearance, setAppearance, Appearance } from '../theme'
@@ -32,6 +33,7 @@ export class SettingRoute {
     folder = van.state('')
     savedFolder = van.state('')
     folderBusy = van.state(false)
+    folderChoosing = van.state(false)
     folderLoading = van.state(true)
     folderMessage = van.state('')
     folderError = van.state(false)
@@ -84,7 +86,7 @@ export class SettingRoute {
                         ),
                         div({ class: 'settings-list' }, this.AppearanceSection(), this.DownloadSection(), this.DanmakuSection(), this.FFmpegSection(), this.StartupSection(), this.AppSection()),
                     ),
-                    p({ class: 'version-note' }, 'kamiyadown 2.4.0 · KamiyaShizumi'),
+                    p({ class: 'version-note' }, 'kamiyadown 2.4.0  KamiyaShizumi'),
                 ),
                 div({ class: 'stopped-panel', hidden: () => !this.stopped.val, role: 'status' },
                     Icon('check'), h2('kamiyadown 已退出'), p('需要时，重新打开程序即可继续使用。'),
@@ -166,11 +168,30 @@ export class SettingRoute {
         )
     }
 
+    async chooseDownloadFolder() {
+        if (this.folderLoading.val || this.folderBusy.val || this.folderChoosing.val) return
+        const previous = this.folder.val
+        this.folderChoosing.val = true
+        try {
+            const result = await desktopDirectoryPicker.pick()
+            if (nowHash().split('/')[0] !== 'setting' || this.folder.val !== previous) return
+            if (result.status === 'selected') {
+                this.folder.val = result.path
+                this.folderError.val = false
+                this.folderMessage.val = result.path === this.savedFolder.val ? '已选择当前保存位置。' : '已选择文件夹，点击“保存”后生效。'
+            } else if (result.status === 'error' || result.status === 'unavailable') {
+                this.folderError.val = true
+                this.folderMessage.val = '未能选择文件夹，请重试或输入完整路径。'
+            } else if (result.status === 'busy') {
+                this.folderMessage.val = '请先完成当前目录选择。'
+            }
+        } finally { this.folderChoosing.val = false }
+    }
     DownloadSection() {
         return div({ id: 'setting-download', class: 'settings-section' }, h2('下载'),
             form({ class: 'setting-panel', onsubmit: async event => {
                 event.preventDefault()
-                if (this.folderBusy.val || this.folderLoading.val) return
+                if (this.folderBusy.val || this.folderLoading.val || this.folderChoosing.val) return
                 const value = this.folder.val.trim()
                 if (!value) { this.folderError.val = true; this.folderMessage.val = '请输入下载目录'; return }
                 this.folderBusy.val = true
@@ -188,14 +209,17 @@ export class SettingRoute {
             } },
                 label({ for: 'download-folder', class: 'setting-label' }, '保存位置'),
                 p({ id: 'folder-help', class: 'setting-description' }, '设置这台电脑上的文件夹路径，不存在的文件夹会自动创建。'),
-                div({ class: 'folder-control' },
+                div({ class: `folder-control ${desktopDirectoryPicker.available ? 'directory-picker-control' : ''}` },
                     div({ class: 'folder-input-wrap' }, Icon('folder'), input({ id: 'download-folder', class: 'form-control',
                         value: this.folder, placeholder: () => this.folderLoading.val ? '正在读取…' : '输入下载文件夹的完整路径',
-                        disabled: () => this.folderLoading.val || this.folderBusy.val,
+                        disabled: () => this.folderLoading.val || this.folderBusy.val || this.folderChoosing.val,
                         'aria-describedby': 'folder-help folder-message', 'aria-invalid': () => this.folderError.val ? 'true' : 'false',
                         oninput: event => { this.folder.val = event.target.value; this.folderMessage.val = ''; this.folderError.val = false },
                     })),
-                    button({ class: 'btn btn-primary', type: 'submit', disabled: () => this.folderLoading.val || this.folderBusy.val || this.folder.val === this.savedFolder.val },
+                    button({ class: 'btn btn-secondary native-directory-picker', type: 'button', hidden: !desktopDirectoryPicker.available,
+                        disabled: () => this.folderLoading.val || this.folderBusy.val || this.folderChoosing.val,
+                        onclick: () => this.chooseDownloadFolder() }, () => this.folderChoosing.val ? '正在选择…' : '选择文件夹…'),
+                    button({ class: 'btn btn-primary', type: 'submit', disabled: () => this.folderLoading.val || this.folderBusy.val || this.folderChoosing.val || this.folder.val === this.savedFolder.val },
                         () => this.folderBusy.val ? '正在保存…' : '保存',
                     ),
                 ),

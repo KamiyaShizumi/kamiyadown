@@ -49,6 +49,33 @@ import Foundation
   precondition(DesktopPolicy.zoom(0.1) == 0.5 && DesktopPolicy.zoom(5) == 2 && DesktopPolicy.zoom(1.1) == 1.1); count += 1
   precondition(DesktopPolicy.validDownloadStatus(200) && DesktopPolicy.validDownloadStatus(206)); count += 1
   precondition(!DesktopPolicy.validDownloadStatus(404) && !DesktopPolicy.validDownloadStatus(500)); count += 1
-  print("PASS: \(count) production policy checks; no GUI or network")
+  precondition(count == 42); print("PASS: \(count) original R1 production policy checks")
+  var pickerCount = 0
+  func picker(_ expected: Bool, body: [String: String] = ["action": "chooseDirectory"], frame: String = "http://127.0.0.1:53123/#/setting", current: String = "http://127.0.0.1:53123/", scheme: String = "http", host: String = "127.0.0.1", port: Int = 53123, main: Bool = true, top: Bool = true, active: Bool = true) {
+   let actual = DirectoryPickerPolicy.permits(body: body, origin: origin, frameURL: URL(string: frame)!, currentURL: URL(string: current)!, securityScheme: scheme, securityHost: host, securityPort: port, mainView: main, mainFrame: top, activeWindow: active)
+   precondition(actual == expected, "directory permission check \(pickerCount + 1)"); pickerCount += 1
+  }
+  picker(true)
+  picker(false, main: false)
+  picker(false, top: false)
+  picker(false, active: false)
+  picker(false, body: [:])
+  picker(false, body: ["action": "openFile"])
+  picker(false, body: ["action": "chooseDirectory", "path": "/tmp/unsolicited"])
+  picker(false, frame: "https://help.fixture.invalid/")
+  picker(false, frame: "http://127.0.0.1:53124/")
+  picker(false, current: "https://help.fixture.invalid/")
+  picker(false, current: "http://127.0.0.1:53124/")
+  picker(false, frame: "http://user:password@127.0.0.1:53123/")
+  picker(false, scheme: "https")
+  picker(false, host: "localhost")
+  picker(false, port: 53124)
+  picker(false, frame: "about:blank")
+  let gate = DirectoryPickerGate()
+  precondition(!gate.busy && gate.begin() && gate.busy); pickerCount += 1
+  precondition(!gate.begin() && gate.busy); pickerCount += 1
+  gate.end(); precondition(!gate.busy && gate.begin()); pickerCount += 1
+  gate.end(); gate.end(); precondition(!gate.busy); pickerCount += 1
+  print("PASS: \(pickerCount) R2 directory checks; \(count + pickerCount) total; no GUI or network")
  }
 }

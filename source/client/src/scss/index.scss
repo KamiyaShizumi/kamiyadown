@@ -859,3 +859,8 @@ button:disabled, input:disabled, select:disabled { opacity: .55; }
 .source-offer-footer { margin-top: 2rem; font-size: .875rem; text-align: center; }
 .source-offer-footer a { color: var(--accent); }
 .source-offer-footer a:focus-visible { outline: 2px solid currentColor; outline-offset: 3px; }
+
+@media (min-width: 721px) {
+    .directory-picker-control { flex-wrap: wrap; }
+    .directory-picker-control .folder-input-wrap { flex-basis: 16rem; }
+}

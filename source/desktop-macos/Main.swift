@@ -42,8 +42,29 @@ struct DesktopPolicy {
     }
     static func zoom(_ value: Double) -> Double { min(2.0, max(0.5, value)) }
 }
+struct DirectoryPickerPolicy {
+    static func permits(body: [String: String], origin: URL, frameURL: URL, currentURL: URL, securityScheme: String, securityHost: String, securityPort: Int, mainView: Bool, mainFrame: Bool, activeWindow: Bool) -> Bool {
+        body.count == 1 && body["action"] == "chooseDirectory" && mainView && mainFrame && activeWindow &&
+        DesktopPolicy.owns(frameURL, origin: origin) && DesktopPolicy.owns(currentURL, origin: origin) &&
+        securityScheme == origin.scheme && securityHost == origin.host && securityPort == (origin.port ?? 80)
+    }
+}
+final class DirectoryPickerGate {
+    private(set) var busy = false
+    func begin() -> Bool { if busy { return false }; busy = true; return true }
+    func end() { busy = false }
+}
 // END DESKTOP POLICY
-// macOS 13+, Swift 5 language mode. No JavaScript bridge or browser subprocess.
+// The content controller retains this proxy, never the application delegate.
+private final class DirectoryPickerHandler: NSObject, WKScriptMessageHandlerWithReply {
+    weak var owner: Desktop?
+    init(_ owner: Desktop) { self.owner = owner }
+    func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage, replyHandler: @escaping (Any?, String?) -> Void) {
+        guard let owner = owner else { replyHandler(["status": "unavailable"], nil); return }
+        owner.chooseDirectory(message, reply: replyHandler)
+    }
+}
+// macOS 13+, Swift 5 language mode. Directory-only IPC; no browser subprocess.
 final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, NSWindowDelegate, NSMenuItemValidation {
     private var window: NSWindow!
     private var web: WKWebView!
@@ -62,6 +83,9 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     private var downloadOrigins: [ObjectIdentifier: URL] = [:]
     private var pageErrors = Set<ObjectIdentifier>()
     private var data: URL!
+    private let directoryGate = DirectoryPickerGate()
+    private var directoryPanel: NSOpenPanel?
+    private var directoryDocument = 0
     func applicationDidFinishLaunching(_ notification: Notification) {
         let menu = NSMenu(); let item = NSMenuItem(); menu.addItem(item)
         let appMenu = NSMenu(); appMenu.addItem(withTitle: "退出 KamiyaDown", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"); item.submenu = appMenu
@@ -95,6 +119,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     }
     private func fail(_ message: String) {
         guard !errorVisible && !closing else { return }; errorVisible = true
+        cancelDirectoryPanel()
         timer?.invalidate(); showStatus(message)
         let alert = NSAlert(); alert.messageText = "无法打开 KamiyaDown"; alert.informativeText = message; alert.addButton(withTitle: "重试"); alert.addButton(withTitle: "退出")
         alert.beginSheetModal(for: window) { response in
@@ -143,6 +168,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     }
     private func openUI(_ url: URL) {
         let config = WKWebViewConfiguration(); config.websiteDataStore = ProcessInfo.processInfo.environment["KAMIYADOWN_ACCEPTANCE"] == "1" ? .nonPersistent() : .default(); config.mediaTypesRequiringUserActionForPlayback = []
+        config.userContentController.addScriptMessageHandler(DirectoryPickerHandler(self), contentWorld: .page, name: "directoryPicker")
         web = WKWebView(frame: window.contentView!.bounds, configuration: config); web.autoresizingMask = [.width, .height]; web.navigationDelegate = self; web.uiDelegate = self
         window.contentView = web
         let fixture = ProcessInfo.processInfo.environment["KAMIYADOWN_ACCEPTANCE"] == "1" && CommandLine.arguments.contains("--acceptance-fixture")
@@ -155,6 +181,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
     }
     private func stopOwned(_ done: @escaping () -> Void) {
         closing = true
+        cancelDirectoryPanel()
         for download in Array(downloads.values) { download.cancel { _ in } }
         downloads.removeAll(); downloadOwners.removeAll(); downloadOrigins.removeAll()
         generation += 1; timer?.invalidate(); let process = child; child = nil
@@ -168,6 +195,40 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
                 if process.isRunning { Darwin.kill(process.processIdentifier, SIGKILL) }
             }
             DispatchQueue.main.async(execute: done)
+        }
+    }
+    private func cancelDirectoryPanel() {
+        guard let panel = directoryPanel else { return }
+        directoryPanel = nil; panel.cancel(nil)
+    }
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        if webView === web { directoryDocument += 1; cancelDirectoryPanel() }
+    }
+    fileprivate func chooseDirectory(_ message: WKScriptMessage, reply: @escaping (Any?, String?) -> Void) {
+        guard message.name == "directoryPicker", let origin = origin, let view = message.webView,
+              let frameURL = message.frameInfo.request.url, let currentURL = view.url,
+              let body = message.body as? [String: String], view.window === window, !closing, !errorVisible,
+              DirectoryPickerPolicy.permits(body: body, origin: origin, frameURL: frameURL, currentURL: currentURL,
+                  securityScheme: message.frameInfo.securityOrigin.protocol, securityHost: message.frameInfo.securityOrigin.host,
+                  securityPort: message.frameInfo.securityOrigin.port, mainView: view === web,
+                  mainFrame: message.frameInfo.isMainFrame, activeWindow: NSApp.isActive && NSApp.keyWindow === window) else {
+            reply(["status": "unavailable"], nil); return
+        }
+        guard window.attachedSheet == nil, directoryGate.begin() else { reply(["status": "busy"], nil); return }
+        let document = directoryDocument; let gate = directoryGate
+        let panel = NSOpenPanel(); directoryPanel = panel
+        panel.title = "选择下载文件夹"; panel.prompt = "选择"; panel.canChooseFiles = false
+        panel.canChooseDirectories = true; panel.allowsMultipleSelection = false; panel.canCreateDirectories = true
+        panel.beginSheetModal(for: window) { [weak self, weak view] response in
+            defer { gate.end() }
+            guard let self = self, let view = view else { reply(["status": "cancelled"], nil); return }
+            let ownsPanel = self.directoryPanel === panel
+            if ownsPanel { self.directoryPanel = nil }
+            guard ownsPanel, response == .OK, !self.closing, self.directoryDocument == document,
+                  view === self.web, view.window === self.window, self.origin == origin,
+                  let currentURL = view.url, DesktopPolicy.owns(currentURL, origin: origin),
+                  let selected = panel.url, selected.isFileURL else { reply(["status": "cancelled"], nil); return }
+            reply(["status": "selected", "path": selected.path], nil)
         }
     }
     private var focusedWeb: WKWebView? { (NSApp.keyWindow?.contentView as? WKWebView) ?? web }
@@ -192,6 +253,7 @@ final class Desktop: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUI
         }
         auxiliary.removeValue(forKey: id); pageErrors.remove(id)
         if closed === window && !closing {
+            cancelDirectoryPanel()
             for owned in Array(auxiliary.values) { owned.close() }
             NSApp.terminate(nil)
         }
